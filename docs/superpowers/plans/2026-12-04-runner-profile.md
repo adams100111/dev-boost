@@ -71,7 +71,7 @@ it) and M5's VM proof.
 |---|---|
 | `engine/src/devboost/modules/agent_config.py` (new) | `AgentConfig`: apply and stamp the agent subset |
 | `engine/src/devboost/modules/mise.py` | `ensure_node(ctx)` helper; GitHub credential step tolerant of a missing `gh` |
-| `engine/src/devboost/modules/claude_skills.py`, `codex_skills.py`, `claude_mcp.py`, `codex_code.py` | Requirements per P1/P4; call `ensure_node` |
+| `engine/src/devboost/modules/claude_skills.py`, `codex_skills.py`, `claude_mcp.py`, `codex_code.py`, `browser_mcp.py`, `_lsp.py` | Requirements per P1/P4; call `ensure_node` |
 | `engine/src/devboost/modules/claude_code.py` | Native installer; no `Mise` requirement |
 | `engine/src/devboost/modules/runner_account_config.py` (new), `data/runner/finish-branch.md` (new), `catalog.toml`, `engine/src/devboost/media/catalog.py` | Pins, auto-update off, the runner finish rule |
 | `profiles.toml`, `README.md` | `runner` profile; `dotfiles` token in `claude` and `codex`; regenerated table |
@@ -85,9 +85,9 @@ it) and M5's VM proof.
 
 | Wave | Lane | Tasks | Owns files | Consumes (from) |
 |---|---|---|---|---|
-| 1 | A | 1, 2, 3, 4 | `modules/agent_config.py`, `modules/runner_account_config.py`, `data/runner/*`, `catalog.toml`, `media/catalog.py`, `modules/mise.py`, `modules/claude_skills.py`, `modules/codex_skills.py`, `modules/claude_mcp.py`, `modules/codex_code.py`, `modules/claude_code.py`, `profiles.toml`, `README.md`, tests under `tests/modules` and the profile tests under `tests/cli`, `tests/core` | — |
+| 1 | A | 1, 2, 3, 4 | `modules/agent_config.py`, `modules/runner_account_config.py`, `data/runner/*`, `catalog.toml`, `media/catalog.py`, `modules/mise.py`, `modules/claude_skills.py`, `modules/codex_skills.py`, `modules/claude_mcp.py`, `modules/codex_code.py`, `modules/browser_mcp.py`, `modules/_lsp.py`, `modules/claude_code.py`, `profiles.toml`, `README.md`, tests under `tests/modules` and the profile tests under `tests/cli`, `tests/core` | — |
 | 1 | B | 5, 6 | `exec/executor.py`, `exec/primitives/usermgmt.py`, tests under `tests/exec`, `tests/accounts`, `tests/primitives` | — |
-| 2 | C | 7, 8 | `cli/runner.py`, `cli/app.py`, `docs/*`, `tests/cli/test_runner_*.py` | the `runner` profile (A); demoted PATH and `which` (B) |
+| 2 | C | 7, 8 | `cli/runner.py`, `cli/app.py`, `docs/*`, `tests/cli/test_runner_helpers.py`, `tests/cli/test_runner_cli.py` | the `runner` profile (A); demoted PATH and `which` (B) |
 
 ---
 
@@ -132,14 +132,15 @@ separate stamp file.
 ### Task 2: skills depend on `agent-config`; Node is ensured where it is used   (Lane A, risk: high)
 
 **Files:** Modify `modules/mise.py`, `modules/claude_skills.py` (line 170 region), `modules/codex_skills.py` (line 25
-region), `modules/claude_mcp.py` (line 35 region), `modules/codex_code.py`, `profiles.toml`, `README.md`. Test
+region), `modules/claude_mcp.py` (line 35 region), `modules/codex_code.py`, `modules/browser_mcp.py` (line 96 region),
+`modules/_lsp.py` (line 88 region), `profiles.toml`, `README.md`. Test
 `tests/modules/test_claude_skills.py`, `test_codex_skills.py`, `test_mise.py`, `tests/cli/test_runner_profile.py`, and
 whichever of `tests/cli/test_terminal_profiles.py`, `test_macos_desktop_profiles.py`, `tests/core/test_m5_profile_seed.py`
 pin the contents of `claude` or `codex`.
 **Interfaces:** Consumes `AgentConfig` (Task 1). Produces `mise.ensure_node(ctx: Ctx) -> None` (installs `node@lts`
 globally through mise only when `node` is missing); `ClaudeSkills.requires = (ClaudeCode, AgentConfig, Mise)`,
 `after = (Dotfiles,)`; `CodexSkills.requires = (CodexCode, AgentConfig, Mise)`, `after = (Dotfiles,)`;
-`ClaudeMcp.requires = (ClaudeCode, Dotfiles, Mise)`.
+`ClaudeMcp.requires = (ClaudeCode, Dotfiles, Mise)`; `BrowserMcp.requires = (Dotfiles, Mise)`.
 **Exact values:**
 `runner = ["claude-code","codex-code","agent-config","claude-skills","codex-skills"]` (Task 4 appends `runner-account-config`);
 `claude = ["dotfiles","claude-code","claude-plugins","claude-skills","claude-mcp"]`;
@@ -150,8 +151,13 @@ globally through mise only when `node` is missing); `ClaudeSkills.requires = (Cl
 - Selecting `claude-skills` alone plans none of `dotfiles`, `starship`, `atuin`, `zoxide`, `direnv`. When `dotfiles`
   is also selected it runs before both skills modules.
 - `claude` and `codex` still resolve to a set that includes `dotfiles` (Review Focus 2).
-- Every module that runs `npx` or `npm` calls `ensure_node` first: `claude-skills`, `codex-skills`, `claude-mcp`,
-  `codex-code` (which keeps its existing step, now through the helper).
+- Every module that needs Node, at install time or in what it configures to run later, calls `ensure_node`:
+  `claude-skills`, `codex-skills` (`npx skills`), `claude-mcp` and `browser-mcp` (servers started with `npx`),
+  `codex-code` (its existing step, now through the helper; it also covers `codex-mcp`, which requires it), and the
+  LSP installer in `_lsp.py` for a server whose mise spec uses the `npm:` backend. Read, and unchanged:
+  `dev_stacks.py` installs its own Node (`node@22`); `macos_system.py` only names `node_modules` paths.
+- First step: `grep -n 'npm\|npx' engine/src/devboost/modules/*.py` and account for every hit in the commit message,
+  so a module added since this plan was written is not missed.
 - With no lock file after `agent-config` ran, a skills module fails with a message naming
   `dotfiles/private_dot_agents/dot_skill-lock.json`; it does not report success with nothing installed.
 - `mise`'s install completes on an account with no `gh` on PATH: the GitHub credential step is skipped with one
@@ -164,6 +170,8 @@ globally through mise only when `node` is missing); `ClaudeSkills.requires = (Cl
 - `test_empty_lock_is_an_error_not_a_pass` — `verify` false and `install` raises.
 - `test_ensure_node_installs_only_when_missing` — with and without `node` in `present`.
 - `test_skills_install_ensures_node_first` — call order: the mise node call precedes the first `npx`.
+- `test_mcp_modules_ensure_node` — `claude-mcp` and `browser-mcp` with no `node` → the mise node call is made.
+- `test_npm_backed_lsp_ensures_node` — an `npm:` spec with no `node` → node first; an `aqua:` spec → no node call.
 - `test_mise_install_without_gh_skips_the_credential_step`.
 - [ ] Tests fail. Implement. Update the profile-pinning tests found by running `tests/cli tests/core`. Regenerate the
   README table. All of `tests/modules tests/cli tests/core` pass; gates.
