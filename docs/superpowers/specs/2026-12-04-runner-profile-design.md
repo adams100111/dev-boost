@@ -59,11 +59,11 @@ one-command way to get there for someone who uses dev-boost.
 
 One line in `profiles.toml`, plus the two pieces that do not exist yet:
 
-- **`runner-agent-config`** (new module): applies the agent subset of the chezmoi source (`private_dot_claude`,
+- **`agent-config`** (new module): applies the agent subset of the chezmoi source (`private_dot_claude`,
   `private_dot_codex`, `private_dot_agents`), with no dependency on `Dotfiles`. It reuses
   the chezmoi source and its `.chezmoiignore` mechanism; it does not add a second copy of the rules or skills.
 - **Skills without `Dotfiles`:** `claude-skills` and `codex-skills` take their vendored-skill fallback from
-  `runner-agent-config` when `Dotfiles` is not selected. Their lockfile behaviour is unchanged.
+  `agent-config` when `Dotfiles` is not selected. Their lockfile behaviour is unchanged.
 
 The profile is not part of `full`, `server` or `brain-tools`. It is a separate entry point, like `terminal`.
 
@@ -119,7 +119,7 @@ that account with a memory limit applied.
 
 ## 8. Milestones
 
-1. **M1** `runner-agent-config`, skills without `Dotfiles`, the `runner` profile (D1-D4).
+1. **M1** `agent-config`, skills without `Dotfiles`, the `runner` profile (D1-D4).
 2. **M2** One machine set up by hand with `accounts create --with-profile runner`, used by runners for real; what was
    missing is fixed before the preset copies it.
 3. **M3** `devboost runner` with `--containers none|root-daemon` (D5-D6, D8-D9).
@@ -138,3 +138,36 @@ None of this depends on a runners release; M1-M3 can start now.
   the setup tool at all.
 - **Q5** How a rootless Docker socket reaches commands started over SSH without a login shell: a systemd user
   environment file, or a setting runners reads.
+
+## 10. Corrections after reading the code (2026-12-04)
+
+Found while writing the plan (`docs/superpowers/plans/2026-12-04-runner-profile.md`); where this section and an
+earlier one disagree, this one holds.
+
+- **The subset module is `agent-config`**, and it becomes the dependency of the skills modules in place of `Dotfiles`
+  for everyone; the `claude` and `codex` profiles name `dotfiles` explicitly so a workstation's result is unchanged.
+  There is no "fallback when `Dotfiles` is not selected" (§4.1).
+- **Q3 is answered: yes.** `claude_skills.py` already applies chosen targets from the same chezmoi source
+  (`_restore_vendored`), creating parent directories first.
+- **The subset excludes four paths:** `.claude/hooks`, `.claude/statusline.sh`, `.codex/hooks` and
+  `.codex/hooks.json`. The Codex hook file calls a multiplexer script.
+- **Without the lock file the skills modules pass while installing nothing** (`verify` is `all([])`). `agent-config`
+  applies the lock file, and an empty lock becomes an error.
+- **`claude-code` installs through npm under mise's Node**, so its binary is not in `~/.local/bin` and needs `node`
+  on PATH to run. The plan moves it to the native installer (owner's decision), which replaces D4.
+- **`claude_code.py` is also what installs Node** for `claude-skills` and `claude-mcp`. Modules that call `npx` ensure
+  Node themselves.
+- **Under an account bootstrap, `which` asks root's PATH** (`exec/executor.py:224`), so a module can be skipped for an
+  account because root has the tool. Fixed in the plan, together with the PATH demoted commands run with.
+- **`devboost brain`'s path has no existing-account guard**; `reconcile.apply_user` applies privilege to whatever
+  account it is given. `devboost runner` refuses an existing unmanaged account unless `--adopt` is passed (new D11).
+- **`--dry-run` in `brain` prints no recipe**; printing it is new behaviour for `runner` (§7).
+- **Arch family:** `osinfo` maps it and `useradd` is portable; the quota package is `quota-tools` there, and no
+  accounts test covers the family. Still unproven end to end (Q1).
+- **Rootless Docker:** no code for it exists in the repo; `crossarch-build` relies on `useradd` assigning subordinate
+  ids. Unchanged: it is M4.
+- **Decided by the owner (2026-12-04):** the profile lists neither `git` nor `jq` (D1 changes; `runners add` installs
+  both); a runner account's agent CLIs are pinned from `catalog.toml` with background auto-update off; and on a runner
+  account the "Finishing a development branch" section of the global `CLAUDE.md` and `AGENTS.md` is replaced by a
+  runner version (commit, push, report, never merge). Both live in one runner-only module, `runner-account-config`.
+  Default caps: 60% of memory and all cores but one.
