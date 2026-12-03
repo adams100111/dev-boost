@@ -42,13 +42,13 @@ one-command way to get there for someone who uses dev-boost.
 
 | # | Decision |
 |---|---|
-| D1 | A **`runner` profile**: `git`, `jq`, the agent CLIs alone (`claude-code`, `codex-code`), the owner's agent rules and skills, and a runner shell config. No plugins, no MCP servers, no language servers, no editors, no prompt or shell extras, no multiplexer. |
-| D2 | The agent rules and skills reach a runner account **without** the workstation dotfiles: a runner-only apply of the chezmoi source limited to the agent directories and the runner shell config (D4), so the `Starship`/`Atuin`/`Zoxide`/`Direnv` chain of F4 is not pulled in. |
+| D1 | A **`runner` profile**: `git`, `jq`, the agent CLIs alone (`claude-code`, `codex-code`, with `mise`, which both require), and the owner's agent rules and skills. No plugins, no MCP servers, no language servers, no editors, no prompt or shell extras, no multiplexer. |
+| D2 | The agent rules and skills reach a runner account **without** the workstation dotfiles: a runner-only apply of the chezmoi source limited to the agent directories, so the `Starship`/`Atuin`/`Zoxide`/`Direnv` chain of F4 is not pulled in. |
 | D3 | Nix and devenv are **not** in the profile. `runners add` installs them itself at user level and that stays the one place. |
-| D4 | The runner shell config puts `~/.local/bin` and the agent CLIs on the PATH of **non-interactive** SSH commands (F6), and nothing else. |
+| D4 | No shell config. runners sets the PATH of its own jobs and, per its spec, adds `~/.local/bin` there; the profile only has to install the CLIs where they already install themselves (F6). |
 | D5 | A **`devboost runner`** command modelled on `brain`: creates the account (default name `runner`, `privilege="none"`, caps, the owner's keys, linger) and bootstraps the `runner` profile into it. Idempotent like `brain`. |
 | D6 | Caps default from the machine's size and are flags (`--ram`, `--cpu`, `--disk`, `--tasks`), with the same closing reminder `brain` prints to review them on a machine that hosts production. |
-| D7 | Container access is a choice, `--containers none|rootless|root-daemon`, default `rootless`: `rootless` sets up the account's own Docker daemon (F8); `root-daemon` adds the account to the `docker` group and prints that this is root in practice; `none` does neither. |
+| D7 | Container access is a choice, `--containers none|rootless|root-daemon`. The default is `none` until `rootless` ships (M4), then `rootless`: `rootless` sets up the account's own Docker daemon (F8); `root-daemon` adds the account to the `docker` group and prints that this is root in practice; `none` does neither. |
 | D8 | Privilege is a choice too (`--privilege`, default `none`), using the existing tiers. Anything other than `none` prints one line saying what it gives up. |
 | D9 | The command never signs in to an agent CLI and never copies a login. It ends by printing the owner's own next steps: sign in to each CLI as that account, give it git access, then `runners add <name> <account>@<host>`. |
 | D10 | `accounts` and the `runner` profile work on the Arch family, proven by a run, with whatever F5 turns up fixed. |
@@ -60,7 +60,7 @@ one-command way to get there for someone who uses dev-boost.
 One line in `profiles.toml`, plus the two pieces that do not exist yet:
 
 - **`runner-agent-config`** (new module): applies the agent subset of the chezmoi source (`private_dot_claude`,
-  `private_dot_codex`, `private_dot_agents`) and the runner shell config, with no dependency on `Dotfiles`. It reuses
+  `private_dot_codex`, `private_dot_agents`), with no dependency on `Dotfiles`. It reuses
   the chezmoi source and its `.chezmoiignore` mechanism; it does not add a second copy of the rules or skills.
 - **Skills without `Dotfiles`:** `claude-skills` and `codex-skills` take their vendored-skill fallback from
   `runner-agent-config` when `Dotfiles` is not selected. Their lockfile behaviour is unchanged.
@@ -79,7 +79,7 @@ Same two steps as `brain`, in order:
    the account. Nothing for `none`. Group membership for `root-daemon`.
 2. **The account:** created through the existing `accounts` path with the recipe of D5-D8, then the `runner` profile
    bootstrapped as that user. For `rootless`, `dockerd-rootless-setuptool.sh install` runs as the account, and the
-   account's shell config exports the socket it reports.
+   account's environment for non-login commands carries the socket it reports (how: Q5).
 
 Flags: `--name`, `--ram`, `--cpu`, `--disk`, `--tasks`, `--ssh-key` (repeatable; falls back to the caller's
 `~/.ssh/*.pub`), `--containers`, `--privilege`, `--dry-run`, `--force`, `--apply/--no-apply`.
@@ -111,10 +111,10 @@ container modes in plain words, and the owner's steps after it (D9). `docs/remot
 
 ## 7. Testing
 
-Unit tests in the engine's existing style: the `runner` profile resolves to exactly the modules of D1 and pulls in
+Unit tests in the engine's existing style: the `runner` profile resolves to the modules of D1 and their own requirements, and pulls in
 none of the `Dotfiles` chain; `devboost runner --dry-run` plans the account recipe for each `--containers` and
 `--privilege` value; re-running converges. A VM run per supported family (Fedora, Ubuntu, Arch) that ends with the
-agent CLIs found by a non-interactive SSH command as the new account, and, for `rootless`, `docker run` working as
+agent CLIs present under the new account's `~/.local/bin`, and, for `rootless`, `docker run` working as
 that account with a memory limit applied.
 
 ## 8. Milestones
@@ -136,3 +136,5 @@ None of this depends on a runners release; M1-M3 can start now.
   does the runner apply need its own target state?
 - **Q4** Which package provides Docker's rootless extras on each supported family, and whether the Arch family ships
   the setup tool at all.
+- **Q5** How a rootless Docker socket reaches commands started over SSH without a login shell: a systemd user
+  environment file, or a setting runners reads.
