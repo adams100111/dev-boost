@@ -4,7 +4,7 @@
 > `skills/sdd-lanes/plan-lite.md` in that plugin. Tests first, from the **Tests** list of each task; no task in this
 > plan ships full implementation code. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Status:** draft, under review by the owner. Decisions marked **(owner)** are proposals until confirmed.
+**Status:** ready. The owner confirmed the decisions below on 2026-12-04, asking for the production-ready option in each case.
 
 **Goal:** One command, `devboost runner`, creates a capped, no-sudo account that holds only what a `runners` machine
 needs: the agent CLIs and the owner's agent rules and skills.
@@ -39,10 +39,10 @@ it) and M5's VM proof.
 ## Review Focus
 
 1. **`devboost runner --name <an account that already exists and is in daily use>`:** it must refuse, not strip that
-   account's sudo and Docker rights (Task 6).
+   account's sudo and Docker rights (Task 7).
 2. **A workstation that installs only `claude` or `codex`** must still get the full dotfiles it gets today (Task 2).
 3. **Root already has a tool, the new account does not:** the account's bootstrap must install it, and a tool the
-   bootstrap just put in the account's `~/.local/bin` must be found by the next module (Task 4).
+   bootstrap just put in the account's `~/.local/bin` must be found by the next module (Task 5).
 4. **A fresh account has no `gh` and no GitHub token:** `mise` and the skills install must still complete (Task 2).
 5. **A machine that already has `claude` from npm or Homebrew** must end with one working `claude` at
    `~/.local/bin/claude` and be told about the other copy (Task 3).
@@ -51,16 +51,19 @@ it) and M5's VM proof.
 
 | # | Decision | Why |
 |---|---|---|
-| P1 **(owner)** | The subset module is `agent-config`, and it becomes the dependency of `claude-skills` and `codex-skills` in place of `Dotfiles`. The `claude` and `codex` profiles gain an explicit `dotfiles` token so a workstation's result is unchanged | The skills modules use the dotfiles source only for the lock file and vendored skills (`claude_skills.py:84-104`); requiring the whole shell chain (`shell.py:434`) was incidental. This changes module wiring for every dev-boost user, not only runner accounts |
+| P1 | The subset module is `agent-config`, and it becomes the dependency of `claude-skills` and `codex-skills` in place of `Dotfiles`. The `claude` and `codex` profiles gain an explicit `dotfiles` token so a workstation's result is unchanged | The skills modules use the dotfiles source only for the lock file and vendored skills (`claude_skills.py:84-104`); requiring the whole shell chain (`shell.py:434`) was incidental. This changes module wiring for every dev-boost user, not only runner accounts |
 | P2 | `agent-config` applies exactly: `.claude/CLAUDE.md`, `.claude/rules`, `.claude/skills`, `.agents/skills`, `.agents/.skill-lock.json`, `.codex/AGENTS.md`. Not applied: `.claude/hooks`, `.claude/statusline.sh`, `.codex/hooks`, `.codex/hooks.json` | Those four are workstation extras; the Codex hook calls a multiplexer script |
-| P3 **(owner)** | `claude-code` installs with the native installer, which puts the binary at `~/.local/bin/claude`, on every OS and every profile | Claude Code's docs name the native install at that path as recommended. `runners` looks in `~/.local/bin`, and the npm copy needs `node` on PATH to run. It changes how every workstation gets Claude Code |
+| P3 | `claude-code` installs with the native installer, which puts the binary at `~/.local/bin/claude`, on every OS and every profile | Claude Code's docs name the native install at that path as recommended. `runners` looks in `~/.local/bin`, and the npm copy needs `node` on PATH to run. It changes how every workstation gets Claude Code |
 | P4 | Modules that call `npx` ensure Node themselves through one helper; `claude-code` no longer does it for them | Today `claude_code.py` is the only thing that installs Node for `claude-skills` and `claude-mcp`; P3 would remove it silently |
-| P5 **(owner)** | A demoted command runs with the target account's `~/.local/bin` and mise shims on PATH, and a demoted `which` asks the same question the same way | Today `which` asks root's PATH (`exec/executor.py:224`) and `run` uses whatever PATH sudo gives. It changes every account bootstrap, `brain` included |
-| P6 **(owner)** | Default caps: RAM 60% of the machine's memory (whole GB, at least 2G), CPU `(cores − 1) × 100%` (at least `100%`), tasks `4096`, no disk quota. All are flags | A runner account should not be able to take the whole machine; the owner reviews them, as with `brain` |
+| P5 | A demoted command runs with the target account's `~/.local/bin` and mise shims on PATH, and a demoted `which` asks the same question the same way | Today `which` asks root's PATH (`exec/executor.py:224`) and `run` uses whatever PATH sudo gives. It changes every account bootstrap, `brain` included |
+| P6 | Default caps: RAM 60% of the machine's memory (whole GB, at least 2G), CPU `(cores − 1) × 100%` (at least `100%`), tasks `4096`, no disk quota. All are flags | A runner account should not be able to take the whole machine; the owner reviews them, as with `brain` |
 | P7 | `--containers` accepts `none` (default) and `root-daemon` in this plan; `rootless` is added by its own plan (spec M4) | It needs host packages and a per-account daemon that nothing here builds |
 | P8 | `devboost runner --dry-run` prints the account recipe and the profile's module order, and changes nothing | Spec §7; `brain --dry-run` prints neither today |
 | P9 | `devboost runner` refuses an OS account that exists and is not in the registry unless `--adopt` is given, and refuses a registry entry that bootstraps a different profile | `reconcile.apply_user` applies privilege to whatever user it is given (`accounts/reconcile.py:44`); the guard lives only in `accounts create` (`cli/accounts.py:77`) |
-| P10 **(owner)** | Open: whether the profile lists `git` and `jq` (`runners add` installs both itself); whether Claude Code is pinned to a version; and whether the runner account gets the owner's global `CLAUDE.md` unchanged, which tells an agent to merge its own pull requests by default | See "Questions for the owner" |
+| P10 | The profile lists neither `git` nor `jq` | `runners add` installs both for itself; the profile holds only what dev-boost alone provides |
+| P11 | A runner account's agent CLIs are **pinned**: the versions come from `catalog.toml`, and background auto-update is off for that account. Workstations keep updating themselves as today | The owner asked for pinned, reproducible accounts; agent workers need Claude Code 2.1.259 or newer |
+| P12 | On a runner account the "Finishing a development branch" section of the global `CLAUDE.md` and `AGENTS.md` is replaced by a runner version: commit, push, report, never merge | The owner's version tells an agent to merge its own pull requests; a lane worker pushes and reports, and the lead or the owner decides what merges. One source file, one replaced section, no second copy of the rules |
+| P13 | P11 and P12 live in one module, `runner-account-config`, in the `runner` profile only | They are the only things that differ between a runner account and a workstation |
 
 ## File Structure
 
@@ -70,6 +73,7 @@ it) and M5's VM proof.
 | `engine/src/devboost/modules/mise.py` | `ensure_node(ctx)` helper; GitHub credential step tolerant of a missing `gh` |
 | `engine/src/devboost/modules/claude_skills.py`, `codex_skills.py`, `claude_mcp.py`, `codex_code.py` | Requirements per P1/P4; call `ensure_node` |
 | `engine/src/devboost/modules/claude_code.py` | Native installer; no `Mise` requirement |
+| `engine/src/devboost/modules/runner_account_config.py` (new), `data/runner/finish-branch.md` (new), `catalog.toml`, `engine/src/devboost/media/catalog.py` | Pins, auto-update off, the runner finish rule |
 | `profiles.toml`, `README.md` | `runner` profile; `dotfiles` token in `claude` and `codex`; regenerated table |
 | `engine/src/devboost/exec/executor.py` | `DemotingExecutor.run` PATH and `which` |
 | `engine/src/devboost/exec/primitives/usermgmt.py` | Quota package name per OS family |
@@ -81,9 +85,9 @@ it) and M5's VM proof.
 
 | Wave | Lane | Tasks | Owns files | Consumes (from) |
 |---|---|---|---|---|
-| 1 | A | 1, 2, 3 | `modules/agent_config.py`, `modules/mise.py`, `modules/claude_skills.py`, `modules/codex_skills.py`, `modules/claude_mcp.py`, `modules/codex_code.py`, `modules/claude_code.py`, `profiles.toml`, `README.md`, tests under `tests/modules` and the profile tests under `tests/cli`, `tests/core` | — |
-| 1 | B | 4, 5 | `exec/executor.py`, `exec/primitives/usermgmt.py`, tests under `tests/exec`, `tests/accounts`, `tests/primitives` | — |
-| 2 | C | 6, 7 | `cli/runner.py`, `cli/app.py`, `docs/*`, `tests/cli/test_runner_*.py` | the `runner` profile (A); demoted PATH and `which` (B) |
+| 1 | A | 1, 2, 3, 4 | `modules/agent_config.py`, `modules/runner_account_config.py`, `data/runner/*`, `catalog.toml`, `media/catalog.py`, `modules/mise.py`, `modules/claude_skills.py`, `modules/codex_skills.py`, `modules/claude_mcp.py`, `modules/codex_code.py`, `modules/claude_code.py`, `profiles.toml`, `README.md`, tests under `tests/modules` and the profile tests under `tests/cli`, `tests/core` | — |
+| 1 | B | 5, 6 | `exec/executor.py`, `exec/primitives/usermgmt.py`, tests under `tests/exec`, `tests/accounts`, `tests/primitives` | — |
+| 2 | C | 7, 8 | `cli/runner.py`, `cli/app.py`, `docs/*`, `tests/cli/test_runner_*.py` | the `runner` profile (A); demoted PATH and `which` (B) |
 
 ---
 
@@ -137,7 +141,7 @@ globally through mise only when `node` is missing); `ClaudeSkills.requires = (Cl
 `after = (Dotfiles,)`; `CodexSkills.requires = (CodexCode, AgentConfig, Mise)`, `after = (Dotfiles,)`;
 `ClaudeMcp.requires = (ClaudeCode, Dotfiles, Mise)`.
 **Exact values:**
-`runner = ["claude-code","codex-code","agent-config","claude-skills","codex-skills"]`;
+`runner = ["claude-code","codex-code","agent-config","claude-skills","codex-skills"]` (Task 4 appends `runner-account-config`);
 `claude = ["dotfiles","claude-code","claude-plugins","claude-skills","claude-mcp"]`;
 `codex = ["dotfiles","codex-code","codex-config","codex-plugins","codex-mcp","codex-skills"]`.
 **Behaviour:**
@@ -165,7 +169,7 @@ globally through mise only when `node` is missing); `ClaudeSkills.requires = (Cl
   README table. All of `tests/modules tests/cli tests/core` pass; gates.
 - [ ] Commit `refactor(skills): depend on agent-config; ensure node where npx is used`.
 
-### Task 3: `claude-code` uses the native installer   (Lane A, risk: high — gated on P3)
+### Task 3: `claude-code` uses the native installer   (Lane A, risk: high)
 
 **Files:** Modify `modules/claude_code.py`. Test `tests/modules/test_claude_code.py` (create if absent).
 **Interfaces:** Produces `ClaudeCode.requires = ()`, description `"Claude Code CLI (native installer)."`.
@@ -174,7 +178,7 @@ globally through mise only when `node` is missing); `ClaudeSkills.requires = (Cl
 `brew list --cask claude-code`.
 **Behaviour:**
 - First step, before any code: confirm on `code.claude.com/docs/en/setup` that the install command and the binary
-  path are still exact, and read how the installer takes a version (for P10's pin). Stop and report if they differ.
+  path are still exact, and read how `claude install <version>` is written (Task 4 uses it). Stop and report if they differ.
 - `verify` is true only when `~/.local/bin/claude` exists, not merely when `claude` is somewhere on PATH.
 - `install` runs the native installer and no `npm` or `mise` command.
 - Another copy (npm global, Homebrew cask) is **reported, not removed**: one warning naming it and the command that
@@ -187,7 +191,58 @@ globally through mise only when `node` is missing); `ClaudeSkills.requires = (Cl
 - [ ] Docs check. Tests fail. Implement. Pass; gates. Commit
   `fix(claude-code): install with the native installer into ~/.local/bin`.
 
-### Task 4: demoted commands see the account's own tools   (Lane B, risk: high — gated on P5)
+### Task 4: `runner-account-config`: pinned CLIs and the runner finish rule   (Lane A, risk: high)
+
+**Files:** Create `engine/src/devboost/modules/runner_account_config.py`, `data/runner/finish-branch.md`. Modify
+`catalog.toml`, `engine/src/devboost/media/catalog.py`, `profiles.toml`, `README.md`. Test
+`tests/modules/test_runner_account_config.py`, `tests/media/test_catalog.py` (the existing pin tests' file).
+**Interfaces:** Consumes `ClaudeCode`, `CodexCode`, `AgentConfig`. Produces `class RunnerAccountConfig(Module)` with
+`name = "runner-account-config"`, `requires = (ClaudeCode, CodexCode, AgentConfig)`, `profiles = ("runner",)`; and
+`catalog.agent_cli_pins() -> dict[str, str]` (harness name → version).
+**Exact values:** `catalog.toml` block, with a comment giving the date the versions were read and from where:
+`[runner-agents]` / `claude-code = "<current stable version, read at task time, not below 2.1.259>"` /
+`codex = "<current version, read at task time>"`. Settings written to `~/.claude/settings.json`, merged into what is
+there: `{"env": {"DISABLE_AUTOUPDATER": "1"}}`. Section heading replaced in `~/.claude/CLAUDE.md` and
+`~/.codex/AGENTS.md`: `## Finishing a development branch — default workflow` (through the line before the next `## `).
+`data/runner/finish-branch.md`, verbatim:
+```
+## Finishing a development branch — runner account
+- You are a lane worker on a shared machine. When your work is complete: commit, push your branch, and report what
+  you did and what you did not verify.
+- NEVER merge a pull request, and never push to a project's default branch. The lead session or the owner decides
+  what merges.
+```
+**Behaviour:**
+- First step, before any code: read the current Claude Code setup docs for the exact form of installing a named
+  version (`claude install <version>`), and Codex's `install.sh` for a version argument. Write both exact commands
+  into this task's notes. If Codex's installer takes no version, pin it by the mechanism its own docs give and say
+  which; do not leave it unpinned silently.
+- `install` brings each CLI to its pinned version only when `<cli> --version` differs, writes the settings key, and
+  replaces the section in both files.
+- `verify` is true only when both versions match their pins, the settings key is present, and both files carry the
+  runner section and not the workstation one. So a later `agent-config` re-apply, which restores the workstation
+  section, makes `verify` false and the next run repairs it.
+- `~/.claude/settings.json` that is not valid JSON is left untouched and the step fails with a message naming the
+  file, as `claude-statusline` does (`shell.py:667`).
+- A pin below `2.1.259` for `claude-code` is refused when the catalog is loaded.
+- If the workstation heading is missing from a file, the step fails naming the file and the heading; it never appends
+  a second section.
+- `runner` profile becomes
+  `["claude-code","codex-code","agent-config","claude-skills","codex-skills","runner-account-config"]`.
+**Tests (write first):**
+- `test_source_files_still_carry_the_heading` — both dotfiles source files contain the exact heading (so a rename in
+  the source fails CI here, not on a runner).
+- `test_install_replaces_the_section_in_both_files` — the rest of each file is byte-identical.
+- `test_verify_false_after_agent_config_reapply` — apply, restore the workstation text, → false.
+- `test_missing_heading_fails_and_changes_nothing`.
+- `test_pin_installs_only_when_version_differs` — for each CLI.
+- `test_settings_merge_keeps_other_keys`; `test_invalid_settings_json_left_untouched_and_fails`.
+- `test_catalog_refuses_claude_pin_below_floor`; `test_agent_cli_pins_reads_the_block`.
+- `test_runner_resolves_to_the_exact_lean_set` (Task 2's test) gains `runner-account-config`.
+- [ ] Docs read. Tests fail. Implement. Regenerate the README table. `tests/modules tests/media tests/cli` pass; gates.
+- [ ] Commit `feat(runner): pin the agent CLIs and set the runner finish rule`.
+
+### Task 5: demoted commands see the account's own tools   (Lane B, risk: high)
 
 **Files:** Modify `exec/executor.py` (`DemotingExecutor.run`, `.which`). Test `tests/exec/test_demoting_executor.py`
 (replace `test_which_delegates`, update `test_unprivileged_command_demoted_to_target_user`),
@@ -211,7 +266,7 @@ globally through mise only when `node` is missing); `ClaudeSkills.requires = (Cl
 - [ ] Reproduce. Tests fail. Implement. Run all of `tests/exec tests/accounts`; gates. Commit
   `fix(accounts): demoted commands find and check the account's own tools`.
 
-### Task 5: quota package name on the Arch family   (Lane B, risk: normal)
+### Task 6: quota package name on the Arch family   (Lane B, risk: normal)
 
 **Files:** Modify `exec/primitives/usermgmt.py` (lines 232-236 region). Test `tests/primitives/test_usermgmt.py`.
 **Exact values:** package `quota` on the Fedora and Debian families, `quota-tools` on the Arch family.
@@ -225,7 +280,7 @@ is attempted with the right name. Admin-group detection and `useradd` are unchan
 - [ ] Tests fail. Implement with the project's `OsMap`. Pass; gates. Commit
   `fix(accounts): quota package name on the Arch family`.
 
-### Task 6: `devboost runner`   (Lane C, risk: high)
+### Task 7: `devboost runner`   (Lane C, risk: high)
 
 **Files:** Create `cli/runner.py`. Modify `cli/app.py` (after `brain`). Test `tests/cli/test_runner_helpers.py`,
 `tests/cli/test_runner_cli.py`.
@@ -273,7 +328,7 @@ cpu = `max(1, cpus − 1) × 100` + `%`. Messages, verbatim:
 - [ ] Helper tests fail → implement `cli/runner.py` → pass. CLI tests fail → implement the command → pass; gates.
   Commit `feat(cli): add devboost runner`.
 
-### Task 7: docs   (Lane C, risk: normal)
+### Task 8: docs   (Lane C, risk: normal)
 
 **Files:** Create `docs/runner.md`. Modify `docs/remote-fleet.md` (one paragraph and link), `docs/agents.md` (the
 Claude Code install line, one line on `agent-config`).
@@ -289,22 +344,17 @@ steps afterwards; how to change caps, disable and delete the account; how a runn
 ## Done criteria (tiered)
 
 - **Task:** its own test file(s) pass, plus `uv run mypy && uv run ruff check`.
-- **Lane:** the lane's test folders pass (A: `tests/modules tests/cli tests/core`; B: `tests/exec tests/accounts
+- **Lane:** the lane's test folders pass (A: `tests/modules tests/media tests/cli tests/core`; B: `tests/exec tests/accounts
   tests/primitives`; C: `tests/cli`).
 - **Milestone:** `uv run pytest -n 4` in full, once, after all lanes merge; `uv run devboost list runner` and
   `uv run devboost runner --dry-run` read correctly.
 
-## Questions for the owner (P10 and the items marked **(owner)**)
+## Decided by the owner (2026-12-04)
 
-1. **P3:** change how every workstation installs Claude Code (native installer), or keep npm everywhere and solve the
-   runner's PATH another way?
-2. **P1 / P5:** accept the two changes that reach every dev-boost user (skills wiring; demoted PATH)?
-3. **P6:** the cap rule, 60% of memory and all cores but one.
-4. **Pinning:** pin Claude Code to a version in `catalog.toml` (workers need 2.1.259 or newer), or leave it
-   self-updating as it is today?
-5. **`git` and `jq`:** leave them out of the profile, since `runners add` installs both for itself?
-6. **The global `CLAUDE.md`:** it tells an agent to open a pull request and merge it by default. Should a runner
-   account get it unchanged, or a runner version without the merge rule?
+Asked as seven questions; the owner chose the production-ready option for each: native Claude Code install everywhere
+(P3); skills wired to `agent-config` for everyone (P1); the demoted-PATH fix for every bootstrapped account (P5); caps
+at 60% of memory and all cores but one (P6); pinned agent CLIs on runner accounts (P11); no `git` or `jq` in the
+profile (P10); a runner version of the finish rule (P12).
 
 ## After this plan (owner steps, not tasks)
 
@@ -315,10 +365,11 @@ steps afterwards; how to change caps, disable and delete the account; how a runn
 
 ## Self-review
 
-- Spec coverage: D1-D3 → Tasks 1-2. D4 → replaced by P3 (spec corrected with this plan). D5, D6, D8, D9 → Task 6.
-  D7 → Task 6 for `none` and `root-daemon`; `rootless` deferred (P7). D10 → Task 5 at unit level; VM proof is an
+- Spec coverage: D1-D3 → Tasks 1-2 and 4. D4 → replaced by P3 (spec corrected with this plan). D5, D6, D8, D9 → Task 7.
+  D7 → Task 7 for `none` and `root-daemon`; `rootless` deferred (P7). D10 → Task 6 at unit level; VM proof is an
   owner step. The spec's caps-drift risk (Q2) is not addressed by any task and stays open.
 - No file is owned by two lanes. `profiles.toml` is Lane A only; Lane C starts after A and B merge.
-- Names used across tasks: `agent-config` / `AgentConfig`, `mise.ensure_node`, `runner_user`, `default_caps`.
+- Names used across tasks: `agent-config` / `AgentConfig`, `runner-account-config` / `RunnerAccountConfig`,
+  `catalog.agent_cli_pins`, `mise.ensure_node`, `runner_user`, `default_caps`.
 - Not verified, flagged in the tasks that own them: that `run` under demotion fails to find user-level tools today
-  (Task 4 reproduces first); the native installer's version argument (Task 3 reads the docs first).
+  (Task 5 reproduces first); the exact form of `claude install <version>` and whether Codex's installer takes a version (Task 4 reads both first).

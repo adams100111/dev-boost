@@ -166,6 +166,8 @@ earlier one disagree, this one holds.
   accounts test covers the family. Still unproven end to end (Q1).
 - **Rootless Docker:** no code for it exists in the repo; `crossarch-build` relies on `useradd` assigning subordinate
   ids. Unchanged: it is M4.
-- **Open, for the owner:** whether the profile lists `git` and `jq` (D1 says yes; `runners add` installs both itself),
-  whether Claude Code is pinned, and whether a runner account gets the global `CLAUDE.md` unchanged (it tells an agent
-  to merge its own pull requests by default).
+- **Decided by the owner (2026-12-04):** the profile lists neither `git` nor `jq` (D1 changes; `runners add` installs
+  both); a runner account's agent CLIs are pinned from `catalog.toml` with background auto-update off; and on a runner
+  account the "Finishing a development branch" section of the global `CLAUDE.md` and `AGENTS.md` is replaced by a
+  runner version (commit, push, report, never merge). Both live in one runner-only module, `runner-account-config`.
+  Default caps: 60% of memory and all cores but one.
