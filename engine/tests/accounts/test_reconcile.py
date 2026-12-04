@@ -7,6 +7,7 @@ from devboost.accounts.config import AccountsError, ManagedUser
 from devboost.core.osinfo import OsInfo
 from devboost.exec.executor import FakeExecutor, Result
 from devboost.model import Ctx
+from tests.scripted import Sequenced
 
 FEDORA = OsInfo("fedora", "fedora", "x86_64")
 ARCH = OsInfo(distro="arch", family="arch", arch="x86_64")
@@ -56,16 +57,24 @@ def test_apply_user_nopasswd_writes_sudoers() -> None:
 
 
 def test_apply_user_disabled_locks_instead_of_creating() -> None:
-    ctx = _ctx(scripts={"getent": Result(0), "id": Result(0, stdout="1005\n")})
+    ctx = _ctx(scripts={
+        "getent": Result(0), "id": Result(0, stdout="1005\n"), "pgrep": Result(1),
+    })
     reconcile.apply_user(ctx, _user(enabled=False))
     calls = ctx.ex.calls  # type: ignore[attr-defined]
     assert ["sudo", "usermod", "-L", "--expiredate", "1", "dev"] in calls
 
 
 def test_delete_user_tears_down_and_removes() -> None:
-    ctx = _ctx(scripts={"id": Result(0, stdout="1005\n"), "findmnt": Result(0, stdout="ext4\n")})
-    reconcile.delete_user(ctx, _user())
-    calls = ctx.ex.calls  # type: ignore[attr-defined]
+    ex = Sequenced(
+        scripts={
+            "id": Result(0, stdout="1005\n"), "findmnt": Result(0, stdout="ext4\n"),
+            "pgrep": Result(1),
+        },
+        seq={("getent", "passwd", "dev"): [Result(0), Result(2)]},  # there, then gone
+    )
+    reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
+    calls = ex.calls
     assert ["sudo", "userdel", "-r", "dev"] in calls
     assert any(c[1] == "rm" and "sudoers.d/devboost-dev" in c[-1] for c in calls)
     assert any(c[1] == "rm" and "50-devboost.conf" in c[-1] for c in calls)
@@ -96,7 +105,7 @@ def _tightening(calls: list[list[str]]) -> dict[str, int]:
         return next(i for i, c in enumerate(calls) if match(c))
 
     return {
-        "admin group": first(lambda c: c[:3] == ["sudo", "gpasswd", "-d"]),
+        "admin group": first(lambda c: c[:2] == ["id", "-nG"]),  # read, then removed
         "sudoers": first(lambda c: c[1:2] == ["mv"] and c[-1] == "/etc/sudoers.d/devboost-dev"),
         "slice": first(lambda c: c[1:4] == ["systemctl", "set-property", "user-1005.slice"]),
         "quota": first(lambda c: c[1:4] == ["btrfs", "qgroup", "limit"]),

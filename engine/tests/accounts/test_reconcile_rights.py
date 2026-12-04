@@ -1,0 +1,140 @@
+"""Removed rights reach running processes; delete and disable leave nothing behind."""
+
+from __future__ import annotations
+
+import pytest
+
+from devboost.accounts import reconcile
+from devboost.accounts.config import AccountsError, ManagedUser
+from devboost.core import log
+from devboost.core.osinfo import OsInfo
+from devboost.exec.executor import Result
+from devboost.model import Ctx
+from tests.scripted import Sequenced
+
+FEDORA = OsInfo("fedora", "fedora", "x86_64")
+UID = Result(0, stdout="1005\n")
+QUIET: dict[tuple[str, ...], list[Result]] = {("pgrep",): [Result(1)]}
+
+
+def _user(**over: object) -> ManagedUser:
+    base = dict(
+        name="dev", enabled=True, shell="/bin/bash", lock_shell=False, linger=False,
+        privilege="none", sudo_commands=(), ram="4G", cpu="50%", tasks=200, disk=None,
+        ssh_authorized_keys=("ssh-ed25519 K me",), bootstrap_profiles=(),
+    )
+    base.update(over)
+    return ManagedUser(**base)  # type: ignore[arg-type]
+
+
+def _ex(groups: list[str], **seq: list[Result]) -> Sequenced:
+    answers: dict[tuple[str, ...], list[Result]] = {
+        ("id", "-u"): [UID],
+        ("id", "-nG", "dev"): [Result(0, stdout=g + "\n") for g in groups],
+        ("cat", "/etc/sudoers.d/devboost-dev"): [Result(1)],
+        **QUIET,
+    }
+    answers.update({tuple(k.split()): v for k, v in seq.items()})
+    return Sequenced(seq=answers)
+
+
+def _index(ex: Sequenced, *prefix: str) -> int:
+    return next(i for i, c in enumerate(ex.calls) if c[: len(prefix)] == list(prefix))
+
+
+def _killed(ex: Sequenced) -> bool:
+    return any(c[:3] == ["sudo", "pkill", "-KILL"] for c in ex.calls)
+
+
+def test_a_removed_admin_group_ends_the_accounts_processes_before_anything_runs_as_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    said: list[str] = []
+    monkeypatch.setattr(log, "warn", said.append)
+    ex = _ex(["dev sudo", "dev"])
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert _index(ex, "sudo", "gpasswd", "-d", "dev", "sudo") \
+        < _index(ex, "sudo", "pkill", "-KILL") < _index(ex, "sudo", "--user=dev")
+    assert any("the sudo group" in m and "processes were ended" in m for m in said)
+
+
+def test_nothing_removed_means_nothing_killed_and_nothing_said(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    said: list[str] = []
+    monkeypatch.setattr(log, "warn", said.append)
+    ex = _ex(["dev"])
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(), drop_groups=("docker",))
+    assert not _killed(ex) and not said
+
+
+def test_a_dropped_group_ends_the_processes() -> None:
+    ex = _ex(["dev docker", "dev docker", "dev"])
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(), drop_groups=("docker",))
+    assert ["sudo", "gpasswd", "-d", "dev", "docker"] in ex.calls
+    assert _killed(ex)
+
+
+def test_a_removed_sudo_rule_ends_the_processes() -> None:
+    had = [Result(0, stdout="#1005 ALL=(ALL) NOPASSWD: /usr/bin/a, /usr/bin/b\n")]
+    ex = _ex(["dev"], **{"cat /etc/sudoers.d/devboost-dev": had})
+    user = _user(privilege="allowlist", sudo_commands=("/usr/bin/a",))
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), user)
+    assert _killed(ex)
+
+
+def test_a_wider_sudo_rule_ends_nothing() -> None:
+    had = [Result(0, stdout="#1005 ALL=(ALL) NOPASSWD: /usr/bin/a\n")]
+    ex = _ex(["dev"], **{"cat /etc/sudoers.d/devboost-dev": had})
+    user = _user(privilege="allowlist", sudo_commands=("/usr/bin/a", "/usr/bin/b"))
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), user)
+    assert not _killed(ex)
+
+
+def test_a_disabled_account_is_tightened_locked_and_left_with_no_process() -> None:
+    ex = _ex(["dev wheel", "dev"])
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(enabled=False, linger=True))
+    assert ["sudo", "gpasswd", "-d", "dev", "wheel"] in ex.calls
+    assert _index(ex, "sudo", "usermod", "-L") < _index(ex, "sudo", "loginctl", "disable-linger")
+    assert _killed(ex)
+    assert not any(c[:2] == ["sudo", "--user=dev"] for c in ex.calls)  # nothing runs as it
+
+
+def test_disable_fails_when_a_process_survives(monkeypatch: pytest.MonkeyPatch) -> None:
+    import devboost.exec.primitives.usermgmt as um
+
+    ex = _ex(["dev"], pgrep=[Result(0)])
+    ticks = iter(range(1000))
+    monkeypatch.setattr(um, "_END_TIMEOUT", 2.0)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    monkeypatch.setattr("time.monotonic", lambda: float(next(ticks)))
+    with pytest.raises(AccountsError, match="still has processes"):
+        reconcile.disable_user(Ctx(os=FEDORA, ex=ex), _user())
+
+
+def test_delete_takes_rights_first_and_caps_last() -> None:
+    ex = _ex(["dev"], **{"getent passwd dev": [Result(0), Result(2)]})
+    reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
+    order = [
+        _index(ex, "sudo", "rm", "-f", "/etc/sudoers.d/devboost-dev"),
+        _index(ex, "sudo", "usermod", "-L"),
+        _index(ex, "sudo", "pkill", "-KILL"),
+        _index(ex, "sudo", "userdel", "-r", "dev"),
+        _index(ex, "sudo", "rm", "-f", "/etc/systemd/system/user-1005.slice.d/50-devboost.conf"),
+    ]
+    assert order == sorted(order)
+
+
+def test_a_failed_userdel_leaves_the_caps_in_place() -> None:
+    ex = _ex(["dev"], userdel=[Result(8)])
+    with pytest.raises(AccountsError, match="userdel"):
+        reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert not any("50-devboost.conf" in c[-1] for c in ex.calls)
+    assert ["sudo", "rm", "-f", "/etc/sudoers.d/devboost-dev"] in ex.calls  # sudo-less
+
+
+def test_an_account_that_is_already_gone_only_loses_its_sudoers_file() -> None:
+    ex = _ex(["dev"], **{"getent passwd dev": [Result(2)]})
+    reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert ex.calls[0] == ["sudo", "rm", "-f", "/etc/sudoers.d/devboost-dev"]
+    assert not any("userdel" in c for c in ex.calls)

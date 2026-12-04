@@ -43,3 +43,33 @@ class Scripted(FakeExecutor):
             if key[:n] in self.answers:
                 return self.answers[key[:n]]
         return default
+
+
+@dataclass
+class Sequenced(FakeExecutor):
+    """``seq`` maps an argv prefix to its answers in call order; the last one repeats.
+    For code that asks the same question before and after it acts (``id -nG``, ``pgrep``).
+    The longest matching prefix wins, then ``scripts`` (by argv[0]), then Result(0)."""
+
+    seq: dict[tuple[str, ...], list[Result]] = field(default_factory=dict)
+
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        sudo: bool = False,
+        stdin: str | None = None,
+        env: Mapping[str, str] | None = None,
+        cwd: Path | None = None,
+        interactive: bool = False,
+        timeout: float | None = None,
+    ) -> Result:
+        default = super().run(
+            argv, sudo=sudo, stdin=stdin, env=env, cwd=cwd, interactive=interactive
+        )
+        key = tuple(argv)
+        for n in range(len(key), 0, -1):
+            answers = self.seq.get(key[:n])
+            if answers:
+                return answers.pop(0) if len(answers) > 1 else answers[0]
+        return default

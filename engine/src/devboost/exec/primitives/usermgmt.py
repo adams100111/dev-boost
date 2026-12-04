@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import re
+import time
+from collections.abc import Callable, Iterable
+
 from devboost.core import log
-from devboost.exec.executor import DemotingExecutor
+from devboost.exec.executor import DemotingExecutor, account_name_problem, system_scoped
 from devboost.model import Ctx
 
 
@@ -12,7 +16,11 @@ def exists(ctx: Ctx, user: str) -> bool:
 
 
 def uid_of(ctx: Ctx, user: str) -> int:
-    return int(ctx.ex.run(["id", "-u", user]).stdout.strip())
+    res = ctx.ex.run(["id", "-u", user])
+    text = res.stdout.strip()
+    if not res.ok or not text.isdigit():
+        raise AccountsError(f"could not read the uid of {user!r} (id exit {res.code})")
+    return int(text)
 
 
 #: login.defs(5): "The default value for UID_MIN (resp. UID_MAX) is 1000 (resp. 60000)."
@@ -52,6 +60,12 @@ def ensure_user(ctx: Ctx, user: str, *, shell: str, home: str | None = None) -> 
         res = ctx.ex.run(argv, sudo=True)
         if not res.ok:
             raise AccountsError(f"useradd failed for {user!r} (exit {res.code})")
+    elif _login_shell(ctx, user) != shell:
+        # A shell (or lock_shell) changed in users.toml has to reach the account that
+        # already exists: useradd only ran the first time.
+        res = ctx.ex.run(["usermod", "-s", shell, user], sudo=True)
+        if not res.ok:
+            raise AccountsError(f"could not set the shell of {user!r} (usermod exit {res.code})")
     if home is not None:
         # A home given by path was made by root before the user existed (the btrfs
         # subvolume), and `useradd -m` leaves a directory that already exists as it is.
@@ -60,6 +74,12 @@ def ensure_user(ctx: Ctx, user: str, *, shell: str, home: str | None = None) -> 
         own = ctx.ex.run(["chown", "-h", f"{user}:", home], sudo=True)
         if not own.ok:
             raise AccountsError(f"could not hand {home} to {user!r} (exit {own.code})")
+
+
+def _login_shell(ctx: Ctx, user: str) -> str | None:
+    """The shell in *user*'s passwd entry, or None when the entry cannot be read."""
+    fields = ctx.ex.run(["getent", "passwd", user]).stdout.strip().split(":")
+    return fields[6] if len(fields) == 7 else None
 
 
 #: Runs as the account (``DemotingExecutor.run_script``); the keys arrive on stdin.
@@ -86,13 +106,14 @@ def set_authorized_keys(ctx: Ctx, user: str, keys: tuple[str, ...]) -> None:
     path would follow it (`authorized_keys -> /etc/shadow`); the account's own write is
     held to the account's rights by the kernel. Keys go on stdin, never in argv.
 
+    The file holds exactly *keys*: with none, it is emptied, so a key taken out of
+    users.toml stops working.
+
     Raises ``AccountsError`` when the write fails or does not finish in time. The
     account can make it fail, so callers run it after everything root enforces.
     """
-    if not keys:
-        return
     res = DemotingExecutor(ctx.ex, user).run_script(
-        _WRITE_KEYS, stdin="\n".join(keys) + "\n", timeout=_KEYS_TIMEOUT
+        _WRITE_KEYS, stdin="".join(f"{key}\n" for key in keys), timeout=_KEYS_TIMEOUT
     )
     if not res.ok:
         # stderr is the account's to write: cleaned and capped before it is shown.
@@ -114,13 +135,72 @@ def unlock(ctx: Ctx, user: str) -> None:
     ctx.ex.run(["usermod", "-e", "", user], sudo=True)
 
 
-def terminate_sessions(ctx: Ctx, user: str) -> None:
+#: Seconds ``end_processes`` keeps killing before it gives up and raises.
+_END_TIMEOUT = 30.0
+#: pgrep(1) selects by effective (``-u``) and by real (``-U``) user id; a set-user-ID
+#: program the account started has only the real one. Both are asked and both are killed.
+_BY_UID = ("-u", "-U")
+
+
+def has_processes(ctx: Ctx, uid: int) -> bool:
+    """Does any process run with *uid* as its effective or real user id?
+
+    pgrep(1), EXIT STATUS: "0 One or more processes matched the criteria ... 1 No
+    processes matched". Any other status is an error here, never "none".
+    """
+    for by in _BY_UID:
+        res = ctx.ex.run(["pgrep", by, str(uid)])
+        if res.code == 0:
+            return True
+        if res.code != 1:
+            raise AccountsError(
+                f"could not list the processes of uid {uid} (pgrep exit {res.code})"
+            )
+    return False
+
+
+def end_processes(
+    ctx: Ctx,
+    user: str,
+    uid: int,
+    *,
+    timeout: float | None = None,
+    sleep: Callable[[float], None] | None = None,
+    clock: Callable[[], float] | None = None,
+) -> None:
+    """End every session and process of *user*, and prove that none is left.
+
+    ``loginctl terminate-user`` first (logind stops the sessions and the user manager);
+    its result is not relied on. Then SIGKILL by numeric uid, again and again, because a
+    process that forks between the listing and the signal survives one round, and
+    because processes outside the user slice (started through cron, ``at`` or a
+    container) are not logind's. Raises ``AccountsError`` when a process is still there
+    after *timeout* seconds: the caller must not go on as if the account were quiet.
+    """
+    timeout = _END_TIMEOUT if timeout is None else timeout
+    sleep, clock = sleep or time.sleep, clock or time.monotonic
     ctx.ex.run(["loginctl", "terminate-user", user], sudo=True)
-    ctx.ex.run(["pkill", "-u", user], sudo=True)
+    deadline = clock() + timeout
+    while True:
+        for by in _BY_UID:
+            ctx.ex.run(["pkill", "-KILL", by, str(uid)], sudo=True)
+        if not has_processes(ctx, uid):
+            return
+        if clock() >= deadline:
+            raise AccountsError(
+                f"{user} (uid {uid}) still has processes after {timeout:.0f}s of SIGKILL"
+            )
+        sleep(0.2)
 
 
 def delete(ctx: Ctx, user: str) -> None:
-    ctx.ex.run(["userdel", "-r", user], sudo=True)
+    """``userdel -r``, checked twice: its exit status, and that the account is gone."""
+    res = ctx.ex.run(["userdel", "-r", user], sudo=True)
+    if not res.ok:
+        said = log.printable(res.stderr.strip(), limit=300, one_line=True)
+        raise AccountsError(f"userdel failed for {user!r} (exit {res.code}) {said}".rstrip())
+    if exists(ctx, user):
+        raise AccountsError(f"{user!r} still exists after userdel")
 
 
 def enable_linger(ctx: Ctx, user: str) -> None:
@@ -140,9 +220,42 @@ from devboost.accounts.config import AccountsError, Privilege  # noqa: E402
 _STAGE = "/etc/sudoers.d/.devboost-stage"
 
 
+#: The groups the stock sudoers of the supported distros give sudo to: ``wheel`` (Fedora,
+#: Arch) and ``sudo`` (Debian, Ubuntu). A host can have both.
+ADMIN_GROUPS = ("wheel", "sudo")
+
+
+def groups_of(ctx: Ctx, user: str) -> set[str]:
+    """The account's groups as the system's own ``id`` reports them (system PATH).
+
+    A read that fails raises: "in no group" must never be a guess.
+    """
+    res = system_scoped(ctx.ex).run(["id", "-nG", user])
+    if not res.ok:
+        raise AccountsError(f"could not read the groups of {user!r} (id exit {res.code})")
+    return set(res.stdout.split())
+
+
 def in_admin_group(ctx: Ctx, user: str) -> bool:
-    groups = ctx.ex.run(["id", "-nG", user]).stdout.split()
-    return "wheel" in groups or "sudo" in groups
+    return bool(groups_of(ctx, user) & set(ADMIN_GROUPS))
+
+
+def remove_from_groups(ctx: Ctx, user: str, groups: Iterable[str]) -> list[str]:
+    """Take *user* out of each of *groups* it is in; return the ones it was taken out of.
+
+    The membership is read before and after. A group the account is still in afterwards
+    raises ``AccountsError``; nothing is reported for a group it was never in.
+    """
+    wanted = list(groups)
+    before = groups_of(ctx, user)
+    removed = [g for g in wanted if g in before]
+    for group in removed:
+        ctx.ex.run(["gpasswd", "-d", user, group], sudo=True)
+    if removed:
+        left = [g for g in removed if g in groups_of(ctx, user)]
+        if left:
+            raise AccountsError(f"{user} is still in {', '.join(left)} after gpasswd -d")
+    return removed
 
 
 def add_admin_group(ctx: Ctx, user: str) -> None:
@@ -151,9 +264,34 @@ def add_admin_group(ctx: Ctx, user: str) -> None:
         raise AccountsError(f"failed adding {user!r} to admin group (exit {res.code})")
 
 
-def remove_admin_group(ctx: Ctx, user: str) -> None:
-    # Best-effort: drop from whichever admin group exists; ignore "not a member".
-    ctx.ex.run(["gpasswd", "-d", user, admin_group(ctx)], sudo=True)
+def remove_admin_group(ctx: Ctx, user: str) -> list[str]:
+    """Out of every admin group this host has; the groups it was really taken out of."""
+    return remove_from_groups(ctx, user, ADMIN_GROUPS)
+
+
+_NOT_ALLOWED = "is not allowed to run sudo"
+_MAY_RUN = "may run the following commands"
+
+
+def sudo_rights(ctx: Ctx, user: str) -> list[str] | None:
+    """What sudo itself says *user* may run, one entry per rule; None when unreadable.
+
+    ``sudo -l -U user``, asked by root. sudo(8): "-U user ... Used in conjunction with
+    the -l option to list the privileges for user instead of for the invoking user", and
+    "If the -l option was specified without a command, sudo will exit with a value of 0
+    if the user is allowed to run sudo". sudo-rs exits 1 for a user with no rule. So the
+    exit status alone decides nothing here: the answer is the list under "may run the
+    following commands", or the sentence "is not allowed to run sudo"; anything else is
+    None ("could not check"), never "no rights".
+    """
+    res = ctx.ex.run(["sudo", "-n", "-l", "-U", user], sudo=True)
+    lines = res.stdout.splitlines()
+    start = next((i for i, ln in enumerate(lines) if _MAY_RUN in ln), None)
+    if start is not None:
+        return [ln.strip() for ln in lines[start + 1:] if ln.strip()]
+    if _NOT_ALLOWED in res.stdout or _NOT_ALLOWED in res.stderr:
+        return []
+    return None
 
 
 def sudoers_path(user: str) -> str:
@@ -193,6 +331,43 @@ def write_sudoers(ctx: Ctx, user: str, content: str) -> None:
 
 def remove_sudoers(ctx: Ctx, user: str) -> None:
     ctx.ex.run(["rm", "-f", sudoers_path(user)], sudo=True)
+
+
+def read_sudoers(ctx: Ctx, user: str) -> str:
+    """The text of *user*'s drop-in, empty when there is none."""
+    res = ctx.ex.run(["cat", sudoers_path(user)], sudo=True)
+    return res.stdout if res.ok else ""
+
+
+_SUDOERS_UID = re.compile(r"#(\d+)\s")
+
+
+def prune_stale_sudoers(ctx: Ctx) -> list[str]:
+    """Remove dev-boost drop-ins whose ``#uid`` is no longer their account's uid.
+
+    A drop-in names its account by uid (``sudoers_content``). When the account was
+    removed outside dev-boost, the file stays, and the next user to get that uid gets
+    its sudo. A file whose name is not an account name, or that does not start with a
+    ``#uid``, is not dev-boost's to judge and is left alone. Returns the names removed.
+    """
+    found = ctx.ex.run(
+        ["find", "/etc/sudoers.d", "-maxdepth", "1", "-type", "f", "-name", "devboost-*"],
+        sudo=True,
+    )
+    removed: list[str] = []
+    for path in found.stdout.splitlines():
+        name = path.rsplit("/", 1)[-1].removeprefix("devboost-").replace("%2E", ".")
+        if account_name_problem(name) or path != sudoers_path(name):
+            continue
+        uid = _SUDOERS_UID.match(read_sudoers(ctx, name))
+        if uid is None:
+            continue
+        now = ctx.ex.run(["id", "-u", name])
+        if now.ok and now.stdout.strip() == uid.group(1):
+            continue
+        remove_sudoers(ctx, name)
+        removed.append(name)
+    return removed
 
 
 # ---------------------------------------------------------------------------

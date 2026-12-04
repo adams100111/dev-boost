@@ -64,7 +64,7 @@ def test_lock_sets_password_lock_and_expiry() -> None:
 
 
 def test_delete_removes_home() -> None:
-    ctx = _ctx()
+    ctx = _ctx(scripts={"getent": Result(2)})  # gone afterwards
     usermgmt.delete(ctx, "dev")
     assert ["sudo", "userdel", "-r", "dev"] in ctx.ex.calls  # type: ignore[attr-defined]
 
@@ -73,13 +73,6 @@ def test_ensure_user_creates_with_explicit_home() -> None:
     ctx = _ctx(scripts={"getent": Result(2)})  # user absent
     usermgmt.ensure_user(ctx, "dev", shell="/bin/bash", home="/home/dev")
     assert ["sudo", "useradd", "-m", "-s", "/bin/bash", "-d", "/home/dev", "dev"] in ctx.ex.calls  # type: ignore[attr-defined]
-
-
-def test_terminate_sessions_ignores_nonzero_exits() -> None:
-    ctx = _ctx(scripts={"loginctl": Result(1), "pkill": Result(1)})
-    usermgmt.terminate_sessions(ctx, "dev")  # must not raise
-    assert ["sudo", "loginctl", "terminate-user", "dev"] in ctx.ex.calls  # type: ignore[attr-defined]
-    assert ["sudo", "pkill", "-u", "dev"] in ctx.ex.calls  # type: ignore[attr-defined]
 
 
 def test_sudoers_content_none_for_basic_tiers() -> None:
@@ -330,12 +323,6 @@ def test_the_accounts_stderr_is_made_printable_in_the_error() -> None:
     text = str(err.value)
     assert "denied" in text and "\x1b" not in text and "\x07" not in text
     assert "\n" not in text and len(text) < 600
-
-
-def test_no_keys_runs_nothing() -> None:
-    ex = _Stdin()
-    usermgmt.set_authorized_keys(Ctx(os=FEDORA, ex=ex), "dev", ())
-    assert ex.calls == []
 
 
 # The script itself, run for real as this test's user with HOME in tmp_path: what the
