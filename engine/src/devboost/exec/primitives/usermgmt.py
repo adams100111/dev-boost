@@ -159,18 +159,19 @@ def has_processes(ctx: Ctx, uid: int) -> bool:
     only its own processes, and an unprivileged pgrep would answer "none".
 
     pgrep(1), EXIT STATUS: "0 One or more processes matched the criteria ... 1 No
-    processes matched". Any other status is an error here, never "none". sudo(8), EXIT
-    VALUE: "if there is a configuration/permission problem or if the given command
-    cannot be executed, sudo exits with a value of 1" and says why on standard error,
-    where a pgrep that matched nothing writes nothing: so status 1 is "none" only with
-    nothing on standard error.
+    processes matched". Any other status is an error here, never "none".
+
+    Status 1 alone proves nothing: sudo(8), EXIT VALUE, "if there is a
+    configuration/permission problem or if the given command cannot be executed, sudo
+    exits with a value of 1". So ``end_processes`` does not rest on this answer: root's
+    process table (``_others_of``, which raises when it cannot be read) says it too.
     """
     root = system_scoped(ctx.ex)
     for by in _BY_UID:
         res = root.run(["pgrep", by, str(uid)], sudo=True)
         if res.code == 0:
             return True
-        if res.code != 1 or res.stderr.strip():
+        if res.code != 1:
             raise AccountsError(
                 f"could not list the processes of uid {uid} (pgrep exit {res.code})"
             )
@@ -222,9 +223,10 @@ def _in_slice(cgroup: str, uid: int) -> bool:
     return f"user-{uid}.slice" in cgroup.split("/")
 
 
-def _others_of(ctx: Ctx, uid: int, ranges: list[range]) -> tuple[set[int], int]:
-    """What the account still runs under an id that is not its own: the subordinate
-    uids in use, and the number of processes in its slice under any other uid.
+def _others_of(ctx: Ctx, uid: int, ranges: list[range]) -> tuple[bool, set[int], int]:
+    """What root's process table shows of the account: whether a process has its uid
+    (effective or real), the subordinate uids in use, and the number of processes in
+    its slice under any other uid.
 
     One listing by root. ps(1): "-e Select all processes"; "-o format User-defined
     format ... If all column headers are empty (ps -o pid= -o comm=) then the header
@@ -243,16 +245,18 @@ def _others_of(ctx: Ctx, uid: int, ranges: list[range]) -> tuple[set[int], int]:
         len(f) < 3 or not (f[1].isdigit() and f[2].isdigit()) for f in lines
     ):
         raise AccountsError(f"could not read the process table (ps exit {res.code})")
+    own = False
     subs: set[int] = set()
     in_slice = 0
     for fields in lines:
         ids = {int(fields[1]), int(fields[2])}
         mine = {i for i in ids if any(i in r for r in ranges)}
         subs |= mine
+        own = own or uid in ids
         cgroup = fields[3] if len(fields) == 4 else ""
         if not mine and uid not in ids and _in_slice(cgroup, uid):
             in_slice += 1
-    return subs, in_slice
+    return own, subs, in_slice
 
 
 def end_processes(
@@ -282,8 +286,9 @@ def end_processes(
     - SIGKILL by each subordinate uid in use (``subuid_ranges``), by uid like the rest:
       a pid from a listing may belong to another process by the time it is signalled.
 
-    The proof is root's own listing: no process with the uid (``has_processes``), none
-    under a subordinate uid and none of any other uid in the slice (``_others_of``).
+    The proof is root's own listing: no process with the uid (in the process table,
+    ``_others_of``, and for pgrep, ``has_processes``), none under a subordinate uid and
+    none of any other uid in the slice.
     Raises ``AccountsError`` when something is still there after *timeout* seconds: the
     caller must not go on as if the account were quiet.
     """
@@ -299,11 +304,11 @@ def end_processes(
         )
         for by in _BY_UID:
             root.run(["pkill", "-KILL", by, str(uid)], sudo=True)
-        subs, in_slice = _others_of(ctx, uid, ranges)
+        listed, subs, in_slice = _others_of(ctx, uid, ranges)
         for sub in sorted(subs):
             for by in _BY_UID:
                 root.run(["pkill", "-KILL", by, str(sub)], sudo=True)
-        own = has_processes(ctx, uid)
+        own = has_processes(ctx, uid) or listed
         if not (own or subs or in_slice):
             return
         if clock() >= deadline:
@@ -565,13 +570,21 @@ def _slice_props(ram: str | None, cpu: str | None, tasks: int | None) -> list[st
 
 
 def set_slice(ctx: Ctx, uid: int, *, ram: str | None, cpu: str | None, tasks: int | None) -> None:
-    """Cap the slice with what is given, and take off every cap that is not: a cap
-    removed from users.toml has to leave the account that already has it."""
+    """Cap the slice with what is given, and take off every cap of dev-boost's that is
+    not: a cap removed from users.toml has to leave the account that already has it.
+
+    Only what an earlier call here left (``_set_caps``, the drop-in) is taken off. An
+    account dev-boost never capped is not touched: the reset would replace the
+    distribution's own default for a user slice.
+    """
     text = slice_dropin_text(ram, cpu, tasks)
-    if text is None:
-        clear_slice(ctx, uid)
-        return
     d = _slice_dir(uid)
+    if text is None:
+        had = _set_caps(ctx, uid, _CAPS)
+        if had or ctx.ex.run(["test", "-e", f"{d}/50-devboost.conf"]).ok:
+            ctx.ex.run(["rm", "-f", f"{d}/50-devboost.conf"], sudo=True)
+            _take_off(ctx, uid, had)
+        return
     ctx.ex.run(["install", "-d", "-m", "755", d], sudo=True)
     ctx.ex.run(["tee", f"{d}/50-devboost.conf"], sudo=True, stdin=text)
     ctx.ex.run(["systemctl", "daemon-reload"], sudo=True)
@@ -579,29 +592,45 @@ def set_slice(ctx: Ctx, uid: int, *, ram: str | None, cpu: str | None, tasks: in
     res = ctx.ex.run(["systemctl", "set-property", f"user-{uid}.slice", *props], sudo=True)
     if not res.ok:
         raise AccountsError(f"failed applying resource caps to user-{uid}.slice (exit {res.code})")
-    dropped = tuple(c for c in _CAPS if not any(p.startswith(f"{c}=") for p in props))
+    unset = tuple(c for c in _CAPS if not any(p.startswith(f"{c}=") for p in props))
+    dropped = _set_caps(ctx, uid, unset)
     if dropped:
-        clear_slice(ctx, uid, dropped)
+        _take_off(ctx, uid, dropped)
 
 
-def clear_slice(ctx: Ctx, uid: int, caps: tuple[str, ...] = _CAPS) -> None:
-    """Take *caps* (all of them by default) off the slice, now and for the next boot.
-
-    With all of them, dev-boost's drop-in goes too. Then the files ``set_slice``'s own
-    `systemctl set-property` left under system.control, and only those: they are read
-    before the runtime ones, so left there they would win over the reset below and
-    bring the caps back at the next boot. Another drop-in an admin put there stays.
-    """
-    if caps == _CAPS:
-        ctx.ex.run(["rm", "-f", f"{_slice_dir(uid)}/50-devboost.conf"], sudo=True)
-    kept = [f"{_control_dir(uid)}/50-{cap}.conf" for cap in caps]
-    ctx.ex.run(["rm", "-f", *kept], sudo=True)
-    ctx.ex.run(["systemctl", "daemon-reload"], sudo=True)
-    ctx.ex.run(
-        ["systemctl", "set-property", "--runtime", f"user-{uid}.slice",
-         *(f"{cap}=" for cap in caps)],
-        sudo=True,
+def _set_caps(ctx: Ctx, uid: int, caps: tuple[str, ...]) -> tuple[str, ...]:
+    """Those of *caps* that an earlier `systemctl set-property` of ``set_slice`` made
+    persistent for the slice: each has its file under system.control."""
+    return tuple(
+        c for c in caps if ctx.ex.run(["test", "-e", f"{_control_dir(uid)}/50-{c}.conf"]).ok
     )
+
+
+def _take_off(ctx: Ctx, uid: int, caps: tuple[str, ...]) -> None:
+    """Take *caps* off the slice, now and for the next boot.
+
+    The files ``set_slice``'s own `systemctl set-property` left under system.control
+    go, and only those: they are read before the runtime ones, so left there they would
+    win over the reset below and bring the caps back at the next boot. Another drop-in
+    an admin put there stays. Then systemd reads its files again, and the running slice
+    is reset.
+    """
+    if caps:
+        kept = [f"{_control_dir(uid)}/50-{cap}.conf" for cap in caps]
+        ctx.ex.run(["rm", "-f", *kept], sudo=True)
+    ctx.ex.run(["systemctl", "daemon-reload"], sudo=True)
+    if caps:
+        ctx.ex.run(
+            ["systemctl", "set-property", "--runtime", f"user-{uid}.slice",
+             *(f"{cap}=" for cap in caps)],
+            sudo=True,
+        )
+
+
+def clear_slice(ctx: Ctx, uid: int) -> None:
+    """Take every cap of dev-boost's off the slice: its drop-in, then ``_take_off``."""
+    ctx.ex.run(["rm", "-f", f"{_slice_dir(uid)}/50-devboost.conf"], sudo=True)
+    _take_off(ctx, uid, _CAPS)
 
 
 def revert_slice(ctx: Ctx, uid: int) -> None:

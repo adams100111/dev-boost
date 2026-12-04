@@ -145,10 +145,25 @@ RELOAD = ["sudo", "systemctl", "daemon-reload"]
 
 def test_set_slice_with_no_cap_clears_what_an_earlier_apply_set() -> None:
     """Caps taken out of users.toml have to leave the account that already has them."""
-    ctx = _ctx()
+    ctx = _ctx()  # `test -e` answers: every file of an earlier apply is there
     usermgmt.set_slice(ctx, 1005, ram=None, cpu=None, tasks=None)
     usermgmt.clear_slice(cleared := _ctx(), 1005)
-    assert ctx.ex.calls == cleared.ex.calls != []  # type: ignore[attr-defined]
+    did = [c for c in ctx.ex.calls if c[0] != "test"]  # type: ignore[attr-defined]
+    assert did == cleared.ex.calls != []  # type: ignore[attr-defined]
+
+
+def test_set_slice_with_no_cap_leaves_an_account_that_never_had_one_alone() -> None:
+    """Nothing of dev-boost's is there, so nothing is reset: the distribution's own
+    defaults for a user slice stay as they are."""
+    ctx = _ctx(scripts={"test": Result(1)})
+    usermgmt.set_slice(ctx, 1005, ram=None, cpu=None, tasks=None)
+    assert not [c for c in ctx.ex.calls if c[0] != "test"]  # type: ignore[attr-defined]
+
+
+def test_set_slice_resets_only_a_dropped_cap_that_dev_boost_had_set() -> None:
+    ctx = _ctx(scripts={"test": Result(1)})
+    usermgmt.set_slice(ctx, 1005, ram=None, cpu="50%", tasks=None)
+    assert not any(c[1] == "rm" or "--runtime" in c for c in ctx.ex.calls)  # type: ignore[attr-defined]
 
 
 def test_clear_slice_removes_what_set_property_made_persistent_then_resets() -> None:

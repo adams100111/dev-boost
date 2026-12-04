@@ -199,11 +199,22 @@ def test_the_slice_itself_with_nothing_below_it_counts() -> None:
         _end(_quiet(ps=[_ps("77 0 0 0::/user.slice/user-1005.slice")]), **_ticking())
 
 
-def test_a_sudo_that_fails_is_not_taken_for_no_process() -> None:
-    """sudo's own failure is exit 1 too, the status pgrep gives for "none"."""
-    refused = Result(1, stderr="sudo: a password is required\n")
-    with pytest.raises(AccountsError, match="list"):
-        _end(_quiet(pgrep=[refused]))
+REFUSED = Result(1, stderr="sudo: a password is required\n")
+
+
+def test_a_sudo_that_fails_for_pgrep_is_not_taken_for_no_process() -> None:
+    """sudo's own failure is exit 1 too, the status pgrep gives for "none": root's
+    process table, which raises when it cannot be read, has the last word."""
+    ex = _quiet(pgrep=[REFUSED], ps=[_ps("640 1005 1005 0::/system.slice/cron.service")])
+    with pytest.raises(AccountsError, match="under its own uid"):
+        _end(ex, **_ticking())
+    _end(_quiet(pgrep=[REFUSED], ps=[_ps("641 0 1005 -"), PS_QUIET]))  # real uid; then gone
+
+
+def test_a_warning_from_sudo_does_not_make_a_quiet_account_an_error() -> None:
+    """sudo can warn on standard error and still run the command."""
+    warned = Result(1, stderr="sudo: unable to resolve host box: Name or service not known\n")
+    _end(_quiet(pgrep=[warned]))
 
 
 @pytest.mark.parametrize("ps", [Result(1), Result(0, stdout=""), Result(0, stdout="x y z\n")])
