@@ -261,9 +261,10 @@ def delete(
     try:
         reconcile.delete_user(ctx, user, purge=purge)
     except AccountsError as exc:
-        # Still listed: the account is locked, capped and without sudo, and the next
-        # `accounts delete` finishes the job.
-        log.error(f"{name}: not deleted, and still managed — {_said(exc)}")
+        # Still listed. Before `userdel` the account is locked and without the sudo
+        # dev-boost gave it; after it, only what was set for its uid is left. Either
+        # way the next `accounts delete` finishes the job.
+        log.error(f"{name}: delete did not finish, and it is still managed — {_said(exc)}")
         raise typer.Exit(1) from exc
     users.pop(name, None)
     users.invalid.pop(name, None)

@@ -256,31 +256,71 @@ def enable_user(ctx: Ctx, user: ManagedUser) -> None:
     apply_user(ctx, user)
 
 
+def _left_uid(name: str) -> int | None:
+    """The uid ``delete_user`` wrote in *name*'s marker before `userdel`, if any."""
+    try:
+        text = kill_marker(name).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return int(text) if text.isdigit() else None
+
+
 def delete_user(ctx: Ctx, user: ManagedUser, *, purge: bool = False) -> None:
-    """Remove the account. Any failure raises with the account locked, capped and
-    without sudo, and the caller keeps it in the registry.
+    """Remove the account and what was set for its uid. Any failure raises, and the
+    caller keeps the account in the registry; running it again finishes the job.
 
     What gives the account rights goes first (the sudoers drop-in, the admin groups):
-    a delete that stops half-way must never leave it with more than it had. What holds
-    it down (the caps, the quota) goes last, only once ``userdel`` has succeeded and the
-    account is really gone, so a surviving process is never left uncapped.
+    a delete that stops half-way must never leave it with more than it had. Until
+    ``userdel`` has succeeded the account is locked, without those rights, and under
+    whatever caps the last apply set: what holds it down (the caps, the quota) goes
+    last, once the account is really gone, so a surviving process is never left
+    uncapped. Its other groups (``docker``) go with ``userdel``: a process keeps the
+    groups it started with until it is killed, whenever the membership is removed.
+
+    The uid is written in root's marker before ``userdel``: afterwards no name leads to
+    it, and a clean-up that failed could not be run again. Everything of the clean-up
+    is tried; the marker goes last, and only when nothing failed.
     """
     um.remove_sudoers(ctx, user.name)
-    if not um.exists(ctx, user.name):
-        return
-    uid = um.uid_of(ctx, user.name)
-    um.lock(ctx, user.name)
-    um.remove_admin_group(ctx, user.name)
-    um.disable_linger(ctx, user.name)
-    um.end_processes(ctx, user.name, uid)
-    um.delete(ctx, user.name)
-    _root(ctx, "rm", "-f", str(kill_marker(user.name)))
+    marker = str(kill_marker(user.name))
+    if um.exists(ctx, user.name):
+        uid = um.uid_of(ctx, user.name)
+        um.lock(ctx, user.name)
+        um.remove_admin_group(ctx, user.name)
+        um.disable_linger(ctx, user.name)
+        um.end_processes(ctx, user.name, uid)
+        if not ctx.ex.run(["tee", marker], sudo=True, stdin=f"{uid}\n").ok:
+            raise AccountsError(f"could not write {marker}; {user.name} was not removed")
+        um.delete(ctx, user.name)
+    else:
+        left = _left_uid(user.name)
+        if left is not None and ctx.ex.run(["getent", "passwd", str(left)]).ok:
+            log.warn(
+                f"{user.name}: its uid {left} now belongs to another account, so nothing "
+                f"set for that uid was removed — check `systemctl cat user-{left}.slice`"
+            )
+            left = None
+        if left is None:
+            _root(ctx, "rm", "-f", marker)
+            return
+        uid = left
+    failed: AccountsError | None = None
     um.clear_slice(ctx, uid)
+    try:
+        um.revert_slice(ctx, uid)
+    except AccountsError as exc:
+        failed = exc
     if user.disk is not None:
         # By uid: the name is gone, and the uid may be handed to the next account.
         um.clear_quota(ctx, str(uid), home_of(user))
     if purge:
         ctx.ex.run(["find", "/", "-xdev", "-uid", str(uid), "-delete"], sudo=True)
+    if failed is not None:
+        raise AccountsError(
+            f"{user.name} is gone, but what was set for its uid {uid} is not all removed "
+            f"({failed}); run `devboost accounts delete {user.name}` again"
+        )
+    _root(ctx, "rm", "-f", marker)
 
 
 def save(ctx: Ctx, users: Mapping[str, ManagedUser]) -> None:

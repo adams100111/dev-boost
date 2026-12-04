@@ -362,3 +362,81 @@ def test_a_disabled_account_has_lost_its_rights_and_is_capped_before_a_kill_that
     ]
     assert order == sorted(order)
     assert not _has(ex, "sudo", "rm", "-f", marker)
+
+
+# --- delete: nothing of the uid is left for the next account to inherit ------------------
+
+REVERT = ["sudo", "systemctl", "revert", "user-1005.slice"]
+GONE = {"getent passwd dev": [Result(2)], "getent passwd 1005": [Result(2)]}
+
+
+class _Stdin(Sequenced):
+    """Also keeps what each command was given on standard input, by argv."""
+
+    def run(self, argv, *, stdin=None, **kw):  # type: ignore[no-untyped-def]
+        self.__dict__.setdefault("stdins", {})[tuple(argv)] = stdin
+        return super().run(argv, stdin=stdin, **kw)
+
+
+def _left_marker(text: str) -> str:
+    marker = reconcile.kill_marker("dev")
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(text, encoding="utf-8")
+    return str(marker)
+
+
+def test_delete_reverts_the_slice_once_the_account_is_gone() -> None:
+    """`systemctl set-property` left files for the uid; the next account with that uid
+    would start with these caps."""
+    ex = _Stdin(seq={**_ex(["dev"]).seq, ("getent", "passwd", "dev"): [Result(0), Result(2)]})
+    reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
+    marker = str(reconcile.kill_marker("dev"))
+    order = [
+        _index(ex, "sudo", "pkill", "-KILL"),
+        _index(ex, "sudo", "tee", marker),  # the uid, kept for a delete that is run again
+        _index(ex, "sudo", "userdel", "-r", "dev"),
+        _index(ex, *REVERT),
+        _index(ex, "sudo", "rm", "-f", marker),
+    ]
+    assert order == sorted(order)
+    assert ex.stdins[("tee", marker)] == "1005\n"  # type: ignore[attr-defined]
+
+
+def test_a_delete_whose_cleanup_failed_is_finished_when_it_is_run_again() -> None:
+    """`userdel` worked, the revert did not: the name is gone from passwd, so the uid
+    comes from root's marker."""
+    ex = _ex(["dev"], systemctl=[Result(1)], **{"getent passwd dev": [Result(0), Result(2)]})
+    user = _user(disk="10G")
+    with pytest.raises(AccountsError, match="dev is gone, but .*run .*delete.* again"):
+        reconcile.delete_user(Ctx(os=FEDORA, ex=ex), user, purge=True)
+    marker = str(reconcile.kill_marker("dev"))
+    assert not _has(ex, "sudo", "rm", "-f", marker)
+    # What comes after the revert still ran.
+    assert _index(ex, *REVERT) < _index(ex, "sudo", "find", "/", "-xdev", "-uid", "1005")
+
+    marker = _left_marker("1005\n")
+    ex = _ex(["dev"], **GONE)
+    reconcile.delete_user(Ctx(os=FEDORA, ex=ex), user)
+    assert not _has(ex, "sudo", "userdel")
+    assert _index(ex, *REVERT) < _index(ex, "sudo", "rm", "-f", marker)
+    assert _has(ex, "sudo", "rm", "-f", "/etc/systemd/system/user-1005.slice.d/50-devboost.conf")
+
+
+def test_a_uid_that_now_belongs_to_another_account_is_left_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    said: list[str] = []
+    monkeypatch.setattr(log, "warn", said.append)
+    marker = _left_marker("1005\n")
+    ex = _ex(["dev"], **{"getent passwd dev": [Result(2)]})  # `getent passwd 1005` answers
+    reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user(), purge=True)
+    assert not _has(ex, *REVERT) and not _has(ex, "sudo", "find")
+    assert _has(ex, "sudo", "rm", "-f", marker)
+    assert any("1005" in m and "user-1005.slice" in m for m in said)
+
+
+def test_a_marker_without_a_uid_is_only_removed() -> None:
+    marker = _left_marker("")  # a kill that was pending when the account went
+    ex = _ex(["dev"], **GONE)
+    reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert not _has(ex, *REVERT) and _has(ex, "sudo", "rm", "-f", marker)

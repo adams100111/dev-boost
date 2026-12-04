@@ -138,10 +138,73 @@ def test_set_slice_writes_dropin_reloads_and_sets_property() -> None:
     assert any(c[1:4] == ["systemctl", "set-property", "user-1005.slice"] for c in calls)
 
 
-def test_set_slice_noop_when_all_unset() -> None:
+CONTROL = "/etc/systemd/system.control/user-1005.slice.d"
+DROPIN = "/etc/systemd/system/user-1005.slice.d/50-devboost.conf"
+RELOAD = ["sudo", "systemctl", "daemon-reload"]
+
+
+def test_set_slice_with_no_cap_clears_what_an_earlier_apply_set() -> None:
+    """Caps taken out of users.toml have to leave the account that already has them."""
     ctx = _ctx()
     usermgmt.set_slice(ctx, 1005, ram=None, cpu=None, tasks=None)
-    assert ctx.ex.calls == []  # type: ignore[attr-defined]
+    usermgmt.clear_slice(cleared := _ctx(), 1005)
+    assert ctx.ex.calls == cleared.ex.calls != []  # type: ignore[attr-defined]
+
+
+def test_clear_slice_removes_what_set_property_made_persistent_then_resets() -> None:
+    """`systemctl set-property` without --runtime writes one file per property under
+    system.control; left there they bring the caps back at the next boot."""
+    ctx = _ctx()
+    usermgmt.clear_slice(ctx, 1005)
+    assert ctx.ex.calls == [  # type: ignore[attr-defined]
+        ["sudo", "rm", "-f", DROPIN],
+        ["sudo", "rm", "-f", f"{CONTROL}/50-MemoryHigh.conf", f"{CONTROL}/50-MemoryMax.conf",
+         f"{CONTROL}/50-CPUQuota.conf", f"{CONTROL}/50-TasksMax.conf"],
+        RELOAD,
+        ["sudo", "systemctl", "set-property", "--runtime", "user-1005.slice",
+         "MemoryHigh=", "MemoryMax=", "CPUQuota=", "TasksMax="],
+    ]
+
+
+def test_set_slice_clears_only_the_caps_that_were_dropped() -> None:
+    ctx = _ctx()
+    usermgmt.set_slice(ctx, 1005, ram=None, cpu="50%", tasks=None)
+    calls = ctx.ex.calls  # type: ignore[attr-defined]
+    assert ["sudo", "rm", "-f", DROPIN] not in calls  # it was just written
+    dropped = ["sudo", "rm", "-f", f"{CONTROL}/50-MemoryHigh.conf",
+               f"{CONTROL}/50-MemoryMax.conf", f"{CONTROL}/50-TasksMax.conf"]
+    reset = ["sudo", "systemctl", "set-property", "--runtime", "user-1005.slice",
+             "MemoryHigh=", "MemoryMax=", "TasksMax="]
+    kept = ["sudo", "systemctl", "set-property", "user-1005.slice", "CPUQuota=50%"]
+    assert calls.index(kept) < calls.index(dropped) < calls.index(reset)
+    assert calls[calls.index(dropped) + 1] == RELOAD
+
+
+def test_set_slice_with_every_cap_clears_nothing() -> None:
+    ctx = _ctx()
+    usermgmt.set_slice(ctx, 1005, ram="4G", cpu="50%", tasks=200)
+    assert not any(c[1] == "rm" or "--runtime" in c for c in ctx.ex.calls)  # type: ignore[attr-defined]
+
+
+REVERT = ["sudo", "systemctl", "revert", "user-1005.slice"]
+
+
+def test_revert_slice_asks_systemd_to_drop_everything_set_for_the_uid() -> None:
+    ctx = _ctx()
+    usermgmt.revert_slice(ctx, 1005)
+    assert ctx.ex.calls == [REVERT]  # type: ignore[attr-defined]
+
+
+def test_a_revert_that_fails_and_leaves_something_is_an_error() -> None:
+    ctx = _ctx(scripts={"systemctl": Result(1)})  # `test -e` answers: still there
+    with pytest.raises(AccountsError, match="revert"):
+        usermgmt.revert_slice(ctx, 1005)
+
+
+def test_a_revert_that_fails_with_nothing_left_is_not_an_error() -> None:
+    ctx = _ctx(scripts={"systemctl": Result(1), "test": Result(1)})
+    usermgmt.revert_slice(ctx, 1005)
+    assert ["sudo", "test", "-e", CONTROL] in ctx.ex.calls  # type: ignore[attr-defined]
 
 
 def test_clear_slice_removes_and_resets() -> None:

@@ -236,7 +236,8 @@ def test_apply_reports_a_blocked_account_and_still_applies_the_others(
     result = runner.invoke(app, ["accounts", "apply"])
     assert result.exit_code == 1 and "Traceback" not in result.output
     assert "dev" in result.output and "authorized_keys" in result.output
-    caps = [c for c in ex.calls if c[1:3] == ["systemctl", "set-property"]]
+    # The caps that are set; a `--runtime` call takes off the ones that are not.
+    caps = [c for c in ex.calls if c[1:3] == ["systemctl", "set-property"] and "--runtime" not in c]
     assert len(caps) == 2  # both accounts got their caps, the blocked one included
     assert [c for c in ex.calls if c[:2] == ["sudo", "--user=ops"]]  # ops got its keys
 

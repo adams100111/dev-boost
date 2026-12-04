@@ -544,6 +544,15 @@ def _slice_dir(uid: int) -> str:
     return f"/etc/systemd/system/user-{uid}.slice.d"
 
 
+#: What dev-boost caps a slice with. `systemctl set-property` without --runtime keeps
+#: each one in its own file, ``50-<Property>.conf``, under ``_control_dir``.
+_CAPS = ("MemoryHigh", "MemoryMax", "CPUQuota", "TasksMax")
+
+
+def _control_dir(uid: int) -> str:
+    return f"/etc/systemd/system.control/user-{uid}.slice.d"
+
+
 def _slice_props(ram: str | None, cpu: str | None, tasks: int | None) -> list[str]:
     props: list[str] = []
     if ram is not None:
@@ -556,8 +565,11 @@ def _slice_props(ram: str | None, cpu: str | None, tasks: int | None) -> list[st
 
 
 def set_slice(ctx: Ctx, uid: int, *, ram: str | None, cpu: str | None, tasks: int | None) -> None:
+    """Cap the slice with what is given, and take off every cap that is not: a cap
+    removed from users.toml has to leave the account that already has it."""
     text = slice_dropin_text(ram, cpu, tasks)
     if text is None:
+        clear_slice(ctx, uid)
         return
     d = _slice_dir(uid)
     ctx.ex.run(["install", "-d", "-m", "755", d], sudo=True)
@@ -567,16 +579,50 @@ def set_slice(ctx: Ctx, uid: int, *, ram: str | None, cpu: str | None, tasks: in
     res = ctx.ex.run(["systemctl", "set-property", f"user-{uid}.slice", *props], sudo=True)
     if not res.ok:
         raise AccountsError(f"failed applying resource caps to user-{uid}.slice (exit {res.code})")
+    dropped = tuple(c for c in _CAPS if not any(p.startswith(f"{c}=") for p in props))
+    if dropped:
+        clear_slice(ctx, uid, dropped)
 
 
-def clear_slice(ctx: Ctx, uid: int) -> None:
-    ctx.ex.run(["rm", "-f", f"{_slice_dir(uid)}/50-devboost.conf"], sudo=True)
+def clear_slice(ctx: Ctx, uid: int, caps: tuple[str, ...] = _CAPS) -> None:
+    """Take *caps* (all of them by default) off the slice, now and for the next boot.
+
+    With all of them, dev-boost's drop-in goes too. Then the files ``set_slice``'s own
+    `systemctl set-property` left under system.control, and only those: they are read
+    before the runtime ones, so left there they would win over the reset below and
+    bring the caps back at the next boot. Another drop-in an admin put there stays.
+    """
+    if caps == _CAPS:
+        ctx.ex.run(["rm", "-f", f"{_slice_dir(uid)}/50-devboost.conf"], sudo=True)
+    kept = [f"{_control_dir(uid)}/50-{cap}.conf" for cap in caps]
+    ctx.ex.run(["rm", "-f", *kept], sudo=True)
     ctx.ex.run(["systemctl", "daemon-reload"], sudo=True)
     ctx.ex.run(
         ["systemctl", "set-property", "--runtime", f"user-{uid}.slice",
-         "MemoryHigh=", "MemoryMax=", "CPUQuota=", "TasksMax="],
+         *(f"{cap}=" for cap in caps)],
         sudo=True,
     )
+
+
+def revert_slice(ctx: Ctx, uid: int) -> None:
+    """Leave nothing set for ``user-<uid>.slice``, for a uid whose account is gone: the
+    next account to get the uid must not start with these caps.
+
+    systemctl(1), ``revert``: "Revert one or more unit files to their vendor versions.
+    This command removes drop-in configuration files that modify the specified units
+    ... Also, if the unit has any runtime or persistent properties set via
+    set-property, these are undone" (its wording as remembered, not fetched). A revert
+    that fails raises only when one of the two directories is still there.
+    """
+    res = ctx.ex.run(["systemctl", "revert", f"user-{uid}.slice"], sudo=True)
+    if res.ok:
+        return
+    for left in (_slice_dir(uid), _control_dir(uid)):
+        if ctx.ex.run(["test", "-e", left], sudo=True).ok:
+            raise AccountsError(
+                f"systemctl revert user-{uid}.slice failed (exit {res.code}) and {left} "
+                "is still there"
+            )
 
 
 # ---------------------------------------------------------------------------
