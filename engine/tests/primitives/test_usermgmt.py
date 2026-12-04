@@ -322,6 +322,16 @@ def test_a_key_write_that_hangs_is_reported_as_timed_out() -> None:
         usermgmt.set_authorized_keys(Ctx(os=FEDORA, ex=ex), "dev", KEYS)
 
 
+def test_the_accounts_stderr_is_made_printable_in_the_error() -> None:
+    hostile = "\x1b[2J\x1b]0;owned\x07denied\nok dev: created\n" + "z" * 5000
+    ex = _Stdin(scripts={"sudo": Result(1, stderr=hostile)})
+    with pytest.raises(AccountsError) as err:
+        usermgmt.set_authorized_keys(Ctx(os=FEDORA, ex=ex), "dev", KEYS)
+    text = str(err.value)
+    assert "denied" in text and "\x1b" not in text and "\x07" not in text
+    assert "\n" not in text and len(text) < 600
+
+
 def test_no_keys_runs_nothing() -> None:
     ex = _Stdin()
     usermgmt.set_authorized_keys(Ctx(os=FEDORA, ex=ex), "dev", ())

@@ -207,6 +207,9 @@ class RealExecutor:
                 cwd=cwd,
                 capture_output=True,
                 text=True,
+                # Output is whatever bytes the program writes (an account's program,
+                # under a bootstrap): undecodable ones become U+FFFD, never an exception.
+                errors="replace",
                 check=False,
                 timeout=timeout,
             )

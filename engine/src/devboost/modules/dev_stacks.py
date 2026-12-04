@@ -142,10 +142,19 @@ _PLAYWRIGHT_DEPS_DRY_RUN = ("npx", "--yes", "playwright", "install-deps", "--dry
 # The names are every `Inst <package>` line of the simulated install, so they include
 # packages apt would pull in as dependencies, not only the names of the table.
 _DEPS_NONE_MISSING = "All system dependencies are installed."
-_DEPS_MISSING_HEADER = re.compile(r"Missing system dependencies \((\d+)\):")
+#: The count has four digits at most: a real answer lists a few hundred packages.
+_DEPS_MISSING_HEADER = re.compile(r"Missing system dependencies \((\d{1,4})\):")
 #: A Debian package name (Policy §5.6.1): lower-case letters, digits, `+`, `-`, `.`; at
 #: least two characters; starts with a letter or digit — so never an option or a path.
-_DEB_PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]+")
+#: Policy sets no length; no package in the archive comes near 100 characters.
+_DEB_PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]{1,99}")
+#: Bounds on the dry-run, which is the account's own program under a bootstrap: how long
+#: it may run (it starts npx and simulates an apt install), and how much it may print (a
+#: full answer is a few kilobytes).
+_DEPS_DRY_RUN_TIMEOUT = 300.0
+_DEPS_MAX_OUTPUT = 64 * 1024
+#: How many skipped names the warning spells out; the rest are counted.
+_DEPS_WARN_NAMES = 3
 
 
 def _missing_chromium_debs(ctx: Ctx) -> list[str]:
@@ -156,14 +165,17 @@ def _missing_chromium_debs(ctx: Ctx) -> list[str]:
     `_CHROMIUM_DEBS`: a name outside that list is skipped with a warning and never
     reaches the package manager (apt installs real dependencies of the listed libraries
     itself). The answer is still read strictly: anything that is not exactly one of the
-    two documented answers, or any line that is not a package name, fails the step.
+    two documented answers, any line that is not a package name, an answer that takes
+    too long or is larger than any real one — each fails the step with `InstallError`.
     """
-    res = ctx.ex.run(list(_PLAYWRIGHT_DEPS_DRY_RUN))
+    res = ctx.ex.run(list(_PLAYWRIGHT_DEPS_DRY_RUN), timeout=_DEPS_DRY_RUN_TIMEOUT)
     command = " ".join(_PLAYWRIGHT_DEPS_DRY_RUN)
 
     def refuse(why: str) -> InstallError:
         return InstallError("playwright", f"{command} ({why})", res.code)
 
+    if len(res.stdout) > _DEPS_MAX_OUTPUT:
+        raise refuse(f"it printed {len(res.stdout)} characters, more than any real answer")
     lines = [ln.rstrip() for ln in res.stdout.splitlines() if ln.strip()]
     if res.code == 0 and _DEPS_NONE_MISSING in lines:
         return []
@@ -180,8 +192,11 @@ def _missing_chromium_debs(ctx: Ctx) -> list[str]:
         raise refuse("the list does not match its own count")
     skipped = [n for n in names if n not in _CHROMIUM_DEBS]
     if skipped:
+        shown = ", ".join(skipped[:_DEPS_WARN_NAMES])
+        more = len(skipped) - _DEPS_WARN_NAMES
         log.warn(
-            f"playwright: not installing {', '.join(skipped)} — not in Playwright's list of "
+            f"playwright: not installing {len(skipped)} name(s) ({shown}"
+            f"{f' and {more} more' if more > 0 else ''}) — not in Playwright's list of "
             "Chromium's system packages (apt installs real dependencies itself)"
         )
     return [n for n in names if n in _CHROMIUM_DEBS]

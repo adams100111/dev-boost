@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from devboost.core import log
 from devboost.exec.executor import DemotingExecutor
 from devboost.model import Ctx
 
@@ -94,7 +95,9 @@ def set_authorized_keys(ctx: Ctx, user: str, keys: tuple[str, ...]) -> None:
         _WRITE_KEYS, stdin="\n".join(keys) + "\n", timeout=_KEYS_TIMEOUT
     )
     if not res.ok:
-        detail = res.stderr.strip() or f"exit {res.code}"
+        # stderr is the account's to write: cleaned and capped before it is shown.
+        said = log.printable(res.stderr.strip(), limit=300, one_line=True)
+        detail = said or f"exit {res.code}"
         raise AccountsError(f"could not write ~/.ssh/authorized_keys as {user!r}: {detail}")
 
 

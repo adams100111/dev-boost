@@ -133,3 +133,14 @@ def test_a_subclass_with_its_own_init_is_still_a_self_run_executor() -> None:
     result = device.run([sys.executable, "-c", "print('ran')"])
     assert result.ok and result.stdout.strip() == "ran"
     assert device.which("sh") is True
+
+
+def test_output_that_is_not_utf8_is_decoded_with_replacement_not_raised() -> None:
+    # A command's output is whatever bytes it likes; under an accounts bootstrap, an
+    # account's. It must come back as a Result, never as a UnicodeDecodeError.
+    code = "import sys; sys.stdout.buffer.write(b'ok \\xff\\xfe\\x80 end'); " \
+           "sys.stderr.buffer.write(b'err \\xc3\\x28')"
+    result = RealExecutor().run([sys.executable, "-c", code])
+    assert result.ok
+    assert result.stdout.startswith("ok ") and result.stdout.endswith(" end")
+    assert "\ufffd" in result.stdout and result.stderr.startswith("err ")

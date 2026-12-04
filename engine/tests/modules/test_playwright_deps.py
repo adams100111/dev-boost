@@ -200,3 +200,52 @@ def test_arch_reports_a_failed_library_install() -> None:
     box = _Box(scripts={"pacman": Result(1)})
     with pytest.raises(InstallError, match="pacman"):
         Playwright().install(Ctx(os=ARCH, ex=box))
+
+
+# --- the dry-run's answer is bounded ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        # a count no honest list has; int() of it would raise ValueError, not InstallError
+        Result(1, stdout=f"Missing system dependencies ({'9' * 5000}):\n  libnss3\n"),
+        Result(1, stdout="Missing system dependencies (10000):\n" + "  libnss3\n" * 10000),
+        # more output than any real answer
+        Result(1, stdout="Missing system dependencies (1):\n  libnss3\n" + "\n" * 2_000_000),
+        Result(0, stdout="x" * 2_000_000 + "\nAll system dependencies are installed.\n"),
+        Result(1, stdout="Missing system dependencies (1):\n  " + "a" * 300 + "\n"),
+        Result(124, stderr="sudo: timed out after 300s"),
+    ],
+)
+def test_an_oversized_or_absurd_answer_fails_closed(answer: Result) -> None:
+    box = _Box(dry_run=answer)
+    with pytest.raises(InstallError, match="playwright") as err:
+        _install(box)
+    assert len(str(err.value)) < 1000
+    assert not [c for c in box.calls if "apt-get" in c]
+
+
+def test_the_warning_for_unknown_names_lists_a_few_and_a_count(warnings: list[str]) -> None:
+    names = [f"pkg{i}" for i in range(60)]
+    answer = Result(
+        1, stdout="Missing system dependencies (61):\n" + "".join(f"  {n}\n" for n in names)
+        + "  libnss3\n"
+    )
+    calls = _install(_Box(dry_run=answer))
+    assert _apt_installs(calls) == [["sudo", "apt-get", "install", "-y", "libnss3"]]
+    assert len(warnings) == 1 and len(warnings[0]) < 400
+    assert "pkg0" in warnings[0] and "pkg59" not in warnings[0] and "60" in warnings[0]
+
+
+def test_the_dry_run_has_a_timeout() -> None:
+    timeouts: list[float | None] = []
+
+    class _Timed(_Box):
+        def run(self, argv: Sequence[str], **kw: Any) -> Result:
+            if "--dry-run" in argv:
+                timeouts.append(kw.get("timeout"))
+            return super().run(argv, **kw)
+
+    Playwright().install(Ctx(os=UBUNTU, ex=_Timed()))
+    assert len(timeouts) == 1 and timeouts[0] and timeouts[0] <= 900
