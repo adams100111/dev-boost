@@ -573,3 +573,20 @@ def test_a_step_that_asks_who_the_run_is_for_under_a_stale_sudo_uid_is_one_line(
     result = cli.invoke(app, ["runner", "--ssh-key", KEY])
     assert result.exit_code == 1 and result.exception.__class__ is SystemExit
     assert "4242" in result.output and "Traceback" not in result.output
+
+
+def test_no_default_key_is_read_from_a_managed_home_whose_row_is_unreadable(
+    spies: Spies, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pwd
+    from types import SimpleNamespace
+
+    spies.users_path.write_text('[users.ops]\ncpu = "fast"\n', encoding="utf-8")
+    (tmp_path / ".ssh").mkdir()
+    (tmp_path / ".ssh" / "id_ed25519.pub").write_text("ssh-ed25519 THEIRS x\n", encoding="utf-8")
+    monkeypatch.setenv("SUDO_UID", "1001")
+    monkeypatch.setattr(
+        pwd, "getpwuid", lambda uid: SimpleNamespace(pw_name="ops", pw_dir=str(tmp_path))
+    )
+    assert cli.invoke(app, ["runner"]).exit_code == 0
+    assert spies.stored().ssh_authorized_keys == ()

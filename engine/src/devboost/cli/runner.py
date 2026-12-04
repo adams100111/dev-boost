@@ -243,7 +243,7 @@ def provision(
     if stored is None:
         default_ram, default_cpu = default_caps(*machine_size())
         user = runner_user(
-            name=name, ssh_keys=ssh_keys or _own_keys(users),
+            name=name, ssh_keys=ssh_keys or _own_keys(users.names()),
             ram=ram or default_ram, cpu=cpu or default_cpu, disk=disk or None,
             tasks=tasks or DEFAULT_TASKS, privilege=tier, sudo_commands=sudo_commands,
         )
@@ -252,7 +252,7 @@ def provision(
             # No key given: the stored keys stay. The admin's own keys are looked for
             # only when the account has none at all.
             name=name,
-            ssh_keys=ssh_keys or stored.ssh_authorized_keys or _own_keys(users),
+            ssh_keys=ssh_keys or stored.ssh_authorized_keys or _own_keys(users.names()),
             ram=ram or stored.ram, cpu=cpu or stored.cpu, disk=disk or stored.disk,
             tasks=tasks or stored.tasks, privilege=tier,
             sudo_commands=sudo_commands or stored.sudo_commands, enabled=stored.enabled,

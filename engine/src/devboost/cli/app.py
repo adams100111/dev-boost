@@ -354,7 +354,10 @@ def brain(
         # the admin (who ran sudo, or --admin in a root login), and that process asks
         # for sudo itself where a step needs root.
         try:
-            login = brain_admin(admin, managed=load_registry())
+            login = brain_admin(
+                admin, managed=load_registry().names(),
+                ctx=Ctx(os=osinfo.detect(), ex=RealExecutor()),
+            )
         except (invoker.UnknownInvoker, ValueError) as exc:
             log.error(f"brain: {exc}")
             raise typer.Exit(1) from exc
@@ -395,14 +398,18 @@ def brain(
     keys = (
         tuple(ssh_key)
         or (stored.ssh_authorized_keys if stored is not None else ())
-        or default_ssh_keys(managed=users)
+        or default_ssh_keys(managed=users.names())
     )
     if not keys:
         log.warn(
             "brain: no --ssh-key given and no ~/.ssh/*.pub found — add an authorized key "
             "before you can `mosh devbrain@this-host`"
         )
-    user = devbrain_user(ssh_keys=keys, ram=ram, cpu=cpu, disk=disk, tasks=tasks)
+    user = devbrain_user(
+        ssh_keys=keys, ram=ram, cpu=cpu, disk=disk, tasks=tasks,
+        # A re-run keeps a disabled devbrain disabled, like `runner` and `accounts edit`.
+        enabled=stored.enabled if stored is not None else True,
+    )
     ctx = Ctx(os=osinfo.detect(), ex=RealExecutor(), force=force, dry_run=dry_run)
     users["devbrain"] = user
     if not dry_run:
@@ -415,6 +422,10 @@ def brain(
             check_sudo=True,
         ):
             raise typer.Exit(1)
+    if not user.enabled:
+        log.warn(
+            "brain: devbrain is disabled and stays disabled (devboost accounts enable devbrain)"
+        )
     log.info(
         "review devbrain caps for this box (ram/cpu/disk/tasks) — production headroom "
         "matters: devboost accounts edit devbrain"

@@ -217,6 +217,10 @@ def _as_root(monkeypatch: pytest.MonkeyPatch, sudo_uid: str | None = None) -> li
     monkeypatch.setattr(pwd, "getpwuid", lambda uid: people[uid])
     monkeypatch.setattr(pwd, "getpwnam", lambda name: names[name])
     monkeypatch.setattr("os.geteuid", lambda: 0)
+    # None of them is a system account; the machine's own passwd is not asked.
+    monkeypatch.setattr(
+        "devboost.exec.primitives.usermgmt.system_account_reason", lambda ctx, name: None
+    )
     if sudo_uid is not None:
         monkeypatch.setenv("SUDO_UID", sudo_uid)
     execs: list[list[str]] = []
@@ -306,3 +310,52 @@ def test_the_admins_own_process_takes_its_own_name_as_admin_and_no_other(
     result = runner.invoke(app, ["brain", "--admin", "noura", "--ssh-key", "k"])
     assert result.exit_code == 1 and "sudo" in result.output
     assert len(calls["run"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("admin", "said"),
+    [("daemon", "system account"), ("faisal", "manages"), ("#1000", "letters, digits")],
+)
+def test_brain_refuses_a_system_account_a_bad_row_and_a_name_sudo_reads_otherwise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, admin: str, said: str
+) -> None:
+    """`--admin` is handed to `sudo --user=`: never a system account (www-data), never
+    an account dev-boost manages whose users.toml row cannot be read, never a `#uid`."""
+    import pwd
+    from types import SimpleNamespace
+
+    calls = _spies(monkeypatch, tmp_path)
+    (tmp_path / "users.toml").write_text('[users.faisal]\ncpu = "fast"\n', encoding="utf-8")
+    execs = _as_root(monkeypatch)
+    known = pwd.getpwnam
+    daemon = SimpleNamespace(pw_name="daemon", pw_uid=1, pw_dir="/")
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: daemon if name == "daemon" else known(name))
+    monkeypatch.setattr(
+        "devboost.exec.primitives.usermgmt.system_account_reason",
+        lambda ctx, name: "its uid 1 is below this system's UID_MIN (1000)"
+        if name == "daemon" else None,
+    )
+    result = runner.invoke(app, ["brain", "--admin", admin])
+    assert result.exit_code == 1 and said in result.output
+    assert "Traceback" not in result.output
+    assert execs == [] and calls["run"] == []
+
+
+def test_brain_rerun_leaves_a_disabled_devbrain_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Built again with enabled=True, the apply would unlock an account that was
+    disabled, with a kill still pending."""
+    from dataclasses import replace
+
+    from devboost.accounts.config import dump_users_toml
+    from devboost.cli.brain import devbrain_user
+
+    calls = _spies(monkeypatch, tmp_path)
+    stored = devbrain_user(ssh_keys=("k",), ram="8G", cpu="200%", disk="50G", tasks=4096)
+    (tmp_path / "users.toml").write_text(
+        dump_users_toml({"devbrain": replace(stored, enabled=False)}), encoding="utf-8"
+    )
+    assert runner.invoke(app, ["brain", "--ssh-key", "k"]).exit_code == 0
+    assert calls["save"][0]["devbrain"].enabled is False
+    assert calls["apply"][0].enabled is False

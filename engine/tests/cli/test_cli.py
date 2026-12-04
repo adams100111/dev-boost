@@ -101,8 +101,8 @@ def test_any_command_under_sudo_for_a_uid_nobody_has_ends_in_one_line(
         invoker.sudo_invoker()  # what run_user_name and host.admin_home do first
 
     _stale_sudo_uid(monkeypatch)
-    for where, step in ((cli, "run_checks"), (cli, "_order"), (cli.lc, "diff_drift")):
-        monkeypatch.setattr(where, step, asks)
+    for step in ("app.run_checks", "app._order", "lifecycle.diff_drift"):
+        monkeypatch.setattr(f"devboost.cli.{step}", asks)
     monkeypatch.setattr("sys.argv", ["devboost", command])
     with pytest.raises(SystemExit) as stop:
         cli.main()

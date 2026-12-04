@@ -152,6 +152,11 @@ class Users(dict[str, ManagedUser]):
         super().__init__()
         self.invalid: dict[str, tuple[object, str]] = {}
 
+    def names(self) -> set[str]:
+        """Every stored name. An entry that could not be read names an account
+        dev-boost manages all the same."""
+        return {*self, *self.invalid}
+
 
 def load_users(path: Path | None = None) -> Users:
     p = path or users_path()

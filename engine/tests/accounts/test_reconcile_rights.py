@@ -548,7 +548,8 @@ def test_an_enabled_account_that_lost_a_right_is_killed_even_when_the_caps_fail(
     ex = _ex(["dev docker", "dev docker", "dev"], **{"systemctl set-property": [Result(1)]})
     with pytest.raises(AccountsError, match="resource caps"):
         reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(), drop_groups=("docker",))
-    assert _index(ex, "sudo", "gpasswd", "-d", "dev", "docker") < _index(ex, "sudo", "pkill", "-KILL")
+    removed = _index(ex, "sudo", "gpasswd", "-d", "dev", "docker")
+    assert removed < _index(ex, "sudo", "pkill", "-KILL")
     # Something failed: still locked, and the marker has the next apply do it again.
     assert not _has(ex, "sudo", "usermod", "-U") and not _has(ex, "sudo", "usermod", "-e")
     assert not _has(ex, "sudo", "rm", "-f", str(reconcile.kill_marker("dev")))

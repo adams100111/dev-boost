@@ -37,3 +37,26 @@ def test_default_ssh_keys_empty_when_no_ssh_dir(
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     assert default_ssh_keys() == ()
+
+
+def test_default_ssh_keys_are_not_read_from_a_managed_home_whose_row_is_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The account ran sudo; its users.toml row is not usable, and it is managed all
+    the same: root reads no key file out of a home it owns."""
+    import pwd
+    from types import SimpleNamespace
+
+    from devboost.accounts.config import Users
+
+    ssh = tmp_path / ".ssh"
+    ssh.mkdir()
+    (ssh / "id_ed25519.pub").write_text("ssh-ed25519 THEIRS x\n", encoding="utf-8")
+    monkeypatch.setattr("os.geteuid", lambda: 0)
+    monkeypatch.setenv("SUDO_UID", "1001")
+    monkeypatch.setattr(
+        pwd, "getpwuid", lambda uid: SimpleNamespace(pw_name="ops", pw_dir=str(tmp_path))
+    )
+    users = Users()
+    users.invalid["ops"] = ({"cpu": "fast"}, "invalid cpu")
+    assert default_ssh_keys(tmp_path, managed=users.names()) == ()

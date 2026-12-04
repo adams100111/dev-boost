@@ -13,7 +13,10 @@ from pathlib import Path
 from devboost.accounts.config import ManagedUser
 from devboost.accounts.form import merge_flags
 from devboost.cli import host
+from devboost.exec.executor import account_name_problem
 from devboost.exec.invoker import sudo_invoker
+from devboost.exec.primitives import usermgmt as um
+from devboost.model import Ctx
 
 
 def default_ssh_keys(
@@ -24,7 +27,8 @@ def default_ssh_keys(
     Reads ``~/.ssh/*.pub`` of the admin the run acts for (``host.admin_home``: whoever
     invoked sudo, else this user), never of ``$HOME``, which under sudo is root's.
     Returns () when none are found, and when that admin is itself one of the *managed*
-    accounts: root reads no key file out of a home such an account owns.
+    accounts (every stored name, ``Users.names``): root reads no key file out of a home
+    such an account owns.
     """
     invoker = sudo_invoker()
     if invoker is not None and invoker.pw_name in managed:
@@ -43,14 +47,16 @@ def default_ssh_keys(
     return tuple(keys)
 
 
-def brain_admin(admin: str, *, managed: Collection[str]) -> str:
+def brain_admin(admin: str, *, managed: Collection[str], ctx: Ctx) -> str:
     """The login root starts `devboost brain` again as: *admin* when given (--admin),
     else the user who ran sudo.
 
     Raises ``ValueError`` saying what to run when there is neither (a root login), and
-    when *admin* is not a user, is root, or is an account dev-boost manages: the host
-    step would run as it, with the sudo it then asks for. ``UnknownInvoker`` (sudo
-    names a uid nobody has) is the caller's to report too.
+    when *admin* is not a user, is root or another system account, or is an account
+    dev-boost manages (*managed*: every stored name, ``Users.names``): the host step
+    would run as it, with the sudo it then asks for. Either name goes to
+    `sudo --user=`, so it passes ``account_name_problem`` first. ``UnknownInvoker``
+    (sudo names a uid nobody has) is the caller's to report too.
     """
     if not admin:
         invoker = sudo_invoker()
@@ -61,13 +67,27 @@ def brain_admin(admin: str, *, managed: Collection[str]) -> str:
                 "up for root. Run `devboost brain --admin <login>` with the login of "
                 "the admin who will use the brain"
             )
+        problem = account_name_problem(invoker.pw_name)
+        if problem:
+            raise ValueError(
+                f"the user who ran sudo has a name dev-boost does not start a command "
+                f"as ({problem}). Run `devboost brain --admin <login>`"
+            )
         return invoker.pw_name
+    problem = account_name_problem(admin)
+    if problem:
+        raise ValueError(f"--admin {admin!r}: not a login name ({problem})")
     try:
         entry = pwd.getpwnam(admin)
     except KeyError:
         raise ValueError(f"--admin {admin}: there is no user of that name") from None
     if entry.pw_uid == 0:
         raise ValueError(f"--admin {admin}: that is root; name the admin's own login")
+    why = um.system_account_reason(ctx, admin)
+    if why:
+        raise ValueError(
+            f"--admin {admin}: that is a system account ({why}); name the admin's own login"
+        )
     if admin in managed:
         raise ValueError(
             f"--admin {admin}: dev-boost manages that account; an admin is a person's "
@@ -77,9 +97,11 @@ def brain_admin(admin: str, *, managed: Collection[str]) -> str:
 
 
 def devbrain_user(
-    *, ssh_keys: tuple[str, ...], ram: str, cpu: str, disk: str, tasks: int
+    *, ssh_keys: tuple[str, ...], ram: str, cpu: str, disk: str, tasks: int,
+    enabled: bool = True,
 ) -> ManagedUser:
-    """The devbrain recipe: a capped, sudo-less user that bootstraps the brain-tools profile."""
+    """The devbrain recipe: a capped, sudo-less user that bootstraps the brain-tools
+    profile. *enabled* is the stored value on a re-run: a disabled devbrain stays so."""
     return merge_flags(
         "devbrain",
         ram=ram,
@@ -93,4 +115,5 @@ def devbrain_user(
         linger=True,  # herdr / mosh-server persist without an active login
         ssh_keys=ssh_keys,
         bootstrap_profiles=("brain-tools",),
+        enabled=enabled,
     )

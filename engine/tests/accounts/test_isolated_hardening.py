@@ -423,6 +423,24 @@ def test_a_staged_copy_under_a_directory_somebody_else_controls_is_refused(
     assert ex.calls == []
 
 
+def test_a_file_where_a_directory_above_the_stage_should_be_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """lstat of a name below a file is ENOTDIR, not ENOENT: a refusal like the other
+    chain failures, never a traceback."""
+    monkeypatch.setattr(iso, "STAGE_DIR", Path("/opt/dev/boost"))
+    ex = Staging({"/opt": (FILE, 0)})
+
+    def lstat(path: str) -> Any:
+        if path.startswith("/opt/"):
+            raise NotADirectoryError(20, "Not a directory", path)
+        return ex.fs["lstat"](path)
+
+    with pytest.raises(AccountsError, match="refusing to run .* /opt is not a directory"):
+        iso.stage_binary(ex, source=tmp_path / "devboost", lstat=lstat, readlink=ex.fs["readlink"])
+    assert ex.calls == []
+
+
 def test_a_stage_directory_that_is_not_there_yet_is_made_under_roots_directories(
     tmp_path: Path, stage_dir: None
 ) -> None:

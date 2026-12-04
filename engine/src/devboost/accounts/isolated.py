@@ -720,7 +720,9 @@ def stage_binary(
     def there(path: Path) -> bool:
         try:
             lstat(str(path))
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
+            # Below a name that is a file: not there either. ``chain_problem`` then
+            # names that file as the reason.
             return False
         return True
 
