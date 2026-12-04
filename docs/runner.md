@@ -222,9 +222,7 @@ then unlocks it.
 
 After the account is gone, `delete` runs `systemctl revert user-<uid>.slice`. That
 removes everything set for that uid's slice, also a drop-in you put there yourself, so
-the next account that gets the uid does not start with the old caps. With a `--disk`
-quota on ext4 or xfs it also clears that uid's quota (`setquota`), on the filesystem
-the home was on. If this clean-up
+the next account that gets the uid does not start with the old caps. If this clean-up
 fails, the command says the account is gone and what is left; run `delete` again and it
 finishes (the uid is kept in the marker next to `users.toml` until then). If you run
 `devboost runner` or `accounts apply` for that name instead, the clean-up for the old

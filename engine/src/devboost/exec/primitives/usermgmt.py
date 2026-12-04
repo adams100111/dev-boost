@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Callable, Iterable
-from pathlib import PurePosixPath
 
 from devboost.core import log
 from devboost.exec.executor import DemotingExecutor, account_name_problem, system_scoped
@@ -713,34 +712,9 @@ def set_quota(ctx: Ctx, user: str, home: str, size: str) -> str:
 
 
 def clear_quota(ctx: Ctx, user: str, home: str) -> None:
-    """Take the disk cap off *user*: a name, or the uid of an account that is gone.
-    Raises when a cap that may be set could not be taken off.
-
-    ``userdel -r`` has removed the home by then, and ``findmnt --target`` answers
-    nothing for a path that is not there: the filesystem is that of the nearest
-    directory that still exists.
-    """
-    here = PurePosixPath(home)
-    for at in (here, *here.parents):
-        fs = fstype_of(ctx, str(at))
-        if fs:
-            break
-    else:
-        raise AccountsError(
-            f"could not clear the disk quota of {user}: findmnt names no filesystem "
-            f"for {home} or any directory above it"
-        )
+    fs = fstype_of(ctx, home)
     if fs == "btrfs":
-        if at == here:  # the limit is the subvolume's, not the uid's: gone with the home
-            ctx.ex.run(["btrfs", "qgroup", "limit", "none", home], sudo=True)
+        ctx.ex.run(["btrfs", "qgroup", "limit", "none", home], sudo=True)
     elif fs in ("ext4", "xfs"):
-        mnt = _mountpoint_of(ctx, str(at))
-        # Read as in set_quota: where that set nothing, there is nothing to clear.
-        if not ctx.ex.run(["quotaon", "-pu", mnt]).ok or not ctx.ex.which("setquota"):
-            return
-        res = ctx.ex.run(["setquota", "-u", user, "0", "0", "0", "0", mnt], sudo=True)
-        if not res.ok:
-            raise AccountsError(
-                f"could not clear the disk quota of {user} on {mnt} "
-                f"(setquota exit {res.code})"
-            )
+        mnt = _mountpoint_of(ctx, home)
+        ctx.ex.run(["setquota", "-u", user, "0", "0", "0", "0", mnt], sudo=True)
