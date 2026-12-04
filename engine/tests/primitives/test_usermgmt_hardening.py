@@ -177,6 +177,35 @@ def test_a_root_process_left_in_the_accounts_slice_is_not_taken_for_quiet() -> N
     _end(_quiet(ps=[_ps("78 0 0 0::/user.slice/user-10050.slice/session-9.scope")]))
 
 
+@pytest.mark.parametrize(
+    "theirs",
+    [
+        # Another account made these under its own delegated control group.
+        "0::/user.slice/user-1002.slice/user@1002.service/user-1005.slice/x",
+        "0::/user.slice/user-1002.slice/user@1002.service/x,0::/user.slice/user-1005.slice",
+        "0::/user.slice/user-1002.slice/user@1002.service/x:/user.slice/user-1005.slice/y",
+    ],
+)
+def test_a_control_group_another_account_named_like_the_slice_is_not_the_slice(
+    theirs: str,
+) -> None:
+    """Only the fixed place of the slice counts, never a name somewhere in the path:
+    otherwise one account could make another's kill time out."""
+    _end(_quiet(ps=[_ps(f"900 1002 1002 {theirs}")]), **_ticking())
+
+
+def test_the_slice_itself_with_nothing_below_it_counts() -> None:
+    with pytest.raises(AccountsError, match=r"1 of other users in user-1005\.slice"):
+        _end(_quiet(ps=[_ps("77 0 0 0::/user.slice/user-1005.slice")]), **_ticking())
+
+
+def test_a_sudo_that_fails_is_not_taken_for_no_process() -> None:
+    """sudo's own failure is exit 1 too, the status pgrep gives for "none"."""
+    refused = Result(1, stderr="sudo: a password is required\n")
+    with pytest.raises(AccountsError, match="list"):
+        _end(_quiet(pgrep=[refused]))
+
+
 @pytest.mark.parametrize("ps", [Result(1), Result(0, stdout=""), Result(0, stdout="x y z\n")])
 def test_a_process_table_that_cannot_be_read_is_an_error(ps: Result) -> None:
     with pytest.raises(AccountsError, match="process table"):

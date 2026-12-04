@@ -159,14 +159,18 @@ def has_processes(ctx: Ctx, uid: int) -> bool:
     only its own processes, and an unprivileged pgrep would answer "none".
 
     pgrep(1), EXIT STATUS: "0 One or more processes matched the criteria ... 1 No
-    processes matched". Any other status is an error here, never "none".
+    processes matched". Any other status is an error here, never "none". sudo(8), EXIT
+    VALUE: "if there is a configuration/permission problem or if the given command
+    cannot be executed, sudo exits with a value of 1" and says why on standard error,
+    where a pgrep that matched nothing writes nothing: so status 1 is "none" only with
+    nothing on standard error.
     """
     root = system_scoped(ctx.ex)
     for by in _BY_UID:
         res = root.run(["pgrep", by, str(uid)], sudo=True)
         if res.code == 0:
             return True
-        if res.code != 1:
+        if res.code != 1 or res.stderr.strip():
             raise AccountsError(
                 f"could not list the processes of uid {uid} (pgrep exit {res.code})"
             )
@@ -199,6 +203,25 @@ def subuid_ranges(ctx: Ctx, user: str, uid: int) -> list[range]:
     return ranges
 
 
+def _in_slice(cgroup: str, uid: int) -> bool:
+    """Is a process with this ``ps -o cgroup=`` value in ``user-<uid>.slice``?
+
+    On the unified hierarchy the value is one entry, ``0::<path>``, and the slice is at
+    one fixed place: ``/user.slice/user-<uid>.slice``. Only that prefix counts. An
+    account can make control groups of any name below its own (its user manager's are
+    delegated to it), so a ``user-<uid>.slice`` further down the path is another
+    account's doing and must not hold up this one's kill.
+
+    Anything else is a host with version 1 hierarchies: ps joins their entries with
+    commas, which a control-group name can hold too, so no entry after the first can be
+    told apart. There the name anywhere in the path still counts: too many, never too few.
+    """
+    if cgroup.startswith("0::"):
+        slice_path = f"/user.slice/user-{uid}.slice"
+        return cgroup[3:] == slice_path or cgroup[3:].startswith(slice_path + "/")
+    return f"user-{uid}.slice" in cgroup.split("/")
+
+
 def _others_of(ctx: Ctx, uid: int, ranges: list[range]) -> tuple[set[int], int]:
     """What the account still runs under an id that is not its own: the subordinate
     uids in use, and the number of processes in its slice under any other uid.
@@ -227,7 +250,7 @@ def _others_of(ctx: Ctx, uid: int, ranges: list[range]) -> tuple[set[int], int]:
         mine = {i for i in ids if any(i in r for r in ranges)}
         subs |= mine
         cgroup = fields[3] if len(fields) == 4 else ""
-        if not mine and uid not in ids and f"user-{uid}.slice" in cgroup.split("/"):
+        if not mine and uid not in ids and _in_slice(cgroup, uid):
             in_slice += 1
     return subs, in_slice
 
