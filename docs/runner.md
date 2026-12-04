@@ -51,7 +51,9 @@ runner: <name> already exists on this machine and is not managed by dev-boost. N
 `--adopt` takes the account over. Its sudo and docker rights become what this command
 line asks for. With the defaults that means: it is removed from the admin group
 (`wheel` or `sudo`), dev-boost's sudoers file for it is removed, and it is removed from
-the `docker` group. The command says so when it removes the account from a group. Do not adopt an account
+the `docker` group. The command says so when it removes the account from a group. Sudo
+that another sudoers entry gives the account is not found or removed: check with
+`sudo -l -U <name>` afterwards. Do not adopt an account
 somebody uses every day.
 
 Two more refusals, both before anything is changed:
@@ -87,7 +89,7 @@ A disabled account stays disabled.
 | `--containers` | `none` | `none` or `root-daemon`, see below |
 | `--privilege` | `none` | `none`, `full` or `nopasswd`. Anything but `none` gives the account sudo, and the command says so |
 | `--adopt` | off | Take over an existing account dev-boost does not manage |
-| `--dry-run` | off | Print the account and the profile's module order; save and change nothing |
+| `--dry-run` | off | Print the account and the modules the profile installs on this OS, in order; save and change nothing |
 | `--no-apply` | off | Save the account to the registry only. Run the command again without it to create the account |
 | `--force` | off | Reinstall the profile's modules even where they are already in place |
 
@@ -128,7 +130,8 @@ The account is an ordinary managed account ([accounts.md](accounts.md)):
 
 ```bash
 sudo devboost runner --ram 8G --cpu 200%     # change caps
-sudo devboost accounts edit runner           # the same, in a form (also keys and privilege)
+sudo devboost accounts edit runner           # the same, in a form (also privilege)
+sudo devboost runner --ssh-key "ssh-ed25519 ..."  # replace the list of keys that may log in
 sudo devboost accounts disable runner        # lock it and end its sessions; reversible
 sudo devboost accounts enable runner
 sudo devboost accounts delete runner         # remove the account, its home and its caps

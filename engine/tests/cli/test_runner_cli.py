@@ -215,6 +215,7 @@ def test_dry_run_prints_recipe_and_writes_nothing(spies: Spies) -> None:
     for module in ("claude-code", "codex-code", "agent-config", "runner-account-config"):
         assert module in lines
     assert lines.index("chezmoi") < lines.index("agent-config")
+    assert "xcode-clt" not in lines and "homebrew" not in lines  # what this OS installs
     assert spies.save == [] and spies.apply == [] and spies.bootstrap == []
     assert spies.ex.calls == []  # no command at all: nothing changed, no group call
     assert not spies.users_path.exists()
@@ -288,6 +289,15 @@ def test_none_removal_failure_stops_before_the_account_runs_anything(spies: Spie
     result = cli.invoke(app, ["runner", "--ssh-key", KEY])
     assert result.exit_code == 1
     assert spies.apply == [] and spies.bootstrap == []
+
+
+def test_unreadable_groups_stop_before_the_account_runs_anything(spies: Spies) -> None:
+    _seed(spies, _runner())
+    spies.ex.scripts["id"] = Result(1, stderr="id: cannot find name for user")
+    result = cli.invoke(app, ["runner", "--ssh-key", KEY])
+    assert result.exit_code == 1
+    assert spies.apply == [] and spies.bootstrap == []
+    assert "next, as the owner" not in result.output
 
 
 def test_rootless_not_yet_exits_2(spies: Spies) -> None:
@@ -366,6 +376,18 @@ def test_no_keys_still_creates_and_warns(spies: Spies) -> None:
     ) in result.output
     assert spies.save[0]["runner"].ssh_authorized_keys == ()
     assert len(spies.apply) == 1
+
+
+def test_rerun_of_a_keyless_account_looks_for_the_owners_keys(
+    spies: Spies, tmp_path: Path
+) -> None:
+    _seed(spies, _runner(ssh_keys=()))
+    (tmp_path / ".ssh").mkdir()
+    (tmp_path / ".ssh" / "id_ed25519.pub").write_text(KEY + "\n", encoding="utf-8")
+    result = cli.invoke(app, ["runner"])
+    assert result.exit_code == 0, result.output
+    assert spies.stored().ssh_authorized_keys == (KEY,)
+    assert "nobody can log in" not in result.output
 
 
 def test_privilege_other_than_none_warns(spies: Spies) -> None:

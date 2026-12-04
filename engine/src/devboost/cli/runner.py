@@ -130,8 +130,15 @@ def _check_values(
 
 
 def _groups(ctx: Ctx, name: str) -> set[str]:
-    """The account's groups, as root's own `id` reports them."""
-    return set(ctx.ex.run(["id", "-nG", name]).stdout.split())
+    """The account's groups, as root's own `id` reports them.
+
+    A read that fails stops the run: "in no group" must never be a guess.
+    """
+    res = ctx.ex.run(["id", "-nG", name])
+    if not res.ok:
+        log.error(f"runner: could not read the groups of {name} (id exit {res.code})")
+        raise typer.Exit(1)
+    return set(res.stdout.split())
 
 
 def _print_recipe(user: ManagedUser, containers: str, order: list[str]) -> None:
@@ -221,7 +228,7 @@ def provision(
         )
     else:
         user = runner_user(
-            name=name, ssh_keys=ssh_keys or stored.ssh_authorized_keys,
+            name=name, ssh_keys=ssh_keys or stored.ssh_authorized_keys or default_ssh_keys(),
             ram=ram or stored.ram, cpu=cpu or stored.cpu, disk=disk or stored.disk,
             tasks=tasks or stored.tasks, privilege=tier, enabled=stored.enabled,
         )

@@ -405,7 +405,12 @@ def runner(
         name=name, ram=ram, cpu=cpu, disk=disk, tasks=tasks, ssh_keys=tuple(ssh_key),
         containers=containers, privilege=privilege, adopt=adopt, dry_run=dry_run,
         force=force, apply=apply_, root=root,
-        module_order=lambda: _order([rn.PROFILE], root)[0],
+        # What the bootstrap installs on this OS: the plan, without what it skips.
+        module_order=lambda: [
+            pm.name
+            for pm in build_plan(*_order([rn.PROFILE], root), osinfo.detect())
+            if pm.skip_reason is None
+        ],
     )
 
 
