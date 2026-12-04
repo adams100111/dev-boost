@@ -120,8 +120,10 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (tmp_path / "profiles.toml").write_text(
         '[profiles]\nprobes = ["probe"]\nrooty = ["needs-root"]\n', encoding="utf-8"
     )
-    pw = SimpleNamespace(
-        pw_name="dev", pw_uid=4242, pw_gid=4343, pw_dir=str(h), pw_shell="/bin/sh"
+    if h.stat().st_uid == 0:
+        pytest.skip("run as root: lookup() refuses a uid-0 account, and the home must be its own")
+    pw = SimpleNamespace(  # the uid that owns the home: lookup() checks it
+        pw_name="dev", pw_uid=h.stat().st_uid, pw_gid=4343, pw_dir=str(h), pw_shell="/bin/sh"
     )
     monkeypatch.setattr(pwd, "getpwnam", lambda name: pw)
     monkeypatch.setattr(os, "geteuid", lambda: 0)
@@ -207,7 +209,7 @@ def test_the_safety_net_runs_after_the_child_even_when_it_failed(
     monkeypatch.setattr(bootstrap, "reclaim_home", recorder)
     with pytest.raises(AccountsError):
         _go(tmp_path, bootstrap_profiles=("rooty",))
-    assert calls == [{"home": home, "uid": 4242, "gid": 4343, "pid": os.getpid()}]
+    assert calls == [{"home": home, "uid": home.stat().st_uid, "gid": 4343, "pid": os.getpid()}]
 
 
 def test_an_isolated_bootstrap_needs_root(

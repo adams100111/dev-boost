@@ -132,11 +132,45 @@ def test_a_failed_non_dumpable_call_aborts() -> None:
         iso.become_account(ACCT, {}, osm=FakeOs(), no_dump=boom)
 
 
+def _pw(**over: Any) -> SimpleNamespace:
+    base = dict(pw_name="dev", pw_uid=4242, pw_gid=4343, pw_dir="/home/dev", pw_shell="/bin/sh")
+    return SimpleNamespace(**{**base, **over})
+
+
 def test_lookup_refuses_uid_zero(monkeypatch: pytest.MonkeyPatch) -> None:
-    pw = SimpleNamespace(pw_name="toor", pw_uid=0, pw_gid=0, pw_dir="/root", pw_shell="/bin/sh")
-    monkeypatch.setattr(pwd, "getpwnam", lambda name: pw)
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: _pw(pw_uid=0, pw_dir="/root"))
     with pytest.raises(AccountsError, match="uid 0"):
         iso.lookup("toor")
+
+
+@pytest.mark.parametrize("home", ["", "/", "relative/home", "/no/such/home"])
+def test_lookup_refuses_a_home_the_account_does_not_own(
+    home: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `/` is root's: the reclaim pass would hand root-owned system files to the account.
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: _pw(pw_dir=home))
+    with pytest.raises(AccountsError, match="home"):
+        iso.lookup("dev")
+
+
+def test_lookup_refuses_a_symlinked_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real)
+    pw = _pw(pw_uid=real.stat().st_uid, pw_dir=str(tmp_path / "link"))
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: pw)
+    with pytest.raises(AccountsError, match="home"):
+        iso.lookup("dev")
+
+
+def test_lookup_takes_a_home_the_account_owns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if tmp_path.stat().st_uid == 0:
+        pytest.skip("run as root: there is no non-root owner to look up")
+    pw = _pw(pw_uid=tmp_path.stat().st_uid, pw_dir=str(tmp_path))
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: pw)
+    assert iso.lookup("dev").home == str(tmp_path)
 
 
 def test_lookup_reports_a_missing_account(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -157,6 +191,7 @@ def test_account_env_is_built_from_the_passwd_entry_not_inherited() -> None:
         "XDG_CONFIG_HOME": "/root/.config", "MISE_DATA_DIR": "/root/mise", "GNUPGHOME": "/root/g",
         "LD_PRELOAD": "/tmp/x.so", "PYTHONPATH": "/tmp", "SSH_AUTH_SOCK": "/run/agent",
         "https_proxy": "http://proxy:3128", "DEVBOOST_HERDR_TELEGRAM_TOKEN": "t", "TERM": "xterm",
+        "DEVBOOST_SECRETS_KEY": "/root/age.key",  # dev-boost's own, but not on the list
     }
     env = iso.account_env(ACCT, inherited)
     assert env == {

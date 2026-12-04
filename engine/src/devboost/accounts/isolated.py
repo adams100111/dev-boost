@@ -73,11 +73,10 @@ _CARRIED = frozenset({
     "http_proxy", "https_proxy", "no_proxy", "all_proxy",
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE",
+    # dev-boost's own switches that a module of the isolated profiles reads when it runs
+    # (herdr-plugins, docs/remote-fleet.md). A new one is added here by name.
+    "DEVBOOST_HERDR_TELEGRAM_TOKEN", "DEVBOOST_HERDR_TELEGRAM_CHAT_ID",
 })
-#: dev-boost's own switches, which modules read when they run (the brain's
-#: ``DEVBOOST_HERDR_TELEGRAM_*``, ``DEVBOOST_DOTFILES_REPO``, ``DEVBOOST_PASS_REPO``).
-_CARRIED_PREFIX = "DEVBOOST_"
-
 #: prctl(2) option, from <linux/prctl.h>.
 _PR_SET_DUMPABLE = 4
 
@@ -105,7 +104,19 @@ def lookup(name: str) -> Account:
         raise AccountsError(f"{name}: no such account in the passwd database") from None
     if pw.pw_uid == 0:
         raise AccountsError(f"{name}: has uid 0 — an account bootstrap never runs as root")
-    return Account(pw.pw_name, pw.pw_uid, pw.pw_gid, pw.pw_dir or "/", pw.pw_shell or "/bin/sh")
+    acct = Account(pw.pw_name, pw.pw_uid, pw.pw_gid, pw.pw_dir, pw.pw_shell or "/bin/sh")
+    # The home becomes the child's HOME and cwd, and root's reclaim pass walks it: it has
+    # to be the account's own directory, not `/` or a shared tree. lstat of the name only.
+    try:
+        st = os.lstat(acct.home) if os.path.isabs(acct.home) else None
+    except OSError:
+        st = None
+    if st is None or not stat.S_ISDIR(st.st_mode) or st.st_uid != acct.uid:
+        raise AccountsError(
+            f"{name}: its passwd home {acct.home!r} is not a directory that {name} owns — "
+            "an account is bootstrapped only into a home of its own"
+        )
+    return acct
 
 
 def account_env(acct: Account, inherited: Mapping[str, str]) -> dict[str, str]:
@@ -113,11 +124,9 @@ def account_env(acct: Account, inherited: Mapping[str, str]) -> dict[str, str]:
 
     The account's identity comes from its passwd entry; PATH is its user tool dirs (where
     the bootstrap installs) and then the system's. From *inherited* (root's environment)
-    only the names in ``_CARRIED`` and dev-boost's own ``DEVBOOST_*`` switches pass.
+    only the names in ``_CARRIED`` pass.
     """
-    env = {
-        k: v for k, v in inherited.items() if k in _CARRIED or k.startswith(_CARRIED_PREFIX)
-    }
+    env = {k: v for k, v in inherited.items() if k in _CARRIED}
     env.setdefault("LANG", "C.UTF-8")
     env.update(
         HOME=acct.home,
@@ -136,8 +145,8 @@ def _no_dump() -> None:
 
     The child still holds a copy of root's memory. A non-dumpable process cannot be
     ptrace-attached by an unprivileged process and its ``/proc/<pid>`` files belong to
-    root. A change of effective uid resets the flag from ``fs.suid_dumpable``, which is
-    why this runs after the drop.
+    root. Called after the drop, so that nothing the uid change does to the flag can
+    undo it (prctl(2) describes a reset on a change of effective uid).
     """
     if sys.platform != "linux":
         return
