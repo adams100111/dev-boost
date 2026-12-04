@@ -143,27 +143,69 @@ DROPIN = "/etc/systemd/system/user-1005.slice.d/50-devboost.conf"
 RELOAD = ["sudo", "systemctl", "daemon-reload"]
 
 
+def _capped(text: str | None, **scripts: Result) -> Ctx:
+    """A slice whose dev-boost drop-in holds *text* (None: there is none). Every
+    `test -e` answers yes: systemd's own file for each property is there, whoever
+    ran the `systemctl set-property` that wrote it."""
+    had = Result(1) if text is None else Result(0, stdout=text)
+    return _ctx(scripts={"cat": had, **scripts})
+
+
+ALL_CAPS = usermgmt.slice_dropin_text("4G", "50%", 200)
+
+
+def _did(ctx: Ctx) -> list[list[str]]:
+    return [c for c in ctx.ex.calls if c[:2] != ["sudo", "cat"]]  # type: ignore[attr-defined]
+
+
+def test_set_slice_reads_its_own_drop_in_through_root_before_it_changes_it() -> None:
+    ctx = _capped(ALL_CAPS)
+    usermgmt.set_slice(ctx, 1005, ram=None, cpu="50%", tasks=None)
+    assert ctx.ex.calls[0] == ["sudo", "cat", DROPIN]  # type: ignore[attr-defined]
+
+
 def test_set_slice_with_no_cap_clears_what_an_earlier_apply_set() -> None:
     """Caps taken out of users.toml have to leave the account that already has them."""
-    ctx = _ctx()  # `test -e` answers: every file of an earlier apply is there
+    ctx = _capped(ALL_CAPS)
     usermgmt.set_slice(ctx, 1005, ram=None, cpu=None, tasks=None)
     usermgmt.clear_slice(cleared := _ctx(), 1005)
-    did = [c for c in ctx.ex.calls if c[0] != "test"]  # type: ignore[attr-defined]
-    assert did == cleared.ex.calls != []  # type: ignore[attr-defined]
+    assert _did(ctx) == cleared.ex.calls != []  # type: ignore[attr-defined]
 
 
-def test_set_slice_with_no_cap_leaves_an_account_that_never_had_one_alone() -> None:
-    """Nothing of dev-boost's is there, so nothing is reset: the distribution's own
-    defaults for a user slice stay as they are."""
-    ctx = _ctx(scripts={"test": Result(1)})
+def test_set_slice_with_no_cap_leaves_an_account_dev_boost_never_capped_alone() -> None:
+    """No drop-in of dev-boost's. The file under system.control is then what an admin's
+    own `systemctl set-property user-1005.slice TasksMax=50` wrote: it stays, and so
+    do the distribution's defaults for a user slice."""
+    ctx = _capped(None)
     usermgmt.set_slice(ctx, 1005, ram=None, cpu=None, tasks=None)
-    assert not [c for c in ctx.ex.calls if c[0] != "test"]  # type: ignore[attr-defined]
+    assert not _did(ctx)
 
 
-def test_set_slice_resets_only_a_dropped_cap_that_dev_boost_had_set() -> None:
-    ctx = _ctx(scripts={"test": Result(1)})
-    usermgmt.set_slice(ctx, 1005, ram=None, cpu="50%", tasks=None)
-    assert not any(c[1] == "rm" or "--runtime" in c for c in ctx.ex.calls)  # type: ignore[attr-defined]
+def test_set_slice_takes_off_only_the_caps_its_own_drop_in_names() -> None:
+    """dev-boost had set CPUQuota; TasksMax under system.control is the admin's."""
+    ctx = _capped("[Slice]\nCPUQuota=50%\n")
+    usermgmt.set_slice(ctx, 1005, ram=None, cpu=None, tasks=None)
+    assert _did(ctx) == [
+        ["sudo", "rm", "-f", DROPIN],
+        ["sudo", "rm", "-f", f"{CONTROL}/50-CPUQuota.conf"],
+        RELOAD,
+        ["sudo", "systemctl", "set-property", "--runtime", "user-1005.slice", "CPUQuota="],
+    ]
+
+
+def test_set_slice_leaves_an_admins_cap_alone_when_it_sets_another() -> None:
+    for had in (None, "[Slice]\nCPUQuota=25%\n"):
+        ctx = _capped(had)
+        usermgmt.set_slice(ctx, 1005, ram=None, cpu="50%", tasks=None)
+        assert not any(c[1] == "rm" or "--runtime" in c for c in _did(ctx))
+
+
+def test_a_dropped_cap_is_taken_off_even_when_the_new_caps_cannot_be_set() -> None:
+    """The drop-in was rewritten without it: nothing else would say it was dev-boost's."""
+    ctx = _capped(ALL_CAPS, systemctl=Result(1))
+    with pytest.raises(AccountsError, match="resource caps"):
+        usermgmt.set_slice(ctx, 1005, ram="4G", cpu="50%", tasks=None)
+    assert ["sudo", "rm", "-f", f"{CONTROL}/50-TasksMax.conf"] in _did(ctx)
 
 
 def test_clear_slice_removes_what_set_property_made_persistent_then_resets() -> None:
@@ -182,7 +224,7 @@ def test_clear_slice_removes_what_set_property_made_persistent_then_resets() -> 
 
 
 def test_set_slice_clears_only_the_caps_that_were_dropped() -> None:
-    ctx = _ctx()
+    ctx = _capped(ALL_CAPS)
     usermgmt.set_slice(ctx, 1005, ram=None, cpu="50%", tasks=None)
     calls = ctx.ex.calls  # type: ignore[attr-defined]
     assert ["sudo", "rm", "-f", DROPIN] not in calls  # it was just written
