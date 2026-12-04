@@ -592,3 +592,19 @@ def refresh_index(ctx: Ctx) -> None:
     )
     if not result.ok:
         log.warn(f"apt-get update failed (code {result.code}); using the existing index")
+
+
+#: Set by the first ``refresh_index_once`` of this process (one process is one run).
+_index_refreshed = False
+
+
+def refresh_index_once(ctx: Ctx) -> None:
+    """``refresh_index``, unless this run already did it.
+
+    The install command refreshes before its plan and an accounts bootstrap before the
+    account's modules; `brain` does both in one run, and one refresh serves both.
+    """
+    global _index_refreshed
+    if not _index_refreshed:
+        _index_refreshed = True
+        refresh_index(ctx)

@@ -119,3 +119,84 @@ def test_a_failed_install_is_reported() -> None:
     with pytest.raises(InstallError, match="apt-get install -y libgbm1 libnss3"):
         _install(box)
     assert not Playwright().verify(Ctx(os=UBUNTU, ex=FakeExecutor()))  # no marker written
+
+
+# --- root installs only names from Playwright's own table ----------------------------
+
+ARCH = OsInfo("arch", "arch", "x86_64", headless=True)
+
+
+@pytest.fixture
+def warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    from devboost.core import log
+
+    seen: list[str] = []
+    monkeypatch.setattr(log, "warn", seen.append)
+    return seen
+
+
+def _apt_installs(calls: list[list[str]]) -> list[list[str]]:
+    return [c for c in calls if "apt-get" in c and "install" in c]
+
+
+def test_a_name_outside_the_table_is_skipped_with_a_warning(warnings: list[str]) -> None:
+    # A well-formed package name is not enough: the account's npx printed this list, and
+    # it would otherwise pick any package in the archive for root to install.
+    answer = Result(
+        1, stdout="Missing system dependencies (3):\n  libgbm1\n  libnss3\n  openssh-server\n"
+    )
+    calls = _install(_Box(dry_run=answer))
+    assert _apt_installs(calls) == [["sudo", "apt-get", "install", "-y", "libgbm1", "libnss3"]]
+    assert not [c for c in calls if "openssh-server" in c]
+    assert len(warnings) == 1 and "openssh-server" in warnings[0]
+
+
+def test_only_names_outside_the_table_installs_nothing_and_goes_on(warnings: list[str]) -> None:
+    answer = Result(1, stdout="Missing system dependencies (2):\n  nmap\n  sudo\n")
+    calls = _install(_Box(dry_run=answer))
+    assert _apt_installs(calls) == []
+    assert len(warnings) == 1 and "nmap" in warnings[0] and "sudo" in warnings[0]
+    assert ["npx", "--yes", "playwright", "install", "chromium-headless-shell"] in calls
+
+
+def test_a_dependency_apt_would_pull_in_is_left_to_apt(warnings: list[str]) -> None:
+    # `apt-get install -s` lists transitive dependencies too. Root does not name them:
+    # apt installs them itself as dependencies of the listed libraries.
+    answer = Result(
+        1, stdout="Missing system dependencies (2):\n  libavahi-client3\n  libcups2t64\n"
+    )
+    calls = _install(_Box(dry_run=answer))
+    assert _apt_installs(calls) == [["sudo", "apt-get", "install", "-y", "libcups2t64"]]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "libasound2", "libasound2t64", "libatk-bridge2.0-0", "libatk-bridge2.0-0t64",
+        "libatk1.0-0t64", "libatspi2.0-0t64", "libcups2", "libcups2t64", "libglib2.0-0",
+        "libglib2.0-0t64", "libwayland-client0", "libxkbcommon0", "libxrandr2",
+        # the `tools` group `install-deps chromium` always adds
+        "xvfb", "fonts-liberation", "fonts-noto-color-emoji", "libfontconfig1", "xfonts-cyrillic",
+    ],
+)
+def test_every_name_of_playwrights_table_is_installable(name: str, warnings: list[str]) -> None:
+    answer = Result(1, stdout=f"Missing system dependencies (1):\n  {name}\n")
+    calls = _install(_Box(dry_run=answer))
+    assert _apt_installs(calls) == [["sudo", "apt-get", "install", "-y", name]]
+    assert warnings == []
+
+
+def test_arch_installs_chromiums_libraries_with_pacman() -> None:
+    box = _Box()
+    Playwright().install(Ctx(os=ARCH, ex=box))
+    pacman = [c for c in box.calls if c[:5] == ["sudo", "pacman", "-S", "--needed", "--noconfirm"]]
+    assert len(pacman) == 1
+    assert {"alsa-lib", "at-spi2-core", "libcups", "mesa", "nss", "libxkbcommon"} <= set(pacman[0])
+    assert not [c for c in box.calls if "dnf" in c or "apt-get" in c or "--dry-run" in c]
+    assert ["npx", "--yes", "playwright", "install", "chromium-headless-shell"] in box.calls
+
+
+def test_arch_reports_a_failed_library_install() -> None:
+    box = _Box(scripts={"pacman": Result(1)})
+    with pytest.raises(InstallError, match="pacman"):
+        Playwright().install(Ctx(os=ARCH, ex=box))

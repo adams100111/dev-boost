@@ -10,7 +10,7 @@ import pytest
 from devboost.core import osinfo
 from devboost.core.osinfo import OsInfo
 from devboost.exec.executor import FakeExecutor
-from devboost.exec.primitives import default_apps, launchd
+from devboost.exec.primitives import default_apps, launchd, pkg
 from devboost.model import Ctx
 
 _REAL_DETECT = osinfo.detect
@@ -34,6 +34,8 @@ def _tmp_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # `remove_daemon`) without its own redirect would otherwise depend on what this Mac
     # has installed there (M4-D handoff).
     monkeypatch.setattr(launchd, "DAEMONS_DIR", tmp_path / "LaunchDaemons")
+    # Every test is its own run: the once-per-run index refresh has not happened yet.
+    monkeypatch.setattr(pkg, "_index_refreshed", False)
 
 
 #: Every ``/Applications/*.app`` bundle a module probes for, as (module, attribute).

@@ -102,11 +102,45 @@ _CHROMIUM_FEDORA_LIBS = (
 )
 
 
+# Chromium's libraries on the Arch family, by Arch's own package names: each is in the
+# `depends` of Arch's `chromium` package (archlinux.org/packages/extra/x86_64/chromium)
+# and provides the library Playwright's Debian table asks for (libasound.so.2 is
+# alsa-lib, libatk/libatk-bridge/libatspi are at-spi2-core, libgbm is mesa, …).
+_CHROMIUM_ARCH_LIBS = (
+    "alsa-lib", "at-spi2-core", "cairo", "dbus", "glib2", "libcups", "libdrm", "libx11",
+    "libxcb", "libxcomposite", "libxdamage", "libxext", "libxfixes", "libxkbcommon",
+    "libxrandr", "mesa", "nspr", "nss", "pango",
+)
+
+# What `playwright install-deps chromium` installs on the Debian family: the `chromium`
+# and `tools` groups (the command always adds `tools`) of Playwright's own table,
+# playwright-core src/server/registry/nativeDeps.ts, for ubuntu22.04, ubuntu24.04,
+# ubuntu26.04, debian12 and debian13 (x64 and arm64 share one list), read at
+# playwright-core 1.66.0-alpha-2026-11-18. Root installs a name only if it is here.
+_CHROMIUM_DEBS = frozenset({
+    # chromium
+    "libasound2", "libatk-bridge2.0-0", "libatk1.0-0", "libatspi2.0-0", "libcairo2",
+    "libcups2", "libdbus-1-3", "libdrm2", "libgbm1", "libglib2.0-0", "libnspr4", "libnss3",
+    "libpango-1.0-0", "libwayland-client0", "libx11-6", "libxcb1", "libxcomposite1",
+    "libxdamage1", "libxext6", "libxfixes3", "libxkbcommon0", "libxrandr2",
+    # chromium, as renamed by the 64-bit time_t transition (ubuntu24.04+, debian13)
+    "libasound2t64", "libatk-bridge2.0-0t64", "libatk1.0-0t64", "libatspi2.0-0t64",
+    "libcups2t64", "libglib2.0-0t64",
+    # tools
+    "xvfb", "fonts-noto-color-emoji", "fonts-unifont", "libfontconfig1", "libfreetype6",
+    "xfonts-cyrillic", "xfonts-scalable", "fonts-liberation", "fonts-ipafont-gothic",
+    "fonts-wqy-zenhei", "fonts-tlwg-loma-otf", "fonts-freefont-ttf",
+})
+
 #: Asks Playwright which of Chromium's system packages are missing. It simulates the
 #: install (`apt-get install -s`), so it needs no root and changes nothing.
 _PLAYWRIGHT_DEPS_DRY_RUN = ("npx", "--yes", "playwright", "install-deps", "--dry-run", "chromium")
-# The two answers `install-deps --dry-run` gives (playwright-core, registry/dependencies.ts):
-# exit 0 and this line, or exit 1 and a counted header followed by one indented name a line.
+# The two strings below are the two `console.log` lines of `reportMissingDependenciesLinux`
+# in playwright-core src/server/registry/dependencies.ts (what `installDependenciesLinux`
+# calls for --dry-run): "All system dependencies are installed." with exit 0, or
+# "Missing system dependencies (N):" followed by N names, two spaces each, with exit 1.
+# The names are every `Inst <package>` line of the simulated install, so they include
+# packages apt would pull in as dependencies, not only the names of the table.
 _DEPS_NONE_MISSING = "All system dependencies are installed."
 _DEPS_MISSING_HEADER = re.compile(r"Missing system dependencies \((\d+)\):")
 #: A Debian package name (Policy §5.6.1): lower-case letters, digits, `+`, `-`, `.`; at
@@ -115,12 +149,14 @@ _DEB_PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]+")
 
 
 def _missing_chromium_debs(ctx: Ctx) -> list[str]:
-    """The Debian packages Chromium still needs, as Playwright reports them.
+    """The packages of Playwright's table that Chromium still needs, as Playwright reports.
 
-    Runs unprivileged, as whoever the module runs for. What it prints is turned into
-    arguments of a root-run package install, so it is read strictly: anything that is not
-    exactly one of the two documented answers, or any name that is not a package name,
-    fails the step and nothing reaches the package manager.
+    The dry-run runs unprivileged, as whoever the module runs for — in an accounts
+    bootstrap, the account, with its own `npx`. So what it prints only *selects* from
+    `_CHROMIUM_DEBS`: a name outside that list is skipped with a warning and never
+    reaches the package manager (apt installs real dependencies of the listed libraries
+    itself). The answer is still read strictly: anything that is not exactly one of the
+    two documented answers, or any line that is not a package name, fails the step.
     """
     res = ctx.ex.run(list(_PLAYWRIGHT_DEPS_DRY_RUN))
     command = " ".join(_PLAYWRIGHT_DEPS_DRY_RUN)
@@ -142,7 +178,13 @@ def _missing_chromium_debs(ctx: Ctx) -> list[str]:
     counted = _DEPS_MISSING_HEADER.fullmatch(lines[start])
     if not names or counted is None or int(counted.group(1)) != len(names):
         raise refuse("the list does not match its own count")
-    return names
+    skipped = [n for n in names if n not in _CHROMIUM_DEBS]
+    if skipped:
+        log.warn(
+            f"playwright: not installing {', '.join(skipped)} — not in Playwright's list of "
+            "Chromium's system packages (apt installs real dependencies itself)"
+        )
+    return [n for n in names if n in _CHROMIUM_DEBS]
 
 
 @register
@@ -166,13 +208,15 @@ class Playwright(Module):
         # works unchanged on the Ampere VPS.
         ctx.ex.run(["npm", "install", "-g", "playwright", PLAYWRIGHT_MCP_PKG])
         # Browser OS libs: Playwright's dep installer is apt-only. On Debian/Ubuntu ask it
-        # what is missing and install that; on Fedora install libs via dnf (or run tests in
-        # a container).
+        # what is missing and install that; on Arch and Fedora install the distro's own
+        # packages (or run tests in a container).
         if ctx.os.family == "debian":
             # Root never runs `npx`: it is a user-level program (mise's, or a managed
             # account's own), and `install-deps` without --dry-run would run it as root.
             # The unprivileged dry-run names the packages; root installs them with apt.
             pkg.install(ctx, *_missing_chromium_debs(ctx))
+        elif ctx.os.family == "arch":
+            pkg.install(ctx, *_CHROMIUM_ARCH_LIBS)
         # macOS: Chromium bundles its own frameworks — no system libraries to add.
         elif ctx.os.family != "macos":
             # Fedora: Playwright's install-deps is apt-only, so install Chromium's system libs

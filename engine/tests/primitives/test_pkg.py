@@ -355,3 +355,16 @@ def test_deb_from_url_refuses_anything_but_https(url: str) -> None:
     with pytest.raises(ValueError, match="https"):
         pkg.install_deb_from_url(Ctx(os=UBUNTU, ex=ex), url)
     assert ex.calls == []
+
+
+# ---------------------------------------------------------------------------
+# refresh_index_once — one refresh per run, whoever asks
+# ---------------------------------------------------------------------------
+
+
+def test_refresh_index_once_refreshes_the_first_time_only() -> None:
+    first, second = FakeExecutor(), FakeExecutor()
+    pkg.refresh_index_once(Ctx(os=UBUNTU, ex=first))
+    pkg.refresh_index_once(Ctx(os=UBUNTU, ex=second))  # e.g. the account bootstrap, later
+    assert ["sudo", "apt-get", "update"] in first.calls
+    assert second.calls == []

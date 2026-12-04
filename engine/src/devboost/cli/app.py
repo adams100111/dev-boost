@@ -242,7 +242,7 @@ def _run(
             # Refresh the package index once up front so installs don't fail against a
             # stale index on a fresh box (no network access happens in offline/dry-run
             # modes).
-            pkg.refresh_index(ctx)
+            pkg.refresh_index_once(ctx)
         results = run_plan(plan, modules, ctx, forced=forced)
     if any(r.status == "fail" for r in results):
         raise typer.Exit(code=1)
