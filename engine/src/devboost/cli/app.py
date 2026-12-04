@@ -33,8 +33,8 @@ from devboost.core.profiles import expand, load_profiles
 from devboost.core.registry import load, validate_profiles
 from devboost.core.runner import RunResult, module_ctx, run_plan
 from devboost.core.settings import settings
-from devboost.exec.executor import NoPromptSudoExecutor, RealExecutor
 from devboost.exec import invoker
+from devboost.exec.executor import NoPromptSudoExecutor, RealExecutor
 from devboost.exec.primitives import pkg
 from devboost.exec.resources import SAFE_CWD, self_argv
 from devboost.model import Ctx, Module
