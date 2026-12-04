@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import platform
 import pwd
+import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -312,6 +313,17 @@ class DemotingExecutor:
     as the account (``sudo -H`` sets it from the passwd entry), and the command is passed as
     separate arguments that ``exec "$@"`` hands on untouched.
 
+    A caller's ``env=`` reaches a demoted command by name only: sudo's default
+    ``env_reset`` drops what its own environment holds, so the names (validated) are
+    listed in ``--preserve-env=`` and the values travel in the environment of the ``sudo``
+    process. No value is ever an argument, because arguments are readable by every user
+    in ``ps``; this holds for a secret as well, so no caller needs a second channel.
+    sudoers lets the invoking user name variables this way when its rule for the command
+    is ``ALL`` (which implies ``SETENV``; sudoers(5)), as root's stock rule is. Where it
+    is not, sudo refuses and the command fails without running. ``HOME``, ``PATH`` and
+    the account's other identity variables are never carried: sudo sets them for the
+    account.
+
     Everything root starts here — a root-run (``sudo=True``) command, and the ``sudo`` that
     launches a demoted one — goes through the system-scoped form of the inner executor, so
     it is looked up on ``SYSTEM_PATH`` and never in a directory the account can write. The
@@ -320,6 +332,10 @@ class DemotingExecutor:
 
     #: The account's ``~/.local/bin`` and mise shims, then the PATH sudo gave.
     _AS_ACCOUNT = 'PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH" exec "$@"'
+    _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+    #: What sudo sets for the account from its passwd entry (and the wrapper, for PATH).
+    #: A caller's value for one of these is root's view and is never carried.
+    _SET_FOR_ACCOUNT = frozenset({"HOME", "PATH", "USER", "LOGNAME", "SHELL", "MAIL"})
 
     def __init__(self, inner: Executor, target_user: str) -> None:
         self._inner = system_scoped(inner)
@@ -341,11 +357,22 @@ class DemotingExecutor:
                 argv, sudo=False, stdin=stdin, env=env, cwd=cwd, interactive=interactive,
                 timeout=timeout,
             )
-        wrapped = ["sudo", "-u", self._user, "-H", "sh", "-c", self._AS_ACCOUNT, "sh", *argv]
+        wrapped = [
+            "sudo", "-u", self._user, "-H", *self._carry(env),
+            "sh", "-c", self._AS_ACCOUNT, "sh", *argv,
+        ]
         return self._inner.run(
             wrapped, sudo=False, stdin=stdin, env=env, cwd=cwd, interactive=interactive,
             timeout=timeout,
         )
+
+    def _carry(self, env: Mapping[str, str] | None) -> list[str]:
+        """The sudo option that lets the caller's variables through ``env_reset``."""
+        bad = [name for name in env or {} if not self._ENV_NAME.fullmatch(name)]
+        if bad:
+            raise ValueError(f"not an environment variable name: {bad[0]!r}")
+        names = [name for name in env or {} if name not in self._SET_FOR_ACCOUNT]
+        return [f"--preserve-env={','.join(names)}"] if names else []
 
     def which(self, cmd: str) -> bool:
         return self.run([*_WHICH_PROBE, cmd]).ok

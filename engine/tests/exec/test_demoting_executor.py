@@ -335,3 +335,61 @@ def test_what_root_starts_runs_in_the_root_directory_unless_told(
 def test_a_self_run_keeps_the_callers_directory(started_in: list[Path | None]) -> None:
     RealExecutor().run(["mise", "install"])
     assert started_in == [None]
+
+
+# --- a caller's env= reaches the account's command, and no value is ever in argv ------
+
+
+def _carry(*names: str) -> list[str]:
+    """The demoted wrapper with `names` carried through sudo's env_reset."""
+    return [*_WRAP[:4], f"--preserve-env={','.join(names)}", *_WRAP[4:]]
+
+
+def test_demoted_command_carries_the_callers_variables_by_name() -> None:
+    inner = FakeExecutor()
+    DemotingExecutor(inner, "dev").run(
+        ["sdkmanager", "--list"], env={"ANDROID_HOME": "/home/dev/Android/Sdk", "GIT_ASKPASS": ""}
+    )
+    assert inner.calls == [[*_carry("ANDROID_HOME", "GIT_ASKPASS"), "sdkmanager", "--list"]]
+
+
+def test_a_carried_value_is_in_sudos_environment_and_never_in_argv(
+    spawned: Spawned, account_home: Path
+) -> None:
+    # argv is world-readable in `ps`; a process's environment is not.
+    DemotingExecutor(RealExecutor(), "dev").run(["tool"], env={"API_KEY": "s3cr3t-value"})
+    argv, env = spawned[0]
+    assert argv == [*_carry("API_KEY"), "tool"]
+    assert env["API_KEY"] == "s3cr3t-value"
+    assert not [a for a in argv if "s3cr3t-value" in a]
+    _assert_system_only(env, account_home)
+
+
+def test_no_env_leaves_the_demoted_argv_as_it_was() -> None:
+    inner = FakeExecutor()
+    ex = DemotingExecutor(inner, "dev")
+    ex.run(["x"])
+    ex.run(["x"], env={})
+    assert inner.calls == [[*_WRAP, "x"], [*_WRAP, "x"]]
+
+
+@pytest.mark.parametrize("name", ["HOME", "PATH", "USER", "LOGNAME", "SHELL", "MAIL"])
+def test_the_accounts_own_identity_variables_are_never_carried(name: str) -> None:
+    # sudo -H and the passwd entry set them for the account; root's value must not win.
+    inner = FakeExecutor()
+    DemotingExecutor(inner, "dev").run(["x"], env={name: "/root", "A": "b"})
+    assert inner.calls == [[*_carry("A"), "x"]]
+
+
+@pytest.mark.parametrize("name", ["A=B", "A,B", "A B", "1A", "", "-E", "A-B", "A\nB", "é"])
+def test_a_variable_name_that_is_not_a_name_is_refused_before_anything_runs(name: str) -> None:
+    inner = FakeExecutor()
+    with pytest.raises(ValueError, match="environment variable name"):
+        DemotingExecutor(inner, "dev").run(["x"], env={name: "v"})
+    assert inner.calls == []
+
+
+def test_root_run_command_gets_its_env_directly_and_no_sudo_flag() -> None:
+    inner = FakeExecutor()
+    DemotingExecutor(inner, "dev").run(["apt-get", "update"], sudo=True, env={"A": "b"})
+    assert inner.calls == [["apt-get", "update"]]
