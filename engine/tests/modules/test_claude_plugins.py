@@ -173,3 +173,18 @@ def test_clickup_token_absent_pass_degrades(
     ctx = _ctx()  # pass not present
     ClaudePlugins()._resolve_clickup_token(ctx)  # must not raise
     assert not (tmp_path / ".claude" / "settings.json").exists()
+
+
+def test_node_is_ensured_here_not_through_claude_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Enabled plugins start their servers with `npx`. claude-code used to bring Node as
+    a side effect of its npm install; its native installer does not."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert "mise" in [c.name for c in ClaudePlugins.requires]
+    without = _ctx(present={"claude"})
+    ClaudePlugins().install(without)
+    assert ["mise", "use", "-g", "node@lts"] in without.ex.calls  # type: ignore[attr-defined]
+    with_node = _ctx(present={"claude", "node"})
+    ClaudePlugins().install(with_node)
+    assert not any(c[0] == "mise" for c in with_node.ex.calls)  # type: ignore[attr-defined]

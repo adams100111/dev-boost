@@ -9,6 +9,7 @@ from devboost.core import log
 from devboost.core.registry import register
 from devboost.model import Ctx, Module
 from devboost.modules.codex_code import CodexCode
+from devboost.modules.mise import Mise, ensure_node
 
 # stdio server; secrets resolved from `pass` at runtime inside the bash wrapper.
 CODEX_MCP_SERVERS: dict[str, list[str]] = {
@@ -27,7 +28,7 @@ class CodexMcp(Module):
     name = "codex-mcp"
     category = "cli"
     description = "Register Codex MCP servers (google-docs)."
-    requires = (CodexCode,)
+    requires = (CodexCode, Mise)  # Mise: the server starts with `npx`
     profiles = ("codex",)
     portable: ClassVar[bool] = True  # only drives the codex CLI
 
@@ -53,6 +54,7 @@ class CodexMcp(Module):
         return set(CODEX_MCP_SERVERS).issubset(self._installed(ctx))
 
     def install(self, ctx: Ctx) -> None:
+        ensure_node(ctx)  # the server starts with `npx`
         if not ctx.ex.which("codex"):
             log.warn("codex-mcp: codex CLI not found — skipping MCP registration")
             return
