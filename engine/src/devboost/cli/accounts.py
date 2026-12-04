@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import getpass
+import os
 from collections.abc import Mapping
 from dataclasses import replace
+from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -24,6 +26,7 @@ from devboost.accounts.config import (
 )
 from devboost.accounts.form import merge_flags, provisioning_hint, run_form
 from devboost.core import log, osinfo
+from devboost.core.errors import DevbootError
 from devboost.core.settings import settings
 from devboost.exec.executor import RealExecutor
 from devboost.model import Ctx
@@ -108,20 +111,47 @@ def create(
     if present and not adopt:
         log.error(f"{user.name}: account already exists; pass --adopt to manage it")
         raise typer.Exit(2)
-    _refuse_system_account(ctx, user.name, "adopt")
+    refuse_system_account(ctx, user.name, "adopt")
     users[user.name] = user
     _save_local(users)
     if apply_ and not apply_one(
         ctx,
         user,
-        bootstrap=(lambda c, u: bs.bootstrap_user(c, u, root=settings.root))
+        # An account that already existed may already be hostile: its profiles are
+        # installed by a process that has become it. A fresh one keeps the older path.
+        bootstrap=(lambda c, u: bs.bootstrap_user(c, u, root=settings.root, isolated=present))
         if user.bootstrap_profiles else None,
+        adopted=present,
     ):
         raise typer.Exit(1)
     log.ok(f"{user.name}: created")
     hint = provisioning_hint(user.bootstrap_profiles)
     if hint:
         log.info(f"↳ {hint}")
+
+
+@app.command(hidden=True)
+def bootstrap(
+    name: str,
+    root: Annotated[Path, typer.Option(help="repo root with profiles.toml")] = settings.root,
+    force: Annotated[bool, typer.Option("--force")] = False,
+    dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
+) -> None:
+    """Install a managed account's profiles as that account (root only).
+
+    The step `devboost brain`, `devboost runner` and `accounts create` hand to root: it
+    reads the account from the root-owned registry, never from its caller.
+    """
+    if os.geteuid() != 0:
+        log.error("accounts bootstrap: run it as root")
+        raise typer.Exit(2)
+    user = _require(load_registry(), name)
+    ctx = Ctx(os=osinfo.detect(), ex=RealExecutor(), force=force, dry_run=dry_run)
+    try:
+        bs.bootstrap_user(ctx, user, root=root, isolated=True, handed_over=True)
+    except (DevbootError, OSError) as exc:
+        log.error(f"{name}: {exc}")
+        raise typer.Exit(1) from exc
 
 
 @app.command(name="list")
@@ -156,7 +186,11 @@ def disable(name: str) -> None:
     disabled = _with_enabled(_require(users, name), False)
     users[name] = disabled
     _save_local(users)
-    reconcile.disable_user(_ctx(), disabled)
+    try:
+        reconcile.disable_user(_ctx(), disabled)
+    except AccountsError as exc:
+        log.error(f"{name}: {exc}")
+        raise typer.Exit(1) from exc
     log.ok(f"{name}: disabled")
 
 
@@ -221,8 +255,14 @@ def delete(
     else:
         user = _require(users, name)
     ctx = _ctx()
-    _refuse_system_account(ctx, user.name, "delete")
-    reconcile.delete_user(ctx, user, purge=purge)
+    refuse_system_account(ctx, user.name, "delete")
+    try:
+        reconcile.delete_user(ctx, user, purge=purge)
+    except AccountsError as exc:
+        # Still listed: the account is locked, capped and without sudo, and the next
+        # `accounts delete` finishes the job.
+        log.error(f"{name}: not deleted, and still managed — {exc}")
+        raise typer.Exit(1) from exc
     users.pop(name, None)
     users.invalid.pop(name, None)
     _save_local(users)
@@ -234,6 +274,13 @@ def apply(name: Annotated[str, typer.Argument(help="user (blank = all)")] = "") 
     """Reconcile all managed users, or one."""
     users = load_registry()
     ctx = _ctx()
+    from devboost.exec.primitives import usermgmt as um
+
+    for stale in um.prune_stale_sudoers(ctx):
+        log.warn(
+            f"{stale}: removed its sudoers file — the uid in it is no longer {stale}'s, "
+            "so it would have given sudo to whoever has that uid now"
+        )
     targets = [_require(users, name)] if name else list(users.values())
     # Every user is applied, whatever happened to the one before; failures are reported
     # per user and make the exit code non-zero at the end.
@@ -247,12 +294,24 @@ def apply(name: Annotated[str, typer.Argument(help="user (blank = all)")] = "") 
 
 
 def apply_one(
-    ctx: Ctx, user: ManagedUser, *, bootstrap: reconcile.Bootstrap | None = None
+    ctx: Ctx,
+    user: ManagedUser,
+    *,
+    bootstrap: reconcile.Bootstrap | None = None,
+    drop_groups: tuple[str, ...] = (),
+    adopted: bool = False,
 ) -> bool:
-    """Apply one user; a failed step is reported for that user, never raised."""
+    """Apply one user; a failed step is reported for that user, never raised.
+
+    Every failure a step can end in: dev-boost's own errors (``AccountsError``,
+    ``ConfigError``, ``InstallError``) and the system's (``OSError``). The next user
+    still runs.
+    """
     try:
-        reconcile.apply_user(ctx, user, bootstrap=bootstrap)
-    except AccountsError as exc:
+        reconcile.apply_user(
+            ctx, user, bootstrap=bootstrap, drop_groups=drop_groups, adopted=adopted
+        )
+    except (DevbootError, OSError) as exc:
         log.error(f"{user.name}: {exc}")
         return False
     return True
@@ -275,7 +334,7 @@ def _require(users: Users, name: str) -> ManagedUser:
     return users[name]
 
 
-def _refuse_system_account(ctx: Ctx, name: str, verb: str) -> None:
+def refuse_system_account(ctx: Ctx, name: str, verb: str) -> None:
     from devboost.exec.primitives import usermgmt as um
 
     why = um.system_account_reason(ctx, name)

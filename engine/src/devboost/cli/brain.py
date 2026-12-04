@@ -6,23 +6,28 @@ a capped, sudo-less user whose bootstrap_profiles install herdr et al. into its 
 
 from __future__ import annotations
 
-import os
+from collections.abc import Collection
 from pathlib import Path
 
 from devboost.accounts.config import ManagedUser
 from devboost.accounts.form import merge_flags
+from devboost.cli import host
 
 
-def default_ssh_keys() -> tuple[str, ...]:
-    """Best-effort: the invoking user's public keys, so `mosh devbrain@brain` works.
+def default_ssh_keys(
+    home: Path | None = None, *, managed: Collection[str] = ()
+) -> tuple[str, ...]:
+    """Best-effort: the invoking admin's public keys, so `mosh devbrain@brain` works.
 
-    Reads ~/.ssh/*.pub. Returns () when none are found — the operator can pass --ssh-key
-    explicitly instead.
+    Reads ``~/.ssh/*.pub`` of the admin the run acts for (``host.admin_home``: whoever
+    invoked sudo, else this user), never of ``$HOME``, which under sudo is root's.
+    Returns () when none are found, and when that admin is itself one of the *managed*
+    accounts: root reads no key file out of a home such an account owns.
     """
-    home = os.environ.get("HOME")
-    if not home:
+    invoker = host.sudo_invoker()
+    if invoker is not None and invoker.pw_name in managed:
         return ()
-    ssh = Path(home) / ".ssh"
+    ssh = (home if home is not None else host.admin_home()) / ".ssh"
     if not ssh.is_dir():
         return ()
     keys: list[str] = []

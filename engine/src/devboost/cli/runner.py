@@ -18,9 +18,9 @@ from pydantic import ValidationError
 
 from devboost.accounts import bootstrap as bs
 from devboost.accounts import reconcile
-from devboost.accounts.config import ManagedUser, Privilege, _UserRow
+from devboost.accounts.config import ManagedUser, Privilege, UserRow
 from devboost.accounts.form import merge_flags
-from devboost.cli.accounts import _refuse_system_account, apply_one, load_registry
+from devboost.cli.accounts import apply_one, load_registry, refuse_system_account
 from devboost.cli.brain import default_ssh_keys
 from devboost.core import log, osinfo
 from devboost.exec.executor import RealExecutor, account_name_problem
@@ -29,10 +29,8 @@ from devboost.model import Ctx
 
 PROFILE = "runner"
 CONTAINER_MODES = ("none", "root-daemon")
-#: `allowlist` is left out: it needs a command list, and this command has no flag for one.
-PRIVILEGES: tuple[Privilege, ...] = ("none", "full", "nopasswd")
+PRIVILEGES: tuple[Privilege, ...] = ("none", "full", "nopasswd", "allowlist")
 DEFAULT_TASKS = 4096
-_ADMIN_GROUPS = ("wheel", "sudo")
 _KB_PER_GB = 1024 * 1024
 
 
@@ -57,6 +55,7 @@ def runner_user(
     disk: str | None,
     tasks: int | None,
     privilege: Privilege,
+    sudo_commands: tuple[str, ...] = (),
     enabled: bool = True,
 ) -> ManagedUser:
     """The runner recipe: a capped user that bootstraps the `runner` profile."""
@@ -67,7 +66,7 @@ def runner_user(
         disk=disk,
         tasks=tasks,
         privilege=privilege,
-        sudo_commands=(),
+        sudo_commands=sudo_commands if privilege == "allowlist" else (),
         shell="/bin/bash",
         lock_shell=False,
         linger=True,  # jobs started over SSH keep running without an open login
@@ -93,7 +92,7 @@ def _refuse(message: str) -> NoReturn:
 
 def _check_values(
     *, name: str, ram: str, cpu: str, disk: str, tasks: int, ssh_keys: tuple[str, ...],
-    containers: str, privilege: str,
+    containers: str, privilege: str, sudo_commands: tuple[str, ...],
 ) -> Privilege:
     """Refuse a bad flag value. Pure: no command runs and no file is read."""
     problem = account_name_problem(name)
@@ -120,25 +119,22 @@ def _check_values(
             _refuse("runner: invalid --ssh-key: one public key on one line, as in a .pub file")
     try:
         # The rules users.toml is read with, so what is saved can be loaded again.
-        _UserRow(ram=ram or None, cpu=cpu or None, disk=disk or None, tasks=tasks or None)
+        UserRow(
+            ram=ram or None, cpu=cpu or None, disk=disk or None, tasks=tasks or None,
+            sudo_commands=list(sudo_commands),
+        )
     except ValidationError as exc:
         _refuse(
             "runner: "
-            + "; ".join(f"--{err['loc'][0]}: {err['msg']}" for err in exc.errors())
+            + "; ".join(
+                f"--{'sudo-cmd' if err['loc'][0] == 'sudo_commands' else err['loc'][0]}: "
+                f"{err['msg']}"
+                for err in exc.errors()
+            )
         )
+    if sudo_commands and allowed != "allowlist":
+        _refuse("runner: --sudo-cmd is only for --privilege allowlist")
     return allowed
-
-
-def _groups(ctx: Ctx, name: str) -> set[str]:
-    """The account's groups, as root's own `id` reports them.
-
-    A read that fails stops the run: "in no group" must never be a guess.
-    """
-    res = ctx.ex.run(["id", "-nG", name])
-    if not res.ok:
-        log.error(f"runner: could not read the groups of {name} (id exit {res.code})")
-        raise typer.Exit(1)
-    return set(res.stdout.split())
 
 
 def _print_recipe(user: ManagedUser, containers: str, order: list[str]) -> None:
@@ -174,6 +170,7 @@ def provision(
     ssh_keys: tuple[str, ...],
     containers: str,
     privilege: str,
+    sudo_commands: tuple[str, ...] = (),
     adopt: bool,
     dry_run: bool,
     force: bool,
@@ -185,8 +182,13 @@ def provision(
     # 1) the values, before any system call.
     tier = _check_values(
         name=name, ram=ram, cpu=cpu, disk=disk, tasks=tasks, ssh_keys=ssh_keys,
-        containers=containers, privilege=privilege,
+        containers=containers, privilege=privilege, sudo_commands=sudo_commands,
     )
+    if apply and not dry_run and os.geteuid() != 0:
+        # Said before anything is read or saved: the account, its caps and its sudo
+        # rights are root's to set, and its profile is installed by a process that drops
+        # from root to the account.
+        _refuse("runner: run it as root (`sudo devboost runner`)")
 
     # 2) the refusals, before anything is saved. Only reads from here to the save.
     ctx = _ctx(force, dry_run)
@@ -202,7 +204,12 @@ def provision(
             f"runner: {name} is already a managed account for something else. "
             "Nothing was changed."
         )
-    _refuse_system_account(ctx, name, "use")
+    if tier == "allowlist" and not (sudo_commands or (stored and stored.sudo_commands)):
+        _refuse(
+            "runner: --privilege allowlist needs at least one --sudo-cmd /absolute/path "
+            "(repeat the flag for more)"
+        )
+    refuse_system_account(ctx, name, "use")
     present = um.exists(ctx, name)
     adopting = stored is None and present
     if adopting and not adopt:
@@ -222,15 +229,19 @@ def provision(
     if stored is None:
         default_ram, default_cpu = default_caps(*machine_size())
         user = runner_user(
-            name=name, ssh_keys=ssh_keys or default_ssh_keys(), ram=ram or default_ram,
-            cpu=cpu or default_cpu, disk=disk or None, tasks=tasks or DEFAULT_TASKS,
-            privilege=tier,
+            name=name, ssh_keys=ssh_keys or default_ssh_keys(managed=users),
+            ram=ram or default_ram, cpu=cpu or default_cpu, disk=disk or None,
+            tasks=tasks or DEFAULT_TASKS, privilege=tier, sudo_commands=sudo_commands,
         )
     else:
         user = runner_user(
-            name=name, ssh_keys=ssh_keys or stored.ssh_authorized_keys or default_ssh_keys(),
+            # No key given: the stored keys stay. The admin's own keys are looked for
+            # only when the account has none at all.
+            name=name,
+            ssh_keys=ssh_keys or stored.ssh_authorized_keys or default_ssh_keys(managed=users),
             ram=ram or stored.ram, cpu=cpu or stored.cpu, disk=disk or stored.disk,
-            tasks=tasks or stored.tasks, privilege=tier, enabled=stored.enabled,
+            tasks=tasks or stored.tasks, privilege=tier,
+            sudo_commands=sudo_commands or stored.sudo_commands, enabled=stored.enabled,
         )
         changed = [
             f"{field} {getattr(stored, field) or 'none'} -> {getattr(user, field) or 'none'}"
@@ -242,7 +253,8 @@ def provision(
     if not user.ssh_authorized_keys:
         log.warn(
             f"runner: no --ssh-key given and no ~/.ssh/*.pub found: nobody can log in to "
-            f"{name} until a key is added (devboost accounts edit {name})"
+            f"{name} until a key is added (sudo devboost runner --name {name} "
+            '--ssh-key "$(cat ~/.ssh/id_ed25519.pub)")'
         )
     if adopting:
         log.warn(
@@ -264,19 +276,12 @@ def provision(
             "--no-apply to create it."
         )
         return
-    if present:
-        # Root's part first: the account loses these before anything runs as it, and a
-        # failure of its own commands later cannot keep them.
-        groups = _groups(ctx, name)
-        for group in _ADMIN_GROUPS:
-            if group in groups and user.privilege == "none":
-                log.warn(f"runner: {name} is in the {group} group and is removed from it")
-        if containers == "none" and "docker" in groups:
-            log.warn(f"runner: {name} is in the docker group and is removed from it")
-            if not ctx.ex.run(["gpasswd", "-d", name, "docker"], sudo=True).ok:
-                log.error(f"runner: could not remove {name} from the docker group")
-                raise typer.Exit(1)
-    if not apply_one(ctx, user, bootstrap=lambda c, u: bootstrap(c, u, root=root)):
+    # What the account loses (sudo, the admin groups, the docker group) it loses in
+    # apply_user, before anything runs as it; apply_user says what it really removed.
+    if not apply_one(
+        ctx, user, bootstrap=lambda c, u: bootstrap(c, u, root=root),
+        drop_groups=("docker",) if containers == "none" else (), adopted=adopting,
+    ):
         raise typer.Exit(1)
     if not user.enabled:
         log.warn(

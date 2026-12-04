@@ -10,7 +10,7 @@ from devboost.core.errors import InstallError
 from devboost.core.osinfo import OsMap
 from devboost.core.registry import register
 from devboost.exec.primitives import config, mise
-from devboost.exec.primitives.config import _atomic_write
+from devboost.exec.primitives.config import atomic_write
 from devboost.model import Ctx, Module
 from devboost.modules._brew import BrewFormula
 from devboost.modules.macos import Homebrew
@@ -215,4 +215,4 @@ class Mise(Module):
             # Back up once before the first rewrite — dev-boost never touched this file
             # before, and a crash mid-write must not be able to truncate the user's own rc.
             back_up_once(rc)
-            _atomic_write(rc, config.comment_block(text, begin, end) + note + "\n")
+            atomic_write(rc, config.comment_block(text, begin, end) + note + "\n")

@@ -28,6 +28,8 @@ class Spies:
     existing: set[str] = field(default_factory=set)
     save: list[dict[str, ManagedUser]] = field(default_factory=list)
     apply: list[ManagedUser] = field(default_factory=list)
+    #: the keyword arguments of each apply, index-aligned with ``apply``
+    apply_kw: list[dict[str, Any]] = field(default_factory=list)
     bootstrap: list[tuple[str, Path, dict[str, Any]]] = field(default_factory=list)
     #: every step in the order it happened: "save", "apply", or a command's argv
     order: list[Any] = field(default_factory=list)
@@ -43,6 +45,8 @@ class Spies:
 def spies(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Spies:
     users_path = tmp_path / "users.toml"
     monkeypatch.setenv("DEVBOOST_USERS_PATH", str(users_path))
+    monkeypatch.delenv("SUDO_UID", raising=False)
+    monkeypatch.setattr("os.geteuid", lambda: 0)  # the command is for root; nothing runs
     s = Spies(ex=FakeExecutor(), users_path=users_path)
 
     class Recording(FakeExecutor):
@@ -69,8 +73,9 @@ def spies(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Spies:
         s.order.append("save")
         users_path.write_text(dump_users_toml(users), encoding="utf-8")
 
-    def apply_user(ctx: Ctx, user: ManagedUser, *, bootstrap: Any = None) -> None:
+    def apply_user(ctx: Ctx, user: ManagedUser, *, bootstrap: Any = None, **kw: Any) -> None:
         s.apply.append(user)
+        s.apply_kw.append(kw)
         s.order.append("apply")
         s.existing.add(user.name)
         if bootstrap is not None:
@@ -116,7 +121,6 @@ def test_existing_unmanaged_account_refused_and_untouched(spies: Spies) -> None:
 
 def test_adopt_takes_over_an_existing_account(spies: Spies) -> None:
     spies.existing.add("alice")
-    spies.ex.scripts["id"] = Result(0, stdout="alice wheel docker\n")
     result = cli.invoke(app, ["runner", "--name", "alice", "--adopt", "--ssh-key", KEY])
     assert result.exit_code == 0, result.output
     saved = spies.save[0]["alice"]
@@ -124,8 +128,9 @@ def test_adopt_takes_over_an_existing_account(spies: Spies) -> None:
     assert spies.apply == [saved]
     # What it takes away is said, in the words of the refusal.
     assert "its sudo and docker rights will be set to what you ask for here" in result.output
-    assert "alice is in the wheel group and is removed from it" in result.output
-    assert ["sudo", "gpasswd", "-d", "alice", "docker"] in spies.ex.calls
+    # The removal itself (groups, sudo, ending its processes, the report of sudo rights
+    # from elsewhere) is apply_user's: it is told what to drop and that this is a take-over.
+    assert spies.apply_kw == [{"drop_groups": ("docker",), "adopted": True}]
 
 
 def test_adopt_refuses_a_system_account(spies: Spies) -> None:
@@ -252,7 +257,7 @@ def test_root_daemon_adds_group_and_warns(spies: Spies) -> None:
     assert (
         "runner: runner is in the docker group. That is root on this machine in practice."
     ) in result.output
-    assert not [c for c in spies.ex.calls if "gpasswd" in c]
+    assert spies.apply_kw == [{"drop_groups": (), "adopted": False}]  # docker is kept
 
 
 def test_root_daemon_group_add_failure_exits_1(spies: Spies) -> None:
@@ -263,41 +268,15 @@ def test_root_daemon_group_add_failure_exits_1(spies: Spies) -> None:
     assert "is in the docker group" not in result.output
 
 
-def test_none_removes_group_when_member(spies: Spies) -> None:
+def test_none_has_apply_drop_the_docker_group(spies: Spies) -> None:
     _seed(spies, _runner())
-    spies.ex.scripts["id"] = Result(0, stdout="runner dockerusers docker\n")
     result = cli.invoke(app, ["runner", "--ssh-key", KEY])
     assert result.exit_code == 0, result.output
-    remove = ["sudo", "gpasswd", "-d", "runner", "docker"]
-    assert remove in spies.ex.calls
-    # Root takes the group away before anything runs as the account.
-    assert spies.order.index(remove) < spies.order.index("apply")
-    assert "runner is in the docker group and is removed from it" in result.output
-
-
-def test_none_leaves_a_non_member_alone(spies: Spies) -> None:
-    _seed(spies, _runner())
-    spies.ex.scripts["id"] = Result(0, stdout="runner dockerusers\n")  # not the docker group
-    assert cli.invoke(app, ["runner", "--ssh-key", KEY]).exit_code == 0
+    assert spies.apply_kw == [{"drop_groups": ("docker",), "adopted": False}]
+    # Nothing is announced here for a step that may not happen: apply_user reports
+    # what it really removed.
+    assert "removed from it" not in result.output
     assert not [c for c in spies.ex.calls if "gpasswd" in c]
-
-
-def test_none_removal_failure_stops_before_the_account_runs_anything(spies: Spies) -> None:
-    _seed(spies, _runner())
-    spies.ex.scripts["id"] = Result(0, stdout="runner docker\n")
-    spies.ex.scripts["gpasswd"] = Result(1, stderr="gpasswd: failed")
-    result = cli.invoke(app, ["runner", "--ssh-key", KEY])
-    assert result.exit_code == 1
-    assert spies.apply == [] and spies.bootstrap == []
-
-
-def test_unreadable_groups_stop_before_the_account_runs_anything(spies: Spies) -> None:
-    _seed(spies, _runner())
-    spies.ex.scripts["id"] = Result(1, stderr="id: cannot find name for user")
-    result = cli.invoke(app, ["runner", "--ssh-key", KEY])
-    assert result.exit_code == 1
-    assert spies.apply == [] and spies.bootstrap == []
-    assert "next, as the owner" not in result.output
 
 
 def test_rootless_not_yet_exits_2(spies: Spies) -> None:
@@ -372,7 +351,8 @@ def test_no_keys_still_creates_and_warns(spies: Spies) -> None:
     assert result.exit_code == 0, result.output
     assert (
         "runner: no --ssh-key given and no ~/.ssh/*.pub found: nobody can log in to "
-        "runner until a key is added (devboost accounts edit runner)"
+        "runner until a key is added (sudo devboost runner --name runner "
+        '--ssh-key "$(cat ~/.ssh/id_ed25519.pub)")'
     ) in result.output
     assert spies.save[0]["runner"].ssh_authorized_keys == ()
     assert len(spies.apply) == 1
@@ -402,7 +382,9 @@ def test_privilege_other_than_none_warns(spies: Spies) -> None:
     [
         (["--containers", "podman"], "none, root-daemon"),
         (["--privilege", "root"], "none, full, nopasswd"),
-        (["--privilege", "allowlist"], "none, full, nopasswd"),
+        (["--privilege", "allowlist"], "--sudo-cmd"),
+        (["--privilege", "allowlist", "--sudo-cmd", "systemctl"], "absolute path"),
+        (["--sudo-cmd", "/usr/bin/systemctl"], "only for --privilege allowlist"),
         (["--name", "-rf"], "--name"),
         (["--name", "a b"], "--name"),
         (["--ram", "lots"], "ram"),
@@ -429,3 +411,65 @@ def test_help_lists_runner() -> None:
     for flag in ("--name", "--ram", "--cpu", "--disk", "--tasks", "--ssh-key", "--containers",
                  "--privilege", "--adopt", "--dry-run", "--force", "--no-apply"):
         assert flag in result.output
+
+
+# --- the fix wave: allowlist, root, keys, the preview -----------------------------------
+
+
+def test_allowlist_takes_its_commands_like_accounts_create(spies: Spies) -> None:
+    args = ["runner", "--privilege", "allowlist", "--ssh-key", KEY,
+            "--sudo-cmd", "/usr/bin/systemctl restart app", "--sudo-cmd", "/usr/bin/journalctl"]
+    result = cli.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    saved = spies.stored()
+    assert saved.privilege == "allowlist"
+    assert saved.sudo_commands == ("/usr/bin/systemctl restart app", "/usr/bin/journalctl")
+    # The same generator `accounts` uses writes the drop-in from this.
+    from devboost.exec.primitives import usermgmt as um
+
+    assert um.sudoers_content("#1005", saved.privilege, saved.sudo_commands) == (
+        "#1005 ALL=(ALL) NOPASSWD: /usr/bin/systemctl restart app, /usr/bin/journalctl\n"
+    )
+
+
+def test_rerun_keeps_the_allowlist_commands(spies: Spies) -> None:
+    _seed(spies, _runner(privilege="allowlist", sudo_commands=("/usr/bin/journalctl",)))
+    assert cli.invoke(app, ["runner", "--privilege", "allowlist"]).exit_code == 0
+    assert spies.stored().sudo_commands == ("/usr/bin/journalctl",)
+
+
+def test_not_root_is_refused_before_anything_is_read_or_saved(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("os.geteuid", lambda: 1000)
+    result = cli.invoke(app, ["runner", "--ssh-key", KEY])
+    assert result.exit_code == 2 and "sudo devboost runner" in result.output
+    assert spies.ex.calls == [] and spies.save == [] and spies.apply == []
+    # A preview changes nothing, so anybody may ask for one.
+    assert cli.invoke(app, ["runner", "--ssh-key", KEY, "--dry-run"]).exit_code == 0
+
+
+def test_rerun_without_a_key_keeps_the_stored_keys(spies: Spies, tmp_path: Path) -> None:
+    _seed(spies, _runner())
+    (tmp_path / ".ssh").mkdir()
+    (tmp_path / ".ssh" / "id_ed25519.pub").write_text("ssh-ed25519 ROOTS root\n", encoding="utf-8")
+    assert cli.invoke(app, ["runner"]).exit_code == 0
+    assert spies.stored().ssh_authorized_keys == (KEY,)
+
+
+def test_the_preview_is_the_bootstraps_own_plan(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from devboost.core.plan import PlannedModule
+
+    asked: list[list[str]] = []
+
+    def isolated_plan(tokens: list[str], root: Path, os_info: Any) -> Any:
+        asked.append(tokens)
+        return {}, [PlannedModule("alpha"), PlannedModule("beta", skip_reason="unsupported-os")]
+
+    monkeypatch.setattr("devboost.accounts.bootstrap.isolated_plan", isolated_plan)
+    result = cli.invoke(app, ["runner", "--dry-run", "--ssh-key", KEY])
+    assert result.exit_code == 0, result.output
+    assert asked == [["runner"]]
+    assert "  alpha" in result.output and "beta" not in result.output

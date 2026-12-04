@@ -14,9 +14,7 @@ runner = CliRunner()
 def _spies(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, list[Any]]:
     calls: dict[str, list[Any]] = {"run": [], "save": [], "apply": []}
     monkeypatch.setenv("DEVBOOST_USERS_PATH", str(tmp_path / "users.toml"))
-    # Applying needs root since devbrain's bootstrap became isolated (it drops from root
-    # to the account); these tests stub the apply, so only the check needs to see root.
-    monkeypatch.setattr("os.geteuid", lambda: 0)
+    monkeypatch.delenv("SUDO_UID", raising=False)
 
     def fake_run(tokens: Any, root: Any, dry_run: Any, force: Any, *a: Any, **k: Any) -> list[Any]:
         calls["run"].append((tokens, dry_run))
@@ -85,7 +83,7 @@ def test_brain_bootstraps_the_account_isolated(
     seen: list[dict[str, Any]] = []
     monkeypatch.setattr(
         "devboost.accounts.reconcile.apply_user",
-        lambda ctx, user, *, bootstrap: bootstrap(ctx, user),
+        lambda ctx, user, *, bootstrap, **kw: bootstrap(ctx, user),
     )
     monkeypatch.setattr(
         "devboost.accounts.bootstrap.bootstrap_user",
@@ -96,16 +94,6 @@ def test_brain_bootstraps_the_account_isolated(
     assert len(seen) == 1 and seen[0]["isolated"] is True
 
 
-def test_brain_refuses_to_apply_when_not_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    calls = _spies(monkeypatch, tmp_path)
-    monkeypatch.setattr("os.geteuid", lambda: 1000)
-    result = runner.invoke(app, ["brain", "--ssh-key", "ssh-ed25519 K me"])
-    assert result.exit_code == 2
-    assert calls == {"run": [], "save": [], "apply": []}  # nothing installed or created
-
-
 def test_brain_no_apply_and_dry_run_need_no_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -113,3 +101,60 @@ def test_brain_no_apply_and_dry_run_need_no_root(
     monkeypatch.setattr("os.geteuid", lambda: 1000)
     assert runner.invoke(app, ["brain", "--dry-run"]).exit_code == 0
     assert runner.invoke(app, ["brain", "--no-apply", "--ssh-key", "k"]).exit_code == 0
+
+
+def test_brain_runs_as_the_admin_and_needs_no_root_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The host step is the admin's own (their home, their Caddyfile); root's steps go
+    through sudo and the profile through one root process (bootstrap_user, isolated)."""
+    calls = _spies(monkeypatch, tmp_path)
+    monkeypatch.setattr("os.geteuid", lambda: 1000)
+    result = runner.invoke(app, ["brain", "--ssh-key", "ssh-ed25519 K me"])
+    assert result.exit_code == 0, result.output
+    assert calls["run"] == [(["brain-host"], False)] and len(calls["apply"]) == 1
+
+
+def test_brain_under_sudo_starts_again_as_the_admin_who_ran_sudo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pwd
+    from types import SimpleNamespace
+
+    calls = _spies(monkeypatch, tmp_path)
+    monkeypatch.setattr("os.geteuid", lambda: 0)
+    monkeypatch.setenv("SUDO_UID", "1000")
+    monkeypatch.setenv("DEVBOOST_HERDR_TELEGRAM_TOKEN", "t0ken")
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_name="faisal", pw_dir="/h"))
+    execs: list[list[str]] = []
+
+    def execvp(file: str, argv: list[str]) -> None:
+        execs.append(argv)
+        raise SystemExit(0)
+
+    monkeypatch.setattr("os.execvp", execvp)
+    monkeypatch.setattr("sys.argv", ["devboost", "brain", "--ram", "4G"])
+    runner.invoke(app, ["brain", "--ram", "4G"])
+    assert len(execs) == 1
+    argv = execs[0]
+    assert argv[:3] == ["sudo", "--user=faisal", "-H"]
+    assert "--preserve-env=DEVBOOST_HERDR_TELEGRAM_TOKEN,DEVBOOST_USERS_PATH" in argv
+    assert "t0ken" not in " ".join(argv)  # a value is never an argument
+    assert argv[-3:] == ["brain", "--ram", "4G"]
+    assert calls["run"] == [] and calls["save"] == []  # root did nothing itself
+
+
+def test_brain_rerun_without_a_key_keeps_the_stored_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _spies(monkeypatch, tmp_path)
+    from devboost.accounts.config import dump_users_toml
+    from devboost.cli.brain import devbrain_user
+
+    stored = devbrain_user(ssh_keys=("ssh-ed25519 MINE me",), ram="8G", cpu="200%", disk="50G",
+                           tasks=4096)
+    (tmp_path / "users.toml").write_text(dump_users_toml({"devbrain": stored}), encoding="utf-8")
+    (tmp_path / ".ssh").mkdir()
+    (tmp_path / ".ssh" / "id_ed25519.pub").write_text("ssh-ed25519 OTHER x\n", encoding="utf-8")
+    assert runner.invoke(app, ["brain"]).exit_code == 0
+    assert calls["save"][0]["devbrain"].ssh_authorized_keys == ("ssh-ed25519 MINE me",)

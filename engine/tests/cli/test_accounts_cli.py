@@ -94,13 +94,16 @@ def box(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-unt
     """A users.toml in tmp_path and a recording executor instead of the machine."""
     from devboost.accounts.config import dump_users_toml
     from devboost.core.osinfo import OsInfo
-    from devboost.exec.executor import FakeExecutor, Result
+    from devboost.exec.executor import Result
     from devboost.model import Ctx
+    from tests.scripted import Sequenced
 
     users = tmp_path / "users.toml"
     users.write_text(_MIXED, encoding="utf-8")
     monkeypatch.setenv("DEVBOOST_USERS_PATH", str(users))
-    ex = FakeExecutor(scripts={"id": Result(0, stdout="1005\n"), "grep": Result(1)})
+    ex = Sequenced(scripts={
+        "id": Result(0, stdout="1005\n"), "grep": Result(1), "pgrep": Result(1),
+    })
     ctx = Ctx(os=OsInfo("fedora", "fedora", "x86_64"), ex=ex)
     monkeypatch.setattr("devboost.cli.accounts._ctx", lambda: ctx)
     monkeypatch.setattr(
@@ -135,6 +138,9 @@ def test_delete_of_a_bad_name_removes_the_entry_and_touches_no_account(  # type:
 def test_delete_of_an_unreadable_row_with_a_usable_name_tears_the_account_down(  # type: ignore[no-untyped-def]
     box, tmp_path: Path
 ) -> None:
+    from devboost.exec.executor import Result
+
+    box.seq[("getent", "passwd", "ops")] = [Result(0), Result(0), Result(2)]  # gone at last
     result = runner.invoke(app, ["accounts", "delete", "ops"])
     assert result.exit_code == 0
     assert ["sudo", "userdel", "-r", "ops"] in box.calls
@@ -247,3 +253,100 @@ def test_apply_all_counts_an_unusable_entry_as_a_failure(box, tmp_path: Path) ->
     result = runner.invoke(app, ["accounts", "apply"])
     assert result.exit_code == 1
     assert any(c[1:3] == ["systemctl", "set-property"] for c in box.calls)  # dev was applied
+
+
+def test_a_delete_that_fails_keeps_the_account_listed(box, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+    from devboost.exec.executor import Result
+
+    box.scripts["userdel"] = Result(8, stderr="userdel: user dev is currently used by process 4")
+    result = runner.invoke(app, ["accounts", "delete", "dev"])
+    assert result.exit_code == 1 and "still managed" in result.output
+    assert "dev" in _stored(tmp_path)
+    assert not any("50-devboost.conf" in c[-1] for c in box.calls)  # still capped
+    assert ["sudo", "rm", "-f", "/etc/sudoers.d/devboost-dev"] in box.calls  # and sudo-less
+
+
+def test_a_disable_that_leaves_a_process_running_is_an_error(  # type: ignore[no-untyped-def]
+    box, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from devboost.exec.executor import Result
+    from devboost.exec.primitives import usermgmt as um
+
+    ticks = iter(range(1000))
+    monkeypatch.setattr(um, "_END_TIMEOUT", 2.0)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    monkeypatch.setattr("time.monotonic", lambda: float(next(ticks)))
+    box.scripts["pgrep"] = Result(0)
+    result = runner.invoke(app, ["accounts", "disable", "dev"])
+    assert result.exit_code == 1 and "still has processes" in result.output
+
+
+@pytest.mark.parametrize("error", ["config", "os", "install"])
+def test_apply_reports_any_failure_per_user_and_goes_on(  # type: ignore[no-untyped-def]
+    box, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: str
+) -> None:
+    from devboost.core.errors import ConfigError, InstallError
+
+    (tmp_path / "users.toml").write_text('[users.first]\n[users.second]\n', encoding="utf-8")
+
+    raised = {
+        "config": ConfigError("no such profile"),
+        "os": PermissionError(13, "Permission denied"),
+        "install": InstallError("mise", "curl", 22),
+    }[error]
+    seen: list[str] = []
+
+    def apply_user(ctx, user, **kw):  # type: ignore[no-untyped-def]
+        seen.append(user.name)
+        if len(seen) == 1:
+            raise raised
+
+    monkeypatch.setattr("devboost.accounts.reconcile.apply_user", apply_user)
+    result = runner.invoke(app, ["accounts", "apply"])
+    assert result.exit_code == 1
+    assert seen == ["first", "second"]  # the user after the failed one still ran
+    assert f"{seen[0]}: " in result.output and "Traceback" not in result.output
+
+
+def test_apply_removes_a_sudoers_file_whose_uid_moved_on(box) -> None:  # type: ignore[no-untyped-def]
+    from devboost.exec.executor import Result
+
+    box.scripts["find"] = Result(0, stdout="/etc/sudoers.d/devboost-left\n")
+    box.seq[("cat", "/etc/sudoers.d/devboost-left")] = [
+        Result(0, stdout="#1777 ALL=(ALL) NOPASSWD: ALL\n")
+    ]
+    result = runner.invoke(app, ["accounts", "apply"])
+    assert ["sudo", "rm", "-f", "/etc/sudoers.d/devboost-left"] in box.calls
+    assert "left: removed its sudoers file" in result.output
+
+
+def test_adopting_with_a_profile_bootstraps_isolated(  # type: ignore[no-untyped-def]
+    box, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[bool] = []
+    monkeypatch.setattr(
+        "devboost.accounts.bootstrap.bootstrap_user",
+        lambda ctx, user, *, root, isolated=False: seen.append(isolated),
+    )
+    box.scripts["id"] = __import__("devboost.exec.executor", fromlist=["Result"]).Result(
+        0, stdout="2001\n"
+    )
+    args = ["accounts", "create", "old", "--adopt", "--with-profile", "terminal"]
+    assert runner.invoke(app, args).exit_code == 0
+    assert seen == [True]
+
+
+def test_a_fresh_account_with_a_profile_keeps_the_in_process_path(  # type: ignore[no-untyped-def]
+    box, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from devboost.exec.executor import Result
+
+    seen: list[bool] = []
+    monkeypatch.setattr(
+        "devboost.accounts.bootstrap.bootstrap_user",
+        lambda ctx, user, *, root, isolated=False: seen.append(isolated),
+    )
+    box.seq[("getent", "passwd", "fresh")] = [Result(2), Result(2), Result(0)]
+    args = ["accounts", "create", "fresh", "--with-profile", "terminal"]
+    assert runner.invoke(app, args).exit_code == 0
+    assert seen == [False]

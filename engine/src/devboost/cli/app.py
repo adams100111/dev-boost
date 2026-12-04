@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -34,6 +35,7 @@ from devboost.core.runner import RunResult, module_ctx, run_plan
 from devboost.core.settings import settings
 from devboost.exec.executor import NoPromptSudoExecutor, RealExecutor
 from devboost.exec.primitives import pkg
+from devboost.exec.resources import self_argv
 from devboost.model import Ctx, Module
 
 app = typer.Typer(help="dev-boost — typed workstation installer", no_args_is_help=True)
@@ -327,18 +329,33 @@ def brain(
     from devboost.cli.accounts import apply_one, load_registry
     from devboost.cli.brain import default_ssh_keys, devbrain_user
 
-    if apply_ and not dry_run and os.geteuid() != 0:
-        # Said before anything is installed: devbrain's modules run in a process that
-        # drops from root to the account (bootstrap_user, isolated), which needs root.
-        log.error("brain: run it as root (`sudo devboost brain`) — devbrain's tools are "
-                  "installed by a process that drops from root to devbrain")
-        raise typer.Exit(2)
+    invoker = plat.sudo_invoker()
+    if invoker is not None:
+        # `sudo devboost brain`: the host step configures the admin's own account (the
+        # Caddyfile, browser-view) and the default key is the admin's. As root both
+        # would be root's. So the command starts again as the admin who ran sudo, and
+        # asks for sudo itself where a step needs root.
+        carried = sorted(k for k in os.environ if k.startswith("DEVBOOST_"))
+        argv = ["sudo", f"--user={invoker.pw_name}", "-H"]
+        argv += [f"--preserve-env={','.join(carried)}"] if carried else []
+        os.execvp("sudo", [*argv, "--", *self_argv(), *sys.argv[1:]])
 
-    # 1) host-level brain tools (sudo): mosh, caddy, crossarch-build.
+    # 1) host-level brain tools, for the admin running this (sudo where a step needs
+    # root): mosh, caddy, crossarch-build.
     _run(["brain-host"], root, dry_run, force)
 
     # 2) the capped, sudo-less devbrain account (bootstraps brain-tools into its home).
-    keys = tuple(ssh_key) or default_ssh_keys()
+    # Root's part runs through sudo; the profile is installed by one root process that
+    # drops to devbrain (bootstrap_user, isolated). Nothing is read from devbrain's home.
+    users = load_registry()
+    stored = users.get("devbrain")
+    # No key given on a re-run: the stored keys stay. Replacing them with whatever key
+    # this run happens to find could lock the owner out.
+    keys = (
+        tuple(ssh_key)
+        or (stored.ssh_authorized_keys if stored is not None else ())
+        or default_ssh_keys(managed=users)
+    )
     if not keys:
         log.warn(
             "brain: no --ssh-key given and no ~/.ssh/*.pub found — add an authorized key "
@@ -346,7 +363,6 @@ def brain(
         )
     user = devbrain_user(ssh_keys=keys, ram=ram, cpu=cpu, disk=disk, tasks=tasks)
     ctx = Ctx(os=osinfo.detect(), ex=RealExecutor(), force=force, dry_run=dry_run)
-    users = load_registry()
     users["devbrain"] = user
     if not dry_run:
         reconcile.save(ctx, users)
@@ -388,8 +404,12 @@ def runner(
         ),
     ] = "none",
     privilege: Annotated[
-        str, typer.Option("--privilege", help="sudo tier: none, full or nopasswd")
+        str, typer.Option("--privilege", help="sudo tier: none, full, nopasswd or allowlist")
     ] = "none",
+    sudo_cmd: Annotated[
+        list[str],
+        typer.Option("--sudo-cmd", help="with --privilege allowlist: a command (repeatable)"),
+    ] = [],  # noqa: B006
     adopt: Annotated[
         bool,
         typer.Option(
@@ -407,16 +427,17 @@ def runner(
     Run again to change it: a flag you leave out keeps the value the account already
     has. It never signs in to an agent CLI and never installs anything at host level.
     """
+    from devboost.accounts import bootstrap as bs
     from devboost.cli import runner as rn
 
     rn.provision(
         name=name, ram=ram, cpu=cpu, disk=disk, tasks=tasks, ssh_keys=tuple(ssh_key),
-        containers=containers, privilege=privilege, adopt=adopt, dry_run=dry_run,
-        force=force, apply=apply_, root=root,
-        # What the bootstrap installs on this OS: the plan, without what it skips.
+        containers=containers, privilege=privilege, sudo_commands=tuple(sudo_cmd),
+        adopt=adopt, dry_run=dry_run, force=force, apply=apply_, root=root,
+        # What the bootstrap installs on this OS: its own plan, without what it skips.
         module_order=lambda: [
             pm.name
-            for pm in build_plan(*_order([rn.PROFILE], root), osinfo.detect())
+            for pm in bs.isolated_plan([rn.PROFILE], root, osinfo.detect())[1]
             if pm.skip_reason is None
         ],
     )

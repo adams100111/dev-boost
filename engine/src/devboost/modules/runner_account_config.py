@@ -38,7 +38,7 @@ import tomli_w
 from devboost.core.errors import ConfigError
 from devboost.core.registry import register
 from devboost.exec.primitives import remote_script
-from devboost.exec.primitives.config import _atomic_write
+from devboost.exec.primitives.config import atomic_write
 from devboost.exec.resources import resource_path
 from devboost.media.catalog import agent_cli_pins
 from devboost.model import Ctx, Module
@@ -48,7 +48,7 @@ from devboost.modules.claude_code import ClaudeCode
 from devboost.modules.codex_code import INSTALLER_ENV as _CODEX_INSTALLER_ENV
 from devboost.modules.codex_code import INSTALLER_URL as _CODEX_INSTALLER
 from devboost.modules.codex_code import CodexCode
-from devboost.modules.codex_config import _deep_merge
+from devboost.modules.codex_config import deep_merge
 
 #: The section `agent-config` lays down, replaced through the line before the next `## `.
 WORKSTATION_HEADING = "## Finishing a development branch — default workflow"
@@ -141,7 +141,7 @@ def _codex_config_with_update_check_off() -> tuple[Any, dict[str, Any]]:
             current = tomllib.loads(path.read_bytes().decode("utf-8"))
         except (OSError, ValueError) as exc:  # TOMLDecodeError, UnicodeDecodeError
             raise ConfigError(f"{path} is not valid TOML — left untouched: {exc}") from exc
-    return current, _deep_merge(dict(current or {}), {_CODEX_UPDATE_KEY: False})
+    return current, deep_merge(dict(current or {}), {_CODEX_UPDATE_KEY: False})
 
 
 def _codex_follows_latest() -> bool:
@@ -206,9 +206,9 @@ class RunnerAccountConfig(Module):
             )
 
         if had != settings:
-            _atomic_write(_settings_path(), json.dumps(settings, indent=2) + "\n")
+            atomic_write(_settings_path(), json.dumps(settings, indent=2) + "\n")
         if codex_had != codex_config:
-            _atomic_write(_codex_config_path(), tomli_w.dumps(codex_config))
+            atomic_write(_codex_config_path(), tomli_w.dumps(codex_config))
         for target, (current, wanted) in rules.items():
             if current != wanted:
-                _atomic_write(target, wanted)
+                atomic_write(target, wanted)

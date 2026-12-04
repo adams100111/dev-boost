@@ -25,7 +25,7 @@ class AccountsError(DevbootError):
     """A users.toml entry is invalid, or a reconcile step failed."""
 
 
-class _UserRow(BaseModel):
+class UserRow(BaseModel):
     enabled: bool = True
     shell: str = "/bin/bash"
     lock_shell: bool = False
@@ -93,7 +93,7 @@ class ManagedUser:
             raise AccountsError(f"invalid user name {self.name!r} ({problem})")
 
 
-def _to_managed(name: str, row: _UserRow) -> ManagedUser:
+def _to_managed(name: str, row: UserRow) -> ManagedUser:
     return ManagedUser(
         name=name, enabled=row.enabled, shell=row.shell, lock_shell=row.lock_shell,
         linger=row.linger, privilege=row.privilege, sudo_commands=tuple(row.sudo_commands),
@@ -130,7 +130,7 @@ def load_users(path: Path | None = None) -> Users:
     for key, raw in data.get("users", {}).items():
         name = str(key)
         try:
-            out[name] = _to_managed(name, _UserRow.model_validate(raw))
+            out[name] = _to_managed(name, UserRow.model_validate(raw))
         except ValidationError as exc:
             why = "; ".join(
                 f"{'.'.join(str(part) for part in err['loc'])}: {err['msg']}"
@@ -152,7 +152,7 @@ def teardown_user(name: str, raw: object) -> ManagedUser | None:
     if account_name_problem(name):
         return None
     disk = raw.get("disk") if isinstance(raw, dict) else None
-    row = _UserRow(disk=disk if isinstance(disk, str) and _SIZE_RE.match(disk) else None)
+    row = UserRow(disk=disk if isinstance(disk, str) and _SIZE_RE.match(disk) else None)
     return _to_managed(name, row)
 
 
