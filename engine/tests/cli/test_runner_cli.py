@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -413,9 +414,11 @@ def test_help_lists_runner() -> None:
     assert "runner" in cli.invoke(app, ["--help"]).output
     result = cli.invoke(app, ["runner", "--help"])
     assert result.exit_code == 0
+    # Under CI the help is styled, and the escape codes split a flag's two dashes.
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
     for flag in ("--name", "--ram", "--cpu", "--disk", "--tasks", "--ssh-key", "--containers",
                  "--privilege", "--adopt", "--dry-run", "--force", "--no-apply"):
-        assert flag in result.output
+        assert flag in plain
 
 
 # --- the fix wave: allowlist, root, keys, the preview -----------------------------------
