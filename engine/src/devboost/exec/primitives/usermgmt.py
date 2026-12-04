@@ -205,12 +205,15 @@ def _others_of(ctx: Ctx, uid: int, ranges: list[range]) -> tuple[set[int], int]:
 
     One listing by root. ps(1): "-e Select all processes"; "-o format User-defined
     format ... If all column headers are empty (ps -o pid= -o comm=) then the header
-    line will not be output ... Use multiple -o options when in doubt"; ``euid``,
-    ``ruid`` and ``cgroup`` are standard format specifiers. A listing that fails, is
+    line will not be output ... Use multiple -o options when in doubt"; "-w Wide
+    output. Use this option twice for unlimited width" (a cut control-group path would
+    read as "not in the slice"); ``euid``, ``ruid`` and ``cgroup`` are standard format
+    specifiers. A listing that fails, is
     empty (ps lists at least itself) or has a line that cannot be read raises.
     """
     res = system_scoped(ctx.ex).run(
-        ["ps", "-e", "-o", "pid=", "-o", "euid=", "-o", "ruid=", "-o", "cgroup="], sudo=True
+        ["ps", "-ww", "-e", "-o", "pid=", "-o", "euid=", "-o", "ruid=", "-o", "cgroup="],
+        sudo=True,
     )
     lines = [line.split(None, 3) for line in res.stdout.splitlines() if line.strip()]
     if not res.ok or not lines or any(

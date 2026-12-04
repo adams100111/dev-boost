@@ -97,14 +97,12 @@ def _root(ctx: Ctx, *argv: str) -> None:
         raise AccountsError(f"{' '.join(argv)} failed (exit {res.code})")
 
 
-def _end_processes(ctx: Ctx, user: ManagedUser, uid: int, lost: list[str]) -> None:
-    """End what the account runs, with the account already locked and capped.
+def _kill(ctx: Ctx, user: ManagedUser, uid: int) -> None:
+    """End what the account runs; the caller has locked it.
 
-    A group or a sudo rule that is removed stays in every process the account already
-    runs (credentials are read when a process starts). The marker is written before the
-    kill and removed only after its proof, so a kill that does not finish (or a run
-    that is interrupted) is tried again by the next apply, whatever that one removes.
-    The account is unlocked only after a clean kill, and only when it is enabled.
+    The marker is written before the kill and removed only after its proof, so a kill
+    that does not finish (or a run that is interrupted) is tried again by the next
+    apply or enable, whatever that one removes.
     """
     marker = str(kill_marker(user.name))
     _root(ctx, "touch", marker)
@@ -112,12 +110,21 @@ def _end_processes(ctx: Ctx, user: ManagedUser, uid: int, lost: list[str]) -> No
         um.end_processes(ctx, user.name, uid)
     except AccountsError as exc:
         raise AccountsError(
-            f"{exc}. {user.name} stays locked, capped and without the rights that were "
-            "removed; the next `devboost accounts apply` (or re-run) tries again"
+            f"{exc}. {user.name} stays locked and without the rights that were removed; "
+            "the next `devboost accounts apply` (or re-run) tries again"
         ) from exc
     _root(ctx, "rm", "-f", marker)
-    if user.enabled:
-        um.unlock(ctx, user.name)
+
+
+def _end_processes(ctx: Ctx, user: ManagedUser, uid: int, lost: list[str]) -> None:
+    """End what an enabled account runs, with the account already locked and capped.
+
+    A group or a sudo rule that is removed stays in every process the account already
+    runs (credentials are read when a process starts). The account is unlocked only
+    after a clean kill (``_kill``).
+    """
+    _kill(ctx, user, uid)
+    um.unlock(ctx, user.name)
     why = f"lost {', '.join(lost)}" if lost else "an earlier run could not end its processes"
     log.warn(
         f"{user.name}: {why}; its sessions and processes were ended, because a running "
@@ -193,12 +200,15 @@ def disable_user(ctx: Ctx, user: ManagedUser) -> None:
     uid = um.uid_of(ctx, user.name)
     um.lock(ctx, user.name)
     um.disable_linger(ctx, user.name)
-    um.end_processes(ctx, user.name, uid)
-    _root(ctx, "rm", "-f", str(kill_marker(user.name)))
+    _kill(ctx, user, uid)
 
 
 def enable_user(ctx: Ctx, user: ManagedUser) -> None:
-    um.unlock(ctx, user.name)
+    """Unlock and re-apply. With a kill still pending (a disable or an apply whose kill
+    did not finish) the account stays locked until ``apply_user`` has ended its
+    processes; it is unlocked there, after the proof."""
+    if not kill_marker(user.name).exists():
+        um.unlock(ctx, user.name)
     apply_user(ctx, user)
 
 

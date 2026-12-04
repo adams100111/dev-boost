@@ -264,3 +264,31 @@ def test_other_sudo_rights_are_reported_before_a_kill_that_may_fail(
     with pytest.raises(AccountsError):
         reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
     assert any("/usr/bin/apt" in m for m in said)
+
+
+def test_a_disable_whose_kill_fails_is_finished_by_enable_before_it_unlocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The account was disabled, its processes did not die: `enable` must not unlock it
+    and run as it while they live on with what they had."""
+    _stuck(monkeypatch)
+    marker = reconcile.kill_marker("dev")
+    ex = _ex(["dev"], pgrep=[Result(0)])
+    with pytest.raises(AccountsError, match="still has processes"):
+        reconcile.disable_user(Ctx(os=FEDORA, ex=ex), _user(enabled=False))
+    assert _index(ex, "sudo", "touch", str(marker)) < _index(ex, "sudo", "pkill", "-KILL")
+    assert not _has(ex, "sudo", "rm", "-f", str(marker))
+
+    marker.parent.mkdir(parents=True)
+    marker.touch()  # what the failed disable left behind
+    ex = _ex(["dev"])
+    reconcile.enable_user(Ctx(os=FEDORA, ex=ex), _user())
+    kill = _index(ex, "sudo", "pkill", "-KILL")
+    assert _index(ex, "sudo", "usermod", "-L") < kill < _index(ex, "sudo", "usermod", "-U", "dev")
+    assert kill < _index(ex, "sudo", "--user=dev")
+
+
+def test_enable_without_a_pending_kill_unlocks_and_kills_nothing() -> None:
+    ex = _ex(["dev"])
+    reconcile.enable_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert _has(ex, "sudo", "usermod", "-U", "dev") and not _killed(ex)

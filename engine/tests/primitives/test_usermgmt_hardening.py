@@ -125,8 +125,9 @@ def test_the_listing_is_roots_own_so_a_hidden_proc_cannot_say_none() -> None:
     ex = _quiet()
     _end(ex)
     assert ["sudo", "pgrep", "-u", "1005"] in ex.calls and ["pgrep", "-u", "1005"] not in ex.calls
-    assert ["sudo", "ps", "-e", "-o", "pid=", "-o", "euid=", "-o", "ruid=", "-o", "cgroup="] \
-        in ex.calls
+    listing = ["sudo", "ps", "-ww", "-e"]
+    listing += ["-o", "pid=", "-o", "euid=", "-o", "ruid=", "-o", "cgroup="]
+    assert listing in ex.calls
 
 
 def test_the_accounts_whole_slice_is_killed_every_round() -> None:

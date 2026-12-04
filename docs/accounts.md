@@ -199,7 +199,9 @@ devboost accounts disable dev
 
 ### `accounts enable NAME`
 
-Unlock and re-apply a previously disabled account:
+Unlock and re-apply a previously disabled account. If an earlier `disable` or `apply`
+could not end the account's processes (the file `kill-pending-<name>` next to `users.toml`
+says so), the account stays locked until they are ended, and is unlocked only then:
 
 ```
 devboost accounts enable dev
