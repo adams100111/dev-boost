@@ -158,6 +158,7 @@ def profiles_file(tmp_path: Path) -> Path:
         'claude = ["claude-code"]\n'
         'codex = ["codex-code"]\n'
         'pi = ["pi-harness"]\n'
+        'runner = ["agent-config"]\n'
         'brain-host = ["mosh","caddy","crossarch-build","code-server","browser-view"]\n'
         'brain-tools = ["herdr","herdr-plugins"]\n'
         'omarchy = ["omarchy-update-hook"]\n'
