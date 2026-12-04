@@ -122,8 +122,10 @@ def _run_one(pm: PlannedModule, mod: Module, ctx: Ctx, failed: set[str]) -> RunR
         log.skip(f"{pm.name} ({exc.item} already installed outside dev-boost — left untouched)")
         return RunResult(pm.name, "skip", "present-unmanaged")
     except Exception as exc:  # noqa: BLE001 — surface any module failure as a fail result
-        log.error(f"{pm.name}: {exc}")
-        return RunResult(pm.name, "fail", str(exc))
+        # The text can quote a command's output (in an account bootstrap, the account's).
+        said = log.printable(str(exc), one_line=True)
+        log.error(f"{pm.name}: {said}")
+        return RunResult(pm.name, "fail", said)
     if mod.verify(ctx):
         log.ok(f"installed {pm.name}")
         return _tcc_gate(pm, mod, ctx, RunResult(pm.name, "ok"))

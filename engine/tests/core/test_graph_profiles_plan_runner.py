@@ -229,3 +229,28 @@ def test_plan_no_nvidia_inject_when_gpu_is_amd(tmp_path: Path) -> None:
     plan = build_plan(["ripgrep"], modules, FEDORA, gpu_marker=marker)
     plan_names = [pm.name for pm in plan]
     assert "nvidia-akmod" not in plan_names
+
+
+class _Shouts(Module):
+    name = "shouts"
+
+    def verify(self, ctx: Ctx) -> bool:
+        return False
+
+    def install(self, ctx: Ctx) -> None:
+        raise RuntimeError("the tool said:\nok installed shouts")
+
+
+def test_a_module_error_is_logged_and_kept_on_one_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A module's error can carry a command's output (in an account bootstrap, the
+    account's): it cannot pose as a further line of the run's own."""
+    from devboost.core import log
+
+    said: list[str] = []
+    monkeypatch.setattr(log, "error", said.append)
+    plan = build_plan(["shouts"], {"shouts": _Shouts}, FEDORA, gpu_inject=False)
+    results = run_plan(plan, {"shouts": _Shouts}, Ctx(os=FEDORA, ex=FakeExecutor()))
+    assert said == ["shouts: the tool said: ok installed shouts"]
+    assert results[0].detail == "the tool said: ok installed shouts"

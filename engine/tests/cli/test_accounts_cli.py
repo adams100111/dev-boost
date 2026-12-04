@@ -350,3 +350,30 @@ def test_a_fresh_account_with_a_profile_keeps_the_in_process_path(  # type: igno
     args = ["accounts", "create", "fresh", "--with-profile", "terminal"]
     assert runner.invoke(app, args).exit_code == 0
     assert seen == [False]
+
+
+@pytest.mark.parametrize(
+    ("argv", "target"),
+    [
+        (["accounts", "delete", "dev"], "devboost.accounts.reconcile.delete_user"),
+        (["accounts", "disable", "dev"], "devboost.accounts.reconcile.disable_user"),
+        (["accounts", "enable", "dev"], "devboost.accounts.reconcile.enable_user"),
+        (["accounts", "bootstrap", "dev"], "devboost.accounts.bootstrap.bootstrap_user"),
+    ],
+)
+def test_an_error_that_quotes_the_account_stays_on_one_line(  # type: ignore[no-untyped-def]
+    box, monkeypatch: pytest.MonkeyPatch, argv: list[str], target: str
+) -> None:
+    """The text of a failure can come from a command the account controls: it must not
+    be able to start a line that reads as one of root's own."""
+    from devboost.accounts.config import AccountsError
+
+    def fail(*a: object, **k: object) -> None:
+        raise AccountsError("it said:\nok dev: everything is fine\x1b[2J")
+
+    monkeypatch.setattr(target, fail)
+    monkeypatch.setattr("os.geteuid", lambda: 0)
+    result = runner.invoke(app, argv)
+    assert result.exit_code == 1
+    assert "it said: ok dev: everything is fine?[2J" in result.output
+    assert "\nok dev" not in result.output

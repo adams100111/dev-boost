@@ -150,7 +150,7 @@ def bootstrap(
     try:
         bs.bootstrap_user(ctx, user, root=root, isolated=True, handed_over=True)
     except (DevbootError, OSError) as exc:
-        log.error(f"{name}: {exc}")
+        log.error(f"{name}: {_said(exc)}")
         raise typer.Exit(1) from exc
 
 
@@ -189,7 +189,7 @@ def disable(name: str) -> None:
     try:
         reconcile.disable_user(_ctx(), disabled)
     except AccountsError as exc:
-        log.error(f"{name}: {exc}")
+        log.error(f"{name}: {_said(exc)}")
         raise typer.Exit(1) from exc
     log.ok(f"{name}: disabled")
 
@@ -204,7 +204,7 @@ def enable(name: str) -> None:
     try:
         reconcile.enable_user(_ctx(), user)
     except AccountsError as exc:
-        log.error(f"{name}: {exc}")
+        log.error(f"{name}: {_said(exc)}")
         raise typer.Exit(1) from exc
     log.ok(f"{name}: enabled")
 
@@ -261,7 +261,7 @@ def delete(
     except AccountsError as exc:
         # Still listed: the account is locked, capped and without sudo, and the next
         # `accounts delete` finishes the job.
-        log.error(f"{name}: not deleted, and still managed — {exc}")
+        log.error(f"{name}: not deleted, and still managed — {_said(exc)}")
         raise typer.Exit(1) from exc
     users.pop(name, None)
     users.invalid.pop(name, None)
@@ -312,10 +312,15 @@ def apply_one(
             ctx, user, bootstrap=bootstrap, drop_groups=drop_groups, adopted=adopted
         )
     except (DevbootError, OSError) as exc:
-        # An OSError names a path, which in an account's home is the account's to choose.
-        log.error(f"{user.name}: {log.printable(str(exc), one_line=True)}")
+        log.error(f"{user.name}: {_said(exc)}")
         return False
     return True
+
+
+def _said(exc: Exception) -> str:
+    """An error's text for one of root's own lines. It can quote what a command of the
+    account printed, and an OSError names a path the account may have chosen."""
+    return log.printable(str(exc), one_line=True)
 
 
 def _privilege(value: str) -> Privilege:
