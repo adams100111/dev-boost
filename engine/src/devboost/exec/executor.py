@@ -203,8 +203,9 @@ class DemotingExecutor:
 
     Nothing from the caller reaches the shell text: ``$HOME`` is expanded by the account's
     shell (``sudo -H`` sets it from the passwd entry), and the command is passed as
-    separate arguments that ``exec "$@"`` hands on untouched. Root-run (``sudo=True``)
-    commands never see the account's dirs.
+    separate arguments that ``exec "$@"`` hands on untouched. This class adds nothing to
+    a root-run (``sudo=True``) command; the PATH that command runs with is whatever the
+    inner executor builds.
     """
 
     #: The account's ``~/.local/bin`` and mise shims, then the PATH sudo gave.
