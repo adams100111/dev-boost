@@ -7,6 +7,7 @@ import pytest
 from devboost.accounts.config import (
     AccountsError,
     ManagedUser,
+    UserRow,
     dump_users_toml,
     load_users,
     teardown_user,
@@ -145,3 +146,46 @@ def test_teardown_of_an_unreadable_row_goes_by_its_name_when_the_name_is_usable(
     assert teardown_user("dev", {"disk": 7}) is not None  # an unreadable disk is dropped
     assert teardown_user("#0", {"ram": "1G"}) is None
     assert teardown_user("-u", "not a table") is None
+
+
+BAD_SUDO_COMMANDS = [
+    "/usr/bin/a, /bin/sh",  # ',' starts another command in the sudoers line
+    "/usr/bin/a\n#0 ALL=(ALL) NOPASSWD: ALL",  # a line of its own
+    "/usr/bin/a\r/bin/sh",
+    "/usr/bin/a \\",  # sudoers' escape and line continuation
+    "/usr/bin/a !/bin/b",  # negation
+    "/usr/bin/a x=y",
+    "/usr/bin/a : ALL",  # ':' starts another user specification
+    "ALL",
+    "/usr/bin/a ALL",
+    "systemctl restart x",  # not an absolute path
+    "/usr/bin/../bin/sh",
+    "/usr/bin/a ../../etc/shadow",
+    "/usr/bin/a\tb",
+    "/usr/bin/a  b",
+    "",
+]
+
+
+@pytest.mark.parametrize("cmd", BAD_SUDO_COMMANDS)
+def test_a_sudo_command_that_sudoers_reads_as_more_is_refused(cmd: str) -> None:
+    from devboost.accounts.config import sudo_command_problem
+    from devboost.accounts.form import merge_flags
+
+    assert sudo_command_problem(cmd)
+    with pytest.raises(AccountsError, match="sudo command"):  # flags and the form
+        merge_flags(
+            "dev", ram=None, cpu=None, disk=None, tasks=None, privilege="allowlist",
+            sudo_commands=(cmd,), shell="/bin/bash", lock_shell=False, linger=False,
+            ssh_keys=(), bootstrap_profiles=(),
+        )
+    with pytest.raises(ValueError, match="sudo command"):  # users.toml
+        UserRow(sudo_commands=[cmd])
+
+
+@pytest.mark.parametrize("cmd", ["/usr/bin/journalctl", "/usr/bin/systemctl restart app.service"])
+def test_a_plain_sudo_command_with_arguments_is_accepted(cmd: str) -> None:
+    from devboost.accounts.config import sudo_command_problem
+
+    assert sudo_command_problem(cmd) is None
+    assert UserRow(sudo_commands=[cmd]).sudo_commands == [cmd]

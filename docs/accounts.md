@@ -56,7 +56,7 @@ bootstrap_profiles = ["terminal"]    # dev-boost profiles to install for this us
 | `lock_shell` | bool | `false` | When `true` the shell is forced to `/usr/sbin/nologin` |
 | `linger` | bool | `false` | `loginctl enable-linger` keeps the user slice alive without an active session |
 | `privilege` | string | `"none"` | One of `none / full / nopasswd / allowlist` — see Privilege tiers below |
-| `sudo_commands` | list | `[]` | Absolute command paths for `allowlist` privilege; each must start with `/` |
+| `sudo_commands` | list | `[]` | Commands for the `allowlist` privilege. Each is an absolute path with no `..` part, then its arguments separated by single spaces. `,`, `\\`, `!`, `=`, `:`, a line break and the word `ALL` are refused, because sudoers reads them as more than one command. A stored entry that breaks the rule is reported as unusable until it is fixed |
 | `ram` | string \| null | `null` | RAM cap, e.g. `"4G"`, `"512M"`. `MemoryHigh` is auto-derived at ≈90%; `null` = unbounded |
 | `cpu` | string \| null | `null` | CPU quota, e.g. `"50%"`, `"200%"` (multi-core). `null` = unbounded |
 | `tasks` | int \| null | `null` | Max concurrent processes (`TasksMax`). Must be a positive integer; `null` = unbounded |
@@ -153,7 +153,7 @@ Key flags:
 | `--disk TEXT` | (none) | Disk quota, e.g. `20G` |
 | `--tasks INT` | (none) | Max processes |
 | `--privilege TEXT` | `none` | One of `none / full / nopasswd / allowlist` |
-| `--sudo-cmd TEXT` | (none) | Repeatable; absolute command path for `allowlist` tier |
+| `--sudo-cmd TEXT` | (none) | Repeatable; one command for the `allowlist` tier, checked by the `sudo_commands` rule above |
 | `--shell TEXT` | `/bin/bash` | Login shell |
 | `--lock-shell` | off | Force shell to `/usr/sbin/nologin` |
 | `--linger` | off | Enable loginctl linger |

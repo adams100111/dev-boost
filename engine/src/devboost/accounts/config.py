@@ -25,6 +25,33 @@ class AccountsError(DevbootError):
     """A users.toml entry is invalid, or a reconcile step failed."""
 
 
+#: What a sudoers line reads as syntax, so no command of the allowlist may carry it:
+#: ',' starts another command, a line break another line, a backslash escapes or continues a
+#: line, '!' negates, '=' and ':' belong to the user specification itself.
+_SUDO_CMD_SYNTAX = ",\\!=:"
+
+
+def sudo_command_problem(cmd: str) -> str | None:
+    """Why *cmd* cannot be one command of a sudoers allowlist, or None when it can.
+
+    One rule for users.toml, the flags and the form (like ``account_name_problem``): an
+    absolute path with no ``..`` component, then its arguments, single-spaced. Nothing
+    in it may be read by sudoers as more than this one command.
+    """
+    if not cmd.isprintable() or any(ch in cmd for ch in _SUDO_CMD_SYNTAX):
+        return "no ',', '\\', '!', '=', ':' and no line break or control character"
+    words = cmd.split(" ")
+    if "" in words:
+        return "one space between the command and each argument"
+    if "ALL" in words:
+        return "ALL is sudoers' word for every command"
+    if not words[0].startswith("/"):
+        return "the command must be an absolute path"
+    if any(".." in word.split("/") for word in words):
+        return "no '..' component"
+    return None
+
+
 class UserRow(BaseModel):
     enabled: bool = True
     shell: str = "/bin/bash"
@@ -64,8 +91,9 @@ class UserRow(BaseModel):
     @classmethod
     def _abs_cmds(cls, v: list[str]) -> list[str]:
         for c in v:
-            if not c.startswith("/"):
-                raise ValueError(f"sudo command must be an absolute path: {c!r}")
+            problem = sudo_command_problem(c)
+            if problem:
+                raise ValueError(f"invalid sudo command {c!r} ({problem})")
         return v
 
 
@@ -91,6 +119,10 @@ class ManagedUser:
         problem = account_name_problem(self.name)
         if problem:
             raise AccountsError(f"invalid user name {self.name!r} ({problem})")
+        for cmd in self.sudo_commands:  # each one becomes part of a sudoers line
+            problem = sudo_command_problem(cmd)
+            if problem:
+                raise AccountsError(f"invalid sudo command {cmd!r} ({problem})")
 
 
 def _to_managed(name: str, row: UserRow) -> ManagedUser:

@@ -377,3 +377,14 @@ def test_an_error_that_quotes_the_account_stays_on_one_line(  # type: ignore[no-
     assert result.exit_code == 1
     assert "it said: ok dev: everything is fine?[2J" in result.output
     assert "\nok dev" not in result.output
+
+
+@pytest.mark.parametrize("cmd", ["/usr/bin/a, /bin/sh", "/usr/bin/a ALL", "/usr/../bin/sh"])
+def test_create_refuses_a_sudo_command_that_is_more_than_one_command(  # type: ignore[no-untyped-def]
+    box, tmp_path: Path, cmd: str
+) -> None:
+    result = runner.invoke(
+        app, ["accounts", "create", "ci", "--privilege", "allowlist", "--sudo-cmd", cmd]
+    )
+    assert result.exit_code == 2 and "sudo command" in result.output
+    assert "ci" not in _stored(tmp_path) and box.calls == []
