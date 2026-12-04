@@ -205,7 +205,10 @@ def apply_user(
         try:
             _finish_delete(ctx, user)
         except AccountsError as exc:
-            raise AccountsError(f"{exc}, or this; {user.name} is not made again before") from exc
+            raise AccountsError(
+                f"{exc}. {user.name} is not made again until what an earlier delete left "
+                "is removed; running this again tries again"
+            ) from exc
         pending = False
     if user.disk is not None and um.fstype_of(ctx, "/home") == "btrfs":
         um.ensure_subvolume(ctx, home)
