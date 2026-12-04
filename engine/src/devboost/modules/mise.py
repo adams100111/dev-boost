@@ -56,6 +56,12 @@ _RC_FILES: dict[str, tuple[str, ...]] = {
 }
 _RC_FILES_DEFAULT: tuple[str, ...] = (".bashrc",)
 
+#: The malformed mise apt source dev-boost ≤0.1.5 wrote (root-owned paths under /etc).
+_LEGACY_APT_FILES: tuple[str, ...] = (
+    "/etc/apt/sources.list.d/mise-jdx-dev.list",
+    "/etc/apt/keyrings/mise-jdx-dev.gpg",
+)
+
 #: Warnings already given in this process: verify runs several times in one run.
 _warned: set[str] = set()
 
@@ -117,7 +123,9 @@ class Mise(Module):
         if (s := self.os_strategy(ctx)) is not None:
             s.install(ctx)
         else:
-            if ctx.os.family == "debian":
+            # Root is asked only when there is something to remove: an account that became
+            # itself (an isolated bootstrap) has none to ask, and host_setup already ran.
+            if ctx.os.family == "debian" and any(map(os.path.lexists, _LEGACY_APT_FILES)):
                 self._cleanup_legacy_apt_source(ctx)
             if not ctx.ex.which("mise"):
                 # Official cross-distro installer → ~/.local/bin (on PATH), no root. mise
@@ -127,6 +135,12 @@ class Mise(Module):
         self._authenticate_github(ctx)
         self._migrate_nvm(ctx)
         self._migrate_sdkman(ctx)
+
+    def host_setup(self, ctx: Ctx) -> None:
+        """Root's part in an isolated account bootstrap: the one step install() runs as
+        root, on the one family that has it."""
+        if ctx.os.family == "debian":
+            self._cleanup_legacy_apt_source(ctx)
 
     def _authenticate_github(self, ctx: Ctx) -> None:
         """Point mise at `gh` for GitHub tokens, so tool installs are not rate-limited.
@@ -158,12 +172,7 @@ class Mise(Module):
         ``apt-get update`` fail with exit 100, which silently degrades unrelated installs.
         Removing it is idempotent and unblocks apt on already-affected boxes.
         """
-        ctx.ex.run(
-            ["rm", "-f",
-             "/etc/apt/sources.list.d/mise-jdx-dev.list",
-             "/etc/apt/keyrings/mise-jdx-dev.gpg"],
-            sudo=True,
-        )
+        ctx.ex.run(["rm", "-f", *_LEGACY_APT_FILES], sudo=True)
 
     def _migrate_nvm(self, ctx: Ctx) -> None:
         nvm_dir = _home() / ".nvm"

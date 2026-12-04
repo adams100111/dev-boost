@@ -249,6 +249,28 @@ the named profiles **as the new user** immediately after the account is created.
 (the process is already root), while unprivileged commands are demoted via `sudo -u <user> -H`.
 The entire existing module catalog installs correctly for the new user with no per-module changes.
 
+That in-process path **trusts the account's home**: the modules' own file reads and writes
+happen in root's process inside a directory the account owns, so it is only for an account
+whose contents you control. `accounts create --with-profile` uses it and prints a warning.
+
+An account that runs code its owner does not control (`devbrain`, a runner account) is
+bootstrapped **isolated** instead: the whole module phase runs in a child process that has
+become the account (groups, gid, uid; no way back to root; a clean environment; its own
+session; no terminal). Root's process keeps its own `HOME`, reads nothing from the account's
+home, and takes only the child's exit status; the child's output is shown cleaned and
+capped. Consequences:
+
+- It must run as root (`sudo devboost brain`).
+- A module that asks for root there fails with a message naming the module and the command:
+  it is a host-level step, installed on the host first. A module's own root step goes in
+  its `host_setup()` hook, which root runs before the account's process starts.
+- The account must be able to read dev-boost's own files. A source checkout in a private
+  home is refused with the path named; keep it somewhere like `/opt`. The frozen binary
+  must be readable by the account too: the copy `get.sh` puts under your own home is not
+  (the error names it), so `sudo install -D -m 0755 <that path> /opt/devboost/devboost` and
+  run `sudo /opt/devboost/devboost brain`.
+- NVIDIA modules are never auto-added to an account's plan.
+
 Example: `--with-profile terminal` provisions the account and installs ~32 terminal/shell tools
 into the user's home in one step.
 

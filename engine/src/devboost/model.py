@@ -169,3 +169,18 @@ class Module:
         if strat is self:
             self._require_override("install")
         strat.install(ctx)
+
+    def host_setup(self, ctx: Ctx) -> None:
+        """Root's part of this module in an isolated account bootstrap. Default: none.
+
+        There the module phase runs in a process that has become the account and cannot
+        ask for root (``accounts/bootstrap.py``); a ``sudo=True`` command in it raises
+        ``HostStepRequired``. A module whose install has a root step moves that step
+        here, and makes install() not ask for it once it is done. The root parent calls
+        this before the account's process starts, for every module the plan will run.
+
+        *ctx* is root's own: ``ctx.ex`` runs every command as root on the system PATH.
+        It runs with root's HOME, so it must use constants and root-owned files only:
+        never the account's name or home, nor anything read from them. Never called on
+        a self-run (``devboost install``), so install() still has to cover that case.
+        """

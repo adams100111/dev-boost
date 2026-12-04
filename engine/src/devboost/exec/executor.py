@@ -13,6 +13,7 @@ from pathlib import Path
 from shutil import which as _which
 from typing import Protocol, runtime_checkable
 
+from devboost.core.errors import HostStepRequired
 from devboost.exec import userpaths
 
 
@@ -70,6 +71,13 @@ def system_scoped(ex: Executor) -> Executor:
         f"{type(ex).__name__} has no system_scoped(): it cannot run root's commands "
         "confined to the system PATH"
     )
+
+
+@runtime_checkable
+class ModuleScoped(Protocol):
+    """An executor that names the module it is running for in what it reports."""
+
+    def for_module(self, name: str) -> Executor: ...
 
 
 _HOMEBREW_DIRS = ("/opt/homebrew/bin", "/opt/homebrew/sbin")
@@ -456,6 +464,77 @@ class DemotingExecutor:
     def which(self, cmd: str) -> bool:
         probe = [*self._sudo(), _SYSTEM_SH, "-c", _WHICH_PROBE, "sh", cmd]
         return self._inner.run(probe, timeout=_PROBE_TIMEOUT).ok
+
+
+class AccountExecutor:
+    """The executor of a process that has become an account for good (the child of an
+    isolated account bootstrap, ``accounts/isolated.py``).
+
+    Commands run directly: the process is the account, so there is no ``sudo -u`` and no
+    wrapper shell, and ``which`` is the account's own PATH lookup. There is no way back
+    to root, so a ``sudo=True`` request is never run and never handed to ``sudo`` (the
+    account may have sudo rights of its own; a bootstrap must not use them): it raises
+    ``HostStepRequired`` naming the module the runner bound with ``for_module``.
+    """
+
+    def __init__(self, inner: Executor | None = None, module: str = "?") -> None:
+        self._inner: Executor = inner if inner is not None else RealExecutor()
+        self._module = module
+
+    def for_module(self, name: str) -> AccountExecutor:
+        return AccountExecutor(self._inner, name)
+
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        sudo: bool = False,
+        stdin: str | None = None,
+        env: Mapping[str, str] | None = None,
+        cwd: Path | None = None,
+        interactive: bool = False,
+        timeout: float | None = None,
+    ) -> Result:
+        if sudo:
+            raise HostStepRequired(self._module, " ".join(argv))
+        return self._inner.run(
+            argv, stdin=stdin, env=env, cwd=cwd, interactive=interactive, timeout=timeout
+        )
+
+    def which(self, cmd: str) -> bool:
+        return self._inner.which(cmd)
+
+
+class RootExecutor:
+    """Root's own commands while it prepares an isolated account bootstrap.
+
+    The process is root, so ``sudo=True`` runs the command itself with no ``sudo`` in
+    front, like ``DemotingExecutor`` does; unlike it, nothing is ever demoted. Everything
+    goes through the system-scoped form of *inner*: ``SYSTEM_PATH`` only, root's passwd
+    home as ``HOME``.
+    """
+
+    def __init__(self, inner: Executor) -> None:
+        self._inner = system_scoped(inner)
+
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        sudo: bool = False,
+        stdin: str | None = None,
+        env: Mapping[str, str] | None = None,
+        cwd: Path | None = None,
+        interactive: bool = False,
+        timeout: float | None = None,
+    ) -> Result:
+        return self._inner.run(
+            argv, sudo=False, stdin=stdin, env=env, cwd=cwd, interactive=interactive,
+            timeout=timeout,
+        )
+
+    def which(self, cmd: str) -> bool:
+        return self._inner.which(cmd)
 
 
 class NoPromptSudoExecutor:

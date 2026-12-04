@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from devboost.core.osinfo import OsInfo
 from devboost.core.plan import build_plan
 from devboost.core.registry import load
@@ -167,3 +169,24 @@ def test_plan_families_uniform_module_not_filtered(tmp_path: Path) -> None:
 
     assert any(pm.name == "earlyoom" for pm in fedora_plan)
     assert any(pm.name == "earlyoom" for pm in debian_plan)
+
+
+def test_plan_without_gpu_inject_never_reads_a_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An isolated account bootstrap plans with ``gpu_inject=False``: the marker lives in
+    a home the account owns, and hardware drivers are the host's business."""
+    from devboost.core import plan as plan_module
+
+    marker = tmp_path / "gpu-vendor"
+    marker.write_text("nvidia")
+    read: list[Path | None] = []
+
+    def spy(path: Path | None) -> str:
+        read.append(path)
+        return "nvidia"
+
+    monkeypatch.setattr(plan_module, "_read_gpu_vendor", spy)
+    modules = load()
+    plan = build_plan(["ripgrep"], modules, FEDORA, gpu_marker=marker, gpu_inject=False)
+    assert [pm.name for pm in plan] == ["ripgrep"] and read == []

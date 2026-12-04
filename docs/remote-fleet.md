@@ -104,8 +104,11 @@ Once a server is up (via `server` above), pick the one that will host the brain 
 run:
 
 ```bash
-devboost brain
+sudo devboost brain
 ```
+
+It runs as root: `devbrain`'s tools are installed by a process that drops from root to
+`devbrain` and cannot come back (see [accounts.md](accounts.md), "Bootstrap").
 
 This does two things, in order:
 1. **Installs `brain-host`** (sudo, host-level tools): `mosh`, `caddy`,
