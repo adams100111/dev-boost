@@ -83,7 +83,8 @@ class CodexPlugins(Module):
                 continue
             res = ctx.ex.run(["codex", "plugin", "marketplace", "add", source])
             if not res.ok:
-                log.warn(f"codex-plugins: marketplace add {source} failed: {res.stderr.strip()}")
+                why = log.quoted(res.stderr)
+                log.warn(f"codex-plugins: marketplace add {source} failed: {why}")
         installed = self._installed_plugins(ctx)
         for plugin in enabled_plugins():
             if plugin.split("@", 1)[0] in installed:
@@ -91,4 +92,4 @@ class CodexPlugins(Module):
                 continue
             res = ctx.ex.run(["codex", "plugin", "add", plugin, "--json"])
             if not res.ok:
-                log.warn(f"codex-plugins: install {plugin} failed: {res.stderr.strip()}")
+                log.warn(f"codex-plugins: install {plugin} failed: {log.quoted(res.stderr)}")

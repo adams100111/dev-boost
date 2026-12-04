@@ -51,6 +51,8 @@ class CodexMcp(Module):
         return set()
 
     def verify(self, ctx: Ctx) -> bool:
+        if not ctx.ex.which("node"):  # the server starts with `npx`
+            return False
         return set(CODEX_MCP_SERVERS).issubset(self._installed(ctx))
 
     def install(self, ctx: Ctx) -> None:
@@ -65,4 +67,4 @@ class CodexMcp(Module):
                 continue
             res = ctx.ex.run(["codex", "mcp", "add", name, "--", *cmd])
             if not res.ok:
-                log.warn(f"codex-mcp: failed to add {name}: {res.stderr.strip()}")
+                log.warn(f"codex-mcp: failed to add {name}: {log.quoted(res.stderr)}")

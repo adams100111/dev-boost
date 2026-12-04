@@ -136,7 +136,7 @@ def _mount_with_retry(ctx: Ctx, device: str, part: str, mnt: Path, opts: str) ->
     for _ in range(_MOUNT_ATTEMPTS - 1):
         if res.code == 0:
             return res
-        log.warn(f"mount {part} failed ({(res.stderr or res.stdout).strip()}) — retrying")
+        log.warn(f"mount {part} failed ({log.quoted(res.stderr or res.stdout)}) — retrying")
         unmount_children(ctx, device)
         time.sleep(_MOUNT_RETRY_DELAY)
         res = ctx.ex.run(["mount", "-o", opts, part, str(mnt)], sudo=True)

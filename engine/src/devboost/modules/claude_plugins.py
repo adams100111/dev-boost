@@ -169,7 +169,7 @@ class ClaudePlugins(Module):
             # --yes: non-interactive (auto-approves any headersHelper/command prompts).
             res = ctx.ex.run(["claude", "plugin", "install", plugin, "--scope", "user", "--yes"])
             if not res.ok:
-                log.warn(f"claude-plugins: install {plugin} failed: {res.stderr.strip()}")
+                log.warn(f"claude-plugins: install {plugin} failed: {log.quoted(res.stderr)}")
 
     def _resolve_clickup_token(self, ctx: Ctx) -> None:
         # Only when the plugin that needs it is enabled: otherwise a stranger's install

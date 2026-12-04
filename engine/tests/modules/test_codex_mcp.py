@@ -43,3 +43,14 @@ def test_node_is_ensured_here_not_only_when_codex_code_installs() -> None:
     with_node = Ctx(os=FEDORA, ex=FakeExecutor(present={"codex", "node"}))
     CodexMcp().install(with_node)
     assert not any(c[0] == "mise" for c in with_node.ex.calls)  # type: ignore[attr-defined]
+
+
+def test_verify_needs_node_because_the_server_starts_with_npx() -> None:
+    import json
+
+    listed = Result(0, stdout=json.dumps([{"name": n} for n in CODEX_MCP_SERVERS]))
+    registered = {"codex": listed}
+    without = FakeExecutor(present={"codex"}, scripts=registered)
+    assert not CodexMcp().verify(Ctx(os=FEDORA, ex=without))
+    with_node = FakeExecutor(present={"codex", "node"}, scripts=registered)
+    assert CodexMcp().verify(Ctx(os=FEDORA, ex=with_node))

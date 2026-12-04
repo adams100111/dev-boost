@@ -50,3 +50,55 @@ def test_an_install_error_message_is_printable_and_bounded() -> None:
     err = InstallError("playwright", f"npx ({_HOSTILE}{'y' * 50_000})", 1)
     assert "\x1b" not in str(err) and len(str(err)) < 1000
     assert "playwright" in str(err) and "exit 1" in str(err)
+
+
+# --- root's own messages are not cut or altered; account output gets the strict form ------
+
+
+def _logged(fn, msg: str) -> str:  # type: ignore[no-untyped-def]
+    seen: list[str] = []
+    sink = logger.add(lambda m: seen.append(str(m)), format="{message}")
+    try:
+        fn(msg)
+    finally:
+        logger.remove(sink)
+    return seen[0].rstrip("\n")
+
+
+def test_a_long_message_of_roots_own_is_logged_whole() -> None:
+    msg = "plan: " + ", ".join(f"module-{i}" for i in range(2000))  # ~20 000 characters
+    assert _logged(log.info, msg) == msg
+
+
+def test_a_message_of_roots_own_keeps_the_joiners_its_script_needs() -> None:
+    msg = "نمی‌خواهم — family: 👨‍👩‍👧, soft­hyphen"
+    assert _logged(log.warn, msg).endswith(msg)
+
+
+def test_account_output_quoted_in_a_message_gets_the_strict_form() -> None:
+    hostile = "fail\n\x1b[2Jok dev: created‮​" + "x" * 5000
+    said = log.quoted(hostile)
+    assert "\n" not in said and "\x1b" not in said and "‮" not in said
+    assert "​" not in said and len(said) < 400
+
+
+def test_a_module_that_reports_a_commands_stderr_quotes_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from devboost.core.osinfo import OsInfo
+    from devboost.exec.executor import Result
+    from devboost.model import Ctx
+    from devboost.modules.codex_mcp import CodexMcp
+    from tests.scripted import Scripted
+
+    warned: list[str] = []
+    monkeypatch.setattr(log, "warn", warned.append)
+    ex = Scripted(
+        present={"codex", "node"},
+        answers={
+            ("codex", "mcp", "list"): Result(0, stdout="[]"),
+            ("codex", "mcp", "add"): Result(1, stderr="no\nok root: done‮" + "y" * 9000),
+        },
+    )
+    CodexMcp().install(Ctx(os=OsInfo("fedora", "fedora", "x86_64"), ex=ex))
+    assert len(warned) == 1 and "\n" not in warned[0] and len(warned[0]) < 500

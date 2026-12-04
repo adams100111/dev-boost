@@ -373,7 +373,7 @@ def _restart_daemon(ctx: Ctx) -> None:
         quit_ = ctx.ex.run(["osascript", "-e", f'tell application id "{BUNDLE_ID}" to quit'])
         if not quit_.ok:
             ok = False
-            log.warn(f"voxtype-arabic: could not quit Voxtype ({quit_.stderr.strip()})")
+            log.warn(f"voxtype-arabic: could not quit Voxtype ({log.quoted(quit_.stderr)})")
         if not ctx.ex.run(["open", "-g", "-b", BUNDLE_ID]).ok:
             ok = False
             log.warn("voxtype-arabic: could not reopen Voxtype.app")

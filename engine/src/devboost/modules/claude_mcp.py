@@ -61,4 +61,4 @@ class ClaudeMcp(Module):
                 continue
             res = ctx.ex.run(["claude", "mcp", "add-json", name, spec, "--scope", "user"])
             if not res.ok:
-                log.warn(f"claude-mcp: failed to add {name}: {res.stderr.strip()}")
+                log.warn(f"claude-mcp: failed to add {name}: {log.quoted(res.stderr)}")
