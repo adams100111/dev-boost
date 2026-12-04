@@ -246,7 +246,15 @@ def test_delete_checks_userdel() -> None:
 def test_delete_checks_that_the_account_is_gone() -> None:
     with pytest.raises(AccountsError, match="still exists"):
         um.delete(_ctx(FakeExecutor()), "dev")  # getent still finds it
-    um.delete(_ctx(FakeExecutor(scripts={"getent": Result(2)})), "dev")
+    assert um.delete(_ctx(FakeExecutor(scripts={"getent": Result(2)})), "dev") is None
+
+
+def test_delete_returns_what_userdel_said_when_the_account_is_gone_all_the_same() -> None:
+    """userdel(8): "12  can't remove home directory", after the passwd entry went."""
+    said = Result(12, stderr="userdel: error removing directory /home/dev\n")
+    ex = FakeExecutor(scripts={"userdel": said, "getent": Result(2)})
+    left = um.delete(_ctx(ex), "dev")
+    assert left is not None and "exit 12" in left and "/home/dev" in left
 
 
 # --- smaller (item 10) -------------------------------------------------------------------

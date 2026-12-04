@@ -608,3 +608,33 @@ def test_delete_changes_nothing_when_the_marker_cannot_be_written() -> None:
     assert [c for c in ex.calls if c[0] == "sudo"] == [
         ["sudo", "tee", str(reconcile.kill_marker("dev"))]
     ]
+
+
+# --- userdel exits non-zero with the account already gone -------------------------------
+
+
+def test_a_userdel_that_complains_after_removing_the_account_does_not_stop_the_cleanup() -> None:
+    """userdel(8) exit 12, "can't remove home directory": the passwd entry is gone. What
+    was set for the uid is removed all the same, and the complaint is the error."""
+    home = Result(12, stderr="userdel: error removing directory /home/dev\n")
+    ex = _ex(["dev"], userdel=[home], **{"getent passwd dev": [Result(0), Result(2)]})
+    with pytest.raises(AccountsError, match="exit 12.*error removing directory /home/dev"):
+        reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user(disk="10G"), purge=True)
+    marker = str(reconcile.kill_marker("dev"))
+    order = [
+        _index(ex, "sudo", "userdel", "-r", "dev"),
+        _index(ex, *REVERT),
+        _index(ex, "sudo", "find", "/", "-xdev", "-uid", "1005"),
+        _index(ex, "sudo", "rm", "-f", marker),  # nothing of the uid is left to finish
+    ]
+    assert order == sorted(order)
+
+
+def test_a_userdel_that_complains_and_a_cleanup_that_fails_keep_the_uid() -> None:
+    ex = _ex(
+        ["dev"], userdel=[Result(12)], systemctl=[Result(1)],
+        **{"getent passwd dev": [Result(0), Result(2)]},
+    )
+    with pytest.raises(AccountsError, match="dev is gone, but .*run .*delete.* again"):
+        reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert not _has(ex, "sudo", "rm", "-f", str(reconcile.kill_marker("dev")))

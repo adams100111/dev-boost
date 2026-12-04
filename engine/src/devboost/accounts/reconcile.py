@@ -292,6 +292,8 @@ def _left_uid(name: str) -> int | None:
 def delete_user(ctx: Ctx, user: ManagedUser, *, purge: bool = False) -> None:
     """Remove the account and what was set for its uid. Any failure raises, and the
     caller keeps the account in the registry; running it again finishes the job.
+    ``userdel`` exiting non-zero with the account gone (it could not remove the home)
+    does not stop the clean-up: it is raised at the end, for the operator to see.
 
     The account is held first, as in ``apply_user``: the marker, then the lock, before
     the first right goes, so a delete that stops at the kill is finished by the next
@@ -325,9 +327,21 @@ def delete_user(ctx: Ctx, user: ManagedUser, *, purge: bool = False) -> None:
     um.remove_admin_group(ctx, user.name)
     um.disable_linger(ctx, user.name)
     um.end_processes(ctx, user.name, uid)
-    um.delete(ctx, user.name)
-    _clear_uid(ctx, user, uid, purge=purge)
+    complaint = um.delete(ctx, user.name)
+    try:
+        _clear_uid(ctx, user, uid, purge=purge)
+    except AccountsError as exc:
+        if complaint is None:
+            raise
+        raise AccountsError(f"{exc}. Also: {complaint}") from exc
     _release(ctx, user)
+    if complaint is not None:
+        # The account is gone, so the clean-up was done all the same; what userdel
+        # could not remove (the home, the mail spool) is the operator's to look at.
+        raise AccountsError(
+            f"{user.name} is gone and nothing set for its uid {uid} is left, but "
+            f"{complaint} — remove what it could not (files of uid {uid}) by hand"
+        )
 
 
 def _clear_uid(ctx: Ctx, user: ManagedUser, uid: int, *, purge: bool) -> None:

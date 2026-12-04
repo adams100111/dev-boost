@@ -328,14 +328,21 @@ def end_processes(
         sleep(0.2)
 
 
-def delete(ctx: Ctx, user: str) -> None:
-    """``userdel -r``, checked twice: its exit status, and that the account is gone."""
+def delete(ctx: Ctx, user: str) -> str | None:
+    """``userdel -r``, judged by whether the account is gone, then by its exit status.
+
+    Raises when the account is still there. userdel(8) also exits non-zero after it has
+    removed the passwd entry ("12  can't remove home directory"): the account is gone
+    then, and what userdel said is returned for the caller to report once it has
+    finished its own clean-up. None when userdel had nothing to say.
+    """
     res = ctx.ex.run(["userdel", "-r", user], sudo=True)
-    if not res.ok:
-        said = log.printable(res.stderr.strip(), limit=300, one_line=True)
-        raise AccountsError(f"userdel failed for {user!r} (exit {res.code}) {said}".rstrip())
+    said = log.printable(res.stderr.strip(), limit=300, one_line=True)
     if exists(ctx, user):
-        raise AccountsError(f"{user!r} still exists after userdel")
+        if res.ok:
+            raise AccountsError(f"{user!r} still exists after userdel")
+        raise AccountsError(f"userdel failed for {user!r} (exit {res.code}) {said}".rstrip())
+    return None if res.ok else f"userdel -r {user} ended with exit {res.code} {said}".rstrip()
 
 
 def enable_linger(ctx: Ctx, user: str) -> None:
