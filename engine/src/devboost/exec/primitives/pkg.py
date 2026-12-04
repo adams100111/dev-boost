@@ -16,6 +16,7 @@ from devboost.core import log
 from devboost.core.errors import InstallError, NeedsUser, PresentUnmanaged, UnsupportedOS
 from devboost.core.osinfo import OsInfo, OsMap
 from devboost.exec.executor import Result
+from devboost.exec.primitives.remote_script import DOWNLOAD
 from devboost.model import AptRepo, BrewTap, Ctx, DnfRepo
 
 # A package name: a plain string, or per-OS names resolved distro->family->default.
@@ -424,6 +425,30 @@ def install(
 
 def installed(ctx: Ctx, pkg: str) -> bool:
     return manager_for(ctx.os).installed(ctx, pkg)
+
+
+def install_deb_from_url(ctx: Ctx, url: str) -> None:
+    """Install the ``.deb`` at *url* (HTTPS): root downloads it, root installs it.
+
+    Every step is root-run, in a directory root's own ``mktemp -d`` just made (0700), so
+    no other user — the account of an accounts bootstrap included — can write or swap
+    the file root installs. A download that fails or comes back empty stops before
+    ``dpkg``; the directory is removed either way.
+    """
+    if not url.startswith("https://"):
+        raise ValueError(f"not an https URL: {url!r}")
+    mk = ctx.ex.run(["mktemp", "-d"], sudo=True)
+    tmp = mk.stdout.strip()
+    if not mk.ok or not tmp.startswith("/") or tmp == "/" or "\n" in tmp:
+        raise InstallError("apt", "mktemp -d", mk.code or 1)
+    deb = f"{tmp}/package.deb"
+    try:
+        for argv in ([*DOWNLOAD, deb, url], ["test", "-s", deb], ["dpkg", "-i", deb]):
+            res = ctx.ex.run(argv, sudo=True)
+            if not res.ok:
+                raise InstallError("apt", " ".join(argv), res.code)
+    finally:
+        ctx.ex.run(["rm", "-rf", "--", tmp], sudo=True)
 
 
 def install_aur(ctx: Ctx, *pkgs: str) -> None:

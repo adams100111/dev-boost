@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from devboost.core.errors import InstallError
 from devboost.core.osinfo import OsInfo
 from devboost.exec.executor import FakeExecutor, Result
 from devboost.model import Ctx
@@ -30,6 +31,10 @@ UBUNTU = OsInfo(
     distro="ubuntu", family="debian", arch="x86_64",
     version_id="24.04", codename="noble",
 )
+
+
+#: What root's `mktemp -d` answers: the private directory a download goes into.
+_ROOT_TMP = {"mktemp": Result(0, stdout="/tmp/tmp.Rt7Qm2\n")}
 
 
 def _ctx(**kw: object) -> Ctx:
@@ -131,13 +136,20 @@ def test_dotnet_sdk_uses_microsoft_config_deb_on_ubuntu() -> None:
     """.NET on Ubuntu installs via Microsoft's official config package, which wires
     up the correct prod repo AND its current signing key for the running release —
     not a hand-rolled repo line + the generic microsoft.asc (which misses the key)."""
-    ctx = _ctx()
+    ctx = _ctx(scripts=_ROOT_TMP)
     DotnetSdk().install(ctx)
     calls = ctx.ex.calls  # type: ignore[attr-defined]
     blob = " ".join(" ".join(c) for c in calls)
-    # version-matched config package fetched + installed
-    assert "config/ubuntu/24.04/packages-microsoft-prod.deb" in blob
-    assert ["sudo", "dpkg", "-i", "/tmp/packages-microsoft-prod.deb"] in calls
+    # version-matched config package fetched + installed, both by root, in root's own
+    # private directory: never a path another user can write (the shared /tmp, a home)
+    url = "https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb"
+    fetch = [c for c in calls if c[-1] == url]
+    assert len(fetch) == 1 and fetch[0][:2] == ["sudo", "curl"]
+    assert fetch[0][-2] == "/tmp/tmp.Rt7Qm2/package.deb"
+    dpkg = ["sudo", "dpkg", "-i", "/tmp/tmp.Rt7Qm2/package.deb"]
+    assert dpkg in calls and calls.index(fetch[0]) < calls.index(dpkg)
+    assert not [c for c in calls if "/tmp/packages-microsoft-prod.deb" in " ".join(c)]
+    assert not [c for c in calls if c[0] != "sudo" and "curl" in " ".join(c)]
     assert ["sudo", "apt-get", "update"] in calls
     assert ["sudo", "apt-get", "install", "-y", "dotnet-sdk-10.0"] in calls
     # the broken hand-rolled path must be gone
@@ -145,8 +157,16 @@ def test_dotnet_sdk_uses_microsoft_config_deb_on_ubuntu() -> None:
     assert "/prod noble main" not in blob
 
 
+def test_dotnet_sdk_stops_when_the_config_deb_cannot_be_fetched() -> None:
+    ctx = _ctx(scripts={**_ROOT_TMP, "curl": Result(22)})
+    with pytest.raises(InstallError, match="curl"):
+        DotnetSdk().install(ctx)
+    calls = ctx.ex.calls  # type: ignore[attr-defined]
+    assert not [c for c in calls if "dpkg" in c or "apt-get" in c]
+
+
 def test_dotnet_sdk_installs_via_apt_on_ubuntu() -> None:
-    ctx = _ctx()
+    ctx = _ctx(scripts=_ROOT_TMP)
     DotnetSdk().install(ctx)
     calls = ctx.ex.calls  # type: ignore[attr-defined]
     assert ["sudo", "apt-get", "install", "-y", "dotnet-sdk-10.0"] in calls
@@ -158,7 +178,7 @@ def test_dotnet_sdk_config_deb_url_matches_running_version() -> None:
     ctx = Ctx(
         os=OsInfo(distro="ubuntu", family="debian", arch="x86_64",
                   version_id="22.04", codename="jammy"),
-        ex=FakeExecutor(),
+        ex=FakeExecutor(scripts=dict(_ROOT_TMP)),
     )
     DotnetSdk().install(ctx)
     blob = " ".join(" ".join(c) for c in ctx.ex.calls)  # type: ignore[attr-defined]

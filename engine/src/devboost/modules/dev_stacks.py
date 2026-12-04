@@ -290,10 +290,9 @@ class DotnetSdk(Module):
                 "https://packages.microsoft.com/config/ubuntu/"
                 f"{ctx.os.version_id}/packages-microsoft-prod.deb"
             )
-            ctx.ex.run(
-                ["sh", "-c", f"curl -fsSL -o /tmp/packages-microsoft-prod.deb {deb}"]
-            )
-            ctx.ex.run(["dpkg", "-i", "/tmp/packages-microsoft-prod.deb"], sudo=True)
+            # Root fetches and installs it in a directory of its own: a file a user
+            # downloaded (or any path in the shared /tmp) is theirs to swap before dpkg.
+            pkg.install_deb_from_url(ctx, deb)
             ctx.ex.run(
                 ["apt-get", "update"],
                 sudo=True,
