@@ -520,7 +520,7 @@ def test_a_uid_a_delete_left_is_cleaned_up_before_the_name_is_made_again() -> No
 def test_the_name_is_not_made_again_while_the_old_uid_cannot_be_cleaned_up() -> None:
     marker = _left_marker("1005\n")
     ex = _ex(["dev"], systemctl=[Result(1)], **{**GONE, f"cat {marker}": [UID]})
-    with pytest.raises(AccountsError, match="uid 1005"):
+    with pytest.raises(AccountsError, match="uid 1005 .* dev is not made again before"):
         reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
     assert not _has(ex, "sudo", "useradd") and not _has(ex, "sudo", "rm", "-f", marker)
 

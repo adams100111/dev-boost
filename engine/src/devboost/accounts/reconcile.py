@@ -202,7 +202,10 @@ def apply_user(
     if pending and not um.exists(ctx, user.name):
         # A delete removed the account and not all that was set for its uid: that is
         # finished before the name is made again, or the uid's record would be lost.
-        _finish_delete(ctx, user)
+        try:
+            _finish_delete(ctx, user)
+        except AccountsError as exc:
+            raise AccountsError(f"{exc}, or this; {user.name} is not made again before") from exc
         pending = False
     if user.disk is not None and um.fstype_of(ctx, "/home") == "btrfs":
         um.ensure_subvolume(ctx, home)
