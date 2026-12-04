@@ -265,7 +265,7 @@ def test_authorized_keys_are_written_as_the_account_with_keys_on_stdin() -> None
     # /etc/shadow` is then refused by the kernel instead of followed by root.
     assert len(ex.calls) == 1
     call = ex.calls[0]
-    assert call[:4] == ["sudo", "-u", "dev", "-H"]
+    assert call[:3] == ["sudo", "--user=dev", "-H"]
     assert call[-2:] == ["sh", "/home/dev/.ssh"]  # the directory is an argument…
     script = call[-3]
     assert "/home/dev" not in script and "dev" not in script  # …never shell text
@@ -278,7 +278,7 @@ def test_authorized_keys_are_written_as_the_account_with_keys_on_stdin() -> None
 def test_root_runs_nothing_by_path_inside_the_accounts_ssh_dir() -> None:
     ex = _Stdin()
     usermgmt.set_authorized_keys(Ctx(os=FEDORA, ex=ex), "dev", "/home/dev", KEYS)
-    as_root = [c for c in ex.calls if c[:3] != ["sudo", "-u", "dev"]]
+    as_root = [c for c in ex.calls if c[:2] != ["sudo", "--user=dev"]]
     assert as_root == []
     assert not [c for c in ex.calls if {"tee", "chown", "install"} & set(c)]
 
@@ -317,3 +317,48 @@ def test_without_an_explicit_home_nothing_is_chowned() -> None:
     ctx = _ctx(scripts={"getent": Result(2)})
     usermgmt.ensure_user(ctx, "dev", shell="/bin/bash")
     assert not [c for c in ctx.ex.calls if "chown" in c]  # type: ignore[attr-defined]
+
+
+# --- names with a dot, and system accounts -------------------------------------------
+
+
+def test_sudoers_path_has_no_dot_for_a_dotted_name() -> None:
+    # sudoers(5) skips drop-ins whose name contains a '.': the rule would never load.
+    path = usermgmt.sudoers_path("john.doe")
+    assert path == "/etc/sudoers.d/devboost-john%2Edoe"
+    assert "." not in path.rsplit("/", 1)[1]
+    assert usermgmt.sudoers_path("john-doe") != usermgmt.sudoers_path("john.doe")
+
+
+@pytest.mark.parametrize(
+    ("answer", "floor"),
+    [
+        (Result(0, stdout="UID_MIN\t\t\t 1000\n"), 1000),
+        (Result(0, stdout="UID_MIN 500\n"), 500),
+        (Result(0, stdout="  UID_MIN   0x200\n"), 512),
+        (Result(1), 1000),  # no such line, or no such file
+        (Result(0, stdout="UID_MIN\n"), 1000),
+        (Result(0, stdout="UID_MIN lots\n"), 1000),
+    ],
+)
+def test_uid_min_is_read_from_login_defs_with_1000_as_the_default(
+    answer: Result, floor: int
+) -> None:
+    ctx = _ctx(scripts={"grep": answer})
+    assert usermgmt.uid_min(ctx) == floor
+    assert ctx.ex.calls[0][-1] == "/etc/login.defs"  # type: ignore[attr-defined]
+
+
+def test_root_is_a_system_account_without_asking_the_system() -> None:
+    ctx = _ctx()
+    assert "superuser" in (usermgmt.system_account_reason(ctx, "root") or "")
+    assert ctx.ex.calls == []  # type: ignore[attr-defined]
+
+
+def test_an_account_below_uid_min_is_a_system_account() -> None:
+    low = _ctx(scripts={"id": Result(0, stdout="33\n"), "grep": Result(0, stdout="UID_MIN 1000\n")})
+    assert "33" in (usermgmt.system_account_reason(low, "www-data") or "")
+    regular = _ctx(scripts={"id": Result(0, stdout="1005\n"), "grep": Result(1)})
+    assert usermgmt.system_account_reason(regular, "dev") is None
+    absent = _ctx(scripts={"getent": Result(2)})
+    assert usermgmt.system_account_reason(absent, "ghost") is None

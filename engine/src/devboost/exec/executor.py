@@ -262,6 +262,35 @@ class FakeExecutor:
         return cmd in self.present
 
 
+#: An account name dev-boost will act on: what useradd(8) documents ("lower and upper
+#: case letters, digits, underscores, dashes, or dots ... Dashes are not allowed at the
+#: beginning of the username ... up to 256 characters long"), without the trailing `$`
+#: of a machine account. So never an option (`-u`), a `#uid` (sudo(8): "a numeric
+#: user-ID (UID) prefixed with the '#' character (e.g., '#0' for UID 0)"), a `%group`,
+#: a path, white space, or anything a shell or sudoers reads as syntax.
+_ACCOUNT_NAME = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]{0,255}")
+
+
+def account_name_problem(name: str) -> str | None:
+    """Why *name* cannot be an account dev-boost acts on, or None when it can.
+
+    One rule for the stored name (users.toml, the flags, the form) and for the name
+    handed to ``sudo --user=``, so the two cannot drift apart.
+    """
+    if not _ACCOUNT_NAME.fullmatch(name):
+        return (
+            "letters, digits, '_', '.' and '-' only, not starting with '-'; "
+            "256 characters at most"
+        )
+    if name.isdigit():
+        return "an all-digit name is read as a uid"
+    if name in (".", ".."):
+        return "'.' and '..' are directory names"
+    if name == "ALL":
+        return "ALL is sudoers' word for every user"
+    return None
+
+
 #: How a demoted ``which`` asks its question; the name looked up follows as one argument.
 _WHICH_PROBE = ("sh", "-c", 'command -v "$1" >/dev/null', "sh")
 
@@ -301,8 +330,10 @@ class DemotingExecutor:
 
     Used by the accounts bootstrap: the engine runs as root, so sudo=True commands
     execute directly, while sudo=False commands (user-scoped writes to the user's HOME)
-    are wrapped in ``sudo -u <user> -H`` so they run as — and create files owned by — the
-    target user.
+    are wrapped in ``sudo --user=<user> -H`` so they run as — and create files owned by —
+    the target user. The name is one ``--user=<name>`` argument, which sudo cannot read
+    as an option of its own, and it is checked first (``account_name_problem``): sudo(8)
+    reads a name that starts with ``#`` as a uid in either form.
 
     A demoted command runs through the system's ``sh`` (which ``sudo`` finds on its own
     PATH), running as the account, with the account's user-level tool dirs put first on
@@ -341,6 +372,9 @@ class DemotingExecutor:
     _SET_FOR_ACCOUNT = frozenset({"HOME", "PATH", "USER", "LOGNAME", "SHELL", "MAIL"})
 
     def __init__(self, inner: Executor, target_user: str) -> None:
+        problem = account_name_problem(target_user)
+        if problem:
+            raise ValueError(f"not an account name: {target_user!r} ({problem})")
         self._inner = system_scoped(inner)
         self._user = target_user
 
@@ -361,7 +395,7 @@ class DemotingExecutor:
                 timeout=timeout,
             )
         wrapped = [
-            "sudo", "-u", self._user, "-H", *self._carry(env),
+            "sudo", f"--user={self._user}", "-H", *self._carry(env),
             "sh", "-c", self._AS_ACCOUNT, "sh", *argv,
         ]
         return self._inner.run(

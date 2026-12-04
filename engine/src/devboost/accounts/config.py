@@ -14,14 +14,10 @@ import tomli_w
 from pydantic import BaseModel, ValidationError, field_validator
 
 from devboost.core.errors import DevbootError
+from devboost.exec.executor import account_name_problem
 
 _SIZE_RE = re.compile(r"^\d+(\.\d+)?[KMGT]i?B?$|^\d+$")
 _CPU_RE = re.compile(r"^\d+%$")
-#: A Linux user name (useradd(8)'s rule): a lower-case letter or `_`, then lower-case
-#: letters, digits, `_` or `-`; 32 characters at most. So never an option (`-u`), a
-#: `#uid` (`sudo -u '#0'` is root), a path, or sudoers syntax.
-_USER_NAME_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
-
 Privilege = Literal["none", "full", "nopasswd", "allowlist"]
 
 
@@ -92,11 +88,9 @@ class ManagedUser:
     def __post_init__(self) -> None:
         # Checked here, once: users.toml, the flags and the form all build a ManagedUser,
         # and the name goes on to `sudo -u`, a sudoers line and file names.
-        if not _USER_NAME_RE.fullmatch(self.name):
-            raise AccountsError(
-                f"invalid user name {self.name!r} (a lower-case letter or '_', then "
-                "lower-case letters, digits, '_' or '-'; 32 characters at most)"
-            )
+        problem = account_name_problem(self.name)
+        if problem:
+            raise AccountsError(f"invalid user name {self.name!r} ({problem})")
 
 
 def _to_managed(name: str, row: _UserRow) -> ManagedUser:
@@ -113,25 +107,58 @@ def users_path() -> Path:
     return Path(os.environ.get("DEVBOOST_USERS_PATH", "/etc/devboost/users.toml"))
 
 
-def load_users(path: Path | None = None) -> dict[str, ManagedUser]:
+class Users(dict[str, ManagedUser]):
+    """The managed users of one users.toml, and the entries that could not be read.
+
+    ``invalid`` maps a stored name to its raw row and the reason it was refused. One bad
+    entry never hides the others, and ``dump_users_toml`` writes the raw rows back as
+    they were: a command that loads, changes and saves does not drop an entry it could
+    not read (its account, sudoers file and caps would stay behind, unlisted).
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.invalid: dict[str, tuple[object, str]] = {}
+
+
+def load_users(path: Path | None = None) -> Users:
     p = path or users_path()
+    out = Users()
     if not p.exists():
-        return {}
+        return out
     data = tomllib.loads(p.read_text(encoding="utf-8"))
-    rows = data.get("users", {})
-    out: dict[str, ManagedUser] = {}
-    for name, raw in rows.items():
+    for key, raw in data.get("users", {}).items():
+        name = str(key)
         try:
-            row = _UserRow.model_validate(raw)
+            out[name] = _to_managed(name, _UserRow.model_validate(raw))
         except ValidationError as exc:
-            raise AccountsError(f"user {name!r}: {exc}") from exc
-        out[str(name)] = _to_managed(str(name), row)
+            why = "; ".join(
+                f"{'.'.join(str(part) for part in err['loc'])}: {err['msg']}"
+                for err in exc.errors()
+            )
+            out.invalid[name] = (raw, why)
+        except AccountsError as exc:
+            out.invalid[name] = (raw, str(exc))
     return out
+
+
+def teardown_user(name: str, raw: object) -> ManagedUser | None:
+    """What ``delete`` tears down for an entry that could not be read.
+
+    A row with a usable name still names a real account: it is torn down like any other,
+    from the defaults plus the row's disk quota when that part is readable. None when
+    the name itself is refused: such a name is never handed to a system tool.
+    """
+    if account_name_problem(name):
+        return None
+    disk = raw.get("disk") if isinstance(raw, dict) else None
+    row = _UserRow(disk=disk if isinstance(disk, str) and _SIZE_RE.match(disk) else None)
+    return _to_managed(name, row)
 
 
 def dump_users_toml(users: Mapping[str, ManagedUser]) -> str:
     """Serialize managed users to a users.toml string (pure; no I/O)."""
-    table: dict[str, dict[str, object]] = {}
+    table: dict[str, object] = {}
     for name, u in users.items():
         row: dict[str, object] = {
             "enabled": u.enabled, "shell": u.shell, "lock_shell": u.lock_shell,
@@ -144,4 +171,6 @@ def dump_users_toml(users: Mapping[str, ManagedUser]) -> str:
             if v is not None:
                 row[k] = v
         table[name] = row
+    for name, (raw, _why) in getattr(users, "invalid", {}).items():
+        table.setdefault(name, raw)  # an unreadable entry is kept exactly as it was
     return tomli_w.dumps({"users": table})

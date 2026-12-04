@@ -78,3 +78,108 @@ def test_accounts_apply_unknown_user_exits_2(
     monkeypatch.setenv("DEVBOOST_USERS_PATH", str(users))
     result = runner.invoke(app, ["accounts", "apply", "nope"])
     assert result.exit_code == 2
+
+
+# --- one bad entry in users.toml; system accounts ------------------------------------
+
+_MIXED = (
+    '[users.dev]\nram = "4G"\n'
+    '[users."#0"]\nram = "1G"\n'
+    '[users.ops]\ncpu = "fast"\n'
+)
+
+
+@pytest.fixture
+def box(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-untyped-def]
+    """A users.toml in tmp_path and a recording executor instead of the machine."""
+    from devboost.accounts.config import dump_users_toml
+    from devboost.core.osinfo import OsInfo
+    from devboost.exec.executor import FakeExecutor, Result
+    from devboost.model import Ctx
+
+    users = tmp_path / "users.toml"
+    users.write_text(_MIXED, encoding="utf-8")
+    monkeypatch.setenv("DEVBOOST_USERS_PATH", str(users))
+    ex = FakeExecutor(scripts={"id": Result(0, stdout="1005\n"), "grep": Result(1)})
+    ctx = Ctx(os=OsInfo("fedora", "fedora", "x86_64"), ex=ex)
+    monkeypatch.setattr("devboost.cli.accounts._ctx", lambda: ctx)
+    monkeypatch.setattr(
+        "devboost.cli.accounts._save_local",
+        lambda u: users.write_text(dump_users_toml(u), encoding="utf-8"),
+    )
+    return ex
+
+
+def _stored(tmp_path: Path):  # type: ignore[no-untyped-def]
+    from devboost.accounts.config import load_users
+
+    return load_users(tmp_path / "users.toml")
+
+
+def test_list_works_with_a_bad_entry_and_names_it(box, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+    result = runner.invoke(app, ["accounts", "list"])
+    assert result.exit_code == 0 and "Traceback" not in result.output
+    assert "dev" in result.output and "#0" in result.output and "not usable" in result.output
+
+
+def test_delete_of_a_bad_name_removes_the_entry_and_touches_no_account(  # type: ignore[no-untyped-def]
+    box, tmp_path: Path
+) -> None:
+    result = runner.invoke(app, ["accounts", "delete", "#0"])
+    assert result.exit_code == 0
+    assert box.calls == []  # the name never reached userdel, pkill or rm
+    stored = _stored(tmp_path)
+    assert "#0" not in stored.invalid and "dev" in stored and "ops" in stored.invalid
+
+
+def test_delete_of_an_unreadable_row_with_a_usable_name_tears_the_account_down(  # type: ignore[no-untyped-def]
+    box, tmp_path: Path
+) -> None:
+    result = runner.invoke(app, ["accounts", "delete", "ops"])
+    assert result.exit_code == 0
+    assert ["sudo", "userdel", "-r", "ops"] in box.calls
+    stored = _stored(tmp_path)
+    assert "ops" not in stored.invalid and "#0" in stored.invalid and "dev" in stored
+
+
+def test_another_command_keeps_the_bad_entries_in_the_file(box, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+    assert runner.invoke(app, ["accounts", "disable", "dev"]).exit_code == 0
+    stored = _stored(tmp_path)
+    assert stored["dev"].enabled is False
+    assert sorted(stored.invalid) == ["#0", "ops"]
+
+
+def test_create_with_an_unusable_name_is_an_error_not_a_traceback(box, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+    result = runner.invoke(app, ["accounts", "create", "#0", "--no-apply"])
+    assert result.exit_code == 2 and "invalid user name" in result.output
+    assert box.calls == []
+
+
+@pytest.mark.parametrize("name", ["root", "www-data"])
+def test_adopting_a_system_account_is_refused(  # type: ignore[no-untyped-def]
+    box, tmp_path: Path, name: str
+) -> None:
+    from devboost.exec.executor import Result
+
+    box.scripts["id"] = Result(0, stdout="33\n")
+    result = runner.invoke(app, ["accounts", "create", name, "--adopt", "--no-apply"])
+    assert result.exit_code == 2 and "system account" in result.output
+    assert name not in _stored(tmp_path)
+
+
+def test_adopting_a_regular_account_still_works(box, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+    result = runner.invoke(app, ["accounts", "create", "noura", "--adopt", "--no-apply"])
+    assert result.exit_code == 0 and "noura" in _stored(tmp_path)
+
+
+def test_deleting_a_system_account_is_refused(  # type: ignore[no-untyped-def]
+    box, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from devboost.exec.executor import Result
+
+    box.scripts["id"] = Result(0, stdout="33\n")
+    box.scripts["grep"] = Result(0, stdout="UID_MIN 1000\n")
+    result = runner.invoke(app, ["accounts", "delete", "dev"])
+    assert result.exit_code == 2 and "system account" in result.output
+    assert not [c for c in box.calls if c[:2] == ["sudo", "userdel"] or "pkill" in c]
+    assert "dev" in _stored(tmp_path)

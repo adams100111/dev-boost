@@ -324,7 +324,7 @@ def brain(
     """Provision the sandboxed brain: install brain-host tools + the capped devbrain account."""
     from devboost.accounts import bootstrap as bs
     from devboost.accounts import reconcile
-    from devboost.accounts.config import load_users
+    from devboost.cli.accounts import load_registry
     from devboost.cli.brain import default_ssh_keys, devbrain_user
 
     # 1) host-level brain tools (sudo): mosh, caddy, crossarch-build.
@@ -339,7 +339,7 @@ def brain(
         )
     user = devbrain_user(ssh_keys=keys, ram=ram, cpu=cpu, disk=disk, tasks=tasks)
     ctx = Ctx(os=osinfo.detect(), ex=RealExecutor(), force=force, dry_run=dry_run)
-    users = load_users()
+    users = load_registry()
     users["devbrain"] = user
     if not dry_run:
         reconcile.save(ctx, users)

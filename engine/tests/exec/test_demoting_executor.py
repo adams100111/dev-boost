@@ -32,7 +32,7 @@ def test_privileged_command_runs_as_root_directly() -> None:
 #: The one PATH a demoted command runs with: the account's own tool dirs, then sudo's PATH.
 #: ``$HOME`` is expanded by the account's own ``sh`` (``sudo -H`` set it), never by root.
 _PATH = '$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH'
-_WRAP = ["sudo", "-u", "dev", "-H", "sh", "-c", f'PATH="{_PATH}" exec "$@"', "sh"]
+_WRAP = ["sudo", "--user=dev", "-H", "sh", "-c", f'PATH="{_PATH}" exec "$@"', "sh"]
 _PROBE = ["sh", "-c", 'command -v "$1" >/dev/null', "sh"]
 
 
@@ -56,7 +56,7 @@ def test_demoted_argv_carries_the_account_path() -> None:
     inner = FakeExecutor()
     DemotingExecutor(inner, "dev").run(["mise", "install", "node"])
     assert inner.calls == [[
-        "sudo", "-u", "dev", "-H", "sh", "-c",
+        "sudo", "--user=dev", "-H", "sh", "-c",
         'PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH" exec "$@"',
         "sh", "mise", "install", "node",
     ]]
@@ -122,7 +122,7 @@ def test_which_and_run_share_one_path_string() -> None:
     ex = DemotingExecutor(inner, "dev")
     ex.run(["x"])
     ex.which("x")
-    assert inner.calls[0][:8] == inner.calls[1][:8] == _WRAP
+    assert inner.calls[0][:7] == inner.calls[1][:7] == _WRAP
 
 
 def test_account_fake_answers_the_probe_from_present() -> None:
@@ -342,7 +342,7 @@ def test_a_self_run_keeps_the_callers_directory(started_in: list[Path | None]) -
 
 def _carry(*names: str) -> list[str]:
     """The demoted wrapper with `names` carried through sudo's env_reset."""
-    return [*_WRAP[:4], f"--preserve-env={','.join(names)}", *_WRAP[4:]]
+    return [*_WRAP[:3], f"--preserve-env={','.join(names)}", *_WRAP[3:]]
 
 
 def test_demoted_command_carries_the_callers_variables_by_name() -> None:
@@ -393,3 +393,22 @@ def test_root_run_command_gets_its_env_directly_and_no_sudo_flag() -> None:
     inner = FakeExecutor()
     DemotingExecutor(inner, "dev").run(["apt-get", "update"], sudo=True, env={"A": "b"})
     assert inner.calls == [["apt-get", "update"]]
+
+
+# --- the account name is one argument sudo cannot read as an option or a uid ---------
+
+
+def test_the_account_is_named_in_one_user_argument() -> None:
+    inner = FakeExecutor()
+    DemotingExecutor(inner, "john.doe").run(["true"])
+    assert inner.calls[0][:3] == ["sudo", "--user=john.doe", "-H"]
+    assert "-u" not in inner.calls[0]
+
+
+@pytest.mark.parametrize("name", ["#0", "#1000", "-u", "--help", "%wheel", "a b", "", "0", "ALL"])
+def test_a_name_sudo_could_misread_is_refused_before_anything_runs(name: str) -> None:
+    # sudo(8) reads `#0` as uid 0 in `-u '#0'` and `--user=#0` alike.
+    inner = FakeExecutor()
+    with pytest.raises(ValueError, match="account name"):
+        DemotingExecutor(inner, name)
+    assert inner.calls == []

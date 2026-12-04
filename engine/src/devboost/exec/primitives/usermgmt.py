@@ -14,6 +14,30 @@ def uid_of(ctx: Ctx, user: str) -> int:
     return int(ctx.ex.run(["id", "-u", user]).stdout.strip())
 
 
+#: login.defs(5): "The default value for UID_MIN (resp. UID_MAX) is 1000 (resp. 60000)."
+_DEFAULT_UID_MIN = 1000
+
+
+def uid_min(ctx: Ctx) -> int:
+    """The lowest uid of a regular user here: ``UID_MIN`` of /etc/login.defs, else 1000."""
+    res = ctx.ex.run(["grep", "-E", "^[[:space:]]*UID_MIN[[:space:]]", "/etc/login.defs"])
+    fields = res.stdout.split()
+    try:
+        return int(fields[1], 0) if res.ok else _DEFAULT_UID_MIN
+    except (IndexError, ValueError):
+        return _DEFAULT_UID_MIN
+
+
+def system_account_reason(ctx: Ctx, user: str) -> str | None:
+    """Why *user* is a system account dev-boost does not manage, or None when it is not."""
+    if user == "root":
+        return "root is the superuser"
+    if not exists(ctx, user):
+        return None
+    uid, floor = uid_of(ctx, user), uid_min(ctx)
+    return f"its uid {uid} is below this system's UID_MIN ({floor})" if uid < floor else None
+
+
 def admin_group(ctx: Ctx) -> str:
     return "wheel" if ctx.ex.run(["getent", "group", "wheel"]).ok else "sudo"
 
@@ -117,12 +141,20 @@ def remove_admin_group(ctx: Ctx, user: str) -> None:
 
 
 def sudoers_path(user: str) -> str:
-    return f"/etc/sudoers.d/devboost-{user}"
+    # sudoers(5) skips "file names that end in '~' or contain a '.' character", so a
+    # dot in the name is written as %2E; '%' is in no account name, so no two names
+    # share a file, and a name without a dot keeps the path it always had.
+    return f"/etc/sudoers.d/devboost-{user.replace('.', '%2E')}"
 
 
 def sudoers_content(
     user: str, privilege: Privilege, sudo_commands: tuple[str, ...]
 ) -> str | None:
+    """The drop-in for *user*: the sudoers user of the line, a name or a ``#uid``.
+
+    ``apply_user`` passes ``#<uid>``: sudoers reads an upper-case name as an alias and
+    ``ALL`` as every user, and a uid is neither.
+    """
     if privilege in ("none", "full"):
         return None
     if privilege == "nopasswd":

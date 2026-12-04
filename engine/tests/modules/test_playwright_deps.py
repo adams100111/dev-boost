@@ -65,8 +65,8 @@ def test_the_dry_run_runs_unprivileged_and_root_installs_the_names() -> None:
 def test_under_an_account_bootstrap_root_never_runs_npx() -> None:
     inner = _Box(dry_run=TWO_MISSING)
     Playwright().install(Ctx(os=UBUNTU, ex=DemotingExecutor(inner, "dev")))
-    as_account = [c for c in inner.calls if c[:3] == ["sudo", "-u", "dev"]]
-    as_root = [c for c in inner.calls if c[:3] != ["sudo", "-u", "dev"]]
+    as_account = [c for c in inner.calls if c[:2] == ["sudo", "--user=dev"]]
+    as_root = [c for c in inner.calls if c[:2] != ["sudo", "--user=dev"]]
     assert any(c[-len(DRY_RUN):] == DRY_RUN for c in as_account)
     assert ["apt-get", "install", "-y", "libgbm1", "libnss3"] in as_root
     assert not [c for c in as_root if "npx" in c or "npm" in c]

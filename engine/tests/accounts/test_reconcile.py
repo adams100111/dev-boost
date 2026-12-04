@@ -77,7 +77,28 @@ def test_apply_user_first_run_writes_keys_as_the_new_account() -> None:
     calls = ctx.ex.calls  # type: ignore[attr-defined]
     useradd = ["sudo", "useradd", "-m", "-s", "/bin/bash", "dev"]
     keys = [c for c in calls if c[-1] == "/home/dev/.ssh"]
-    assert len(keys) == 1 and keys[0][:4] == ["sudo", "-u", "dev", "-H"]
+    assert len(keys) == 1 and keys[0][:3] == ["sudo", "--user=dev", "-H"]
     assert calls.index(useradd) < calls.index(keys[0])  # the account exists first
     assert not [c for c in calls if c[:2] == ["sudo", "tee"] and ".ssh" in c[-1]]
     assert not [c for c in calls if c[:2] == ["sudo", "chown"]]
+
+
+class _Stdin(FakeExecutor):
+    """Records the stdin of every call, index-aligned with ``calls``."""
+
+    def __init__(self, **kw: object) -> None:
+        super().__init__(**kw)  # type: ignore[arg-type]
+        self.stdins: list[str | None] = []
+
+    def run(self, argv, **kw):  # type: ignore[no-untyped-def]
+        self.stdins.append(kw.get("stdin"))
+        return super().run(argv, **kw)
+
+
+def test_the_sudoers_line_names_the_account_by_uid_never_by_name() -> None:
+    # sudoers reads an upper-case name as an alias (and ALL as everyone); a uid is neither.
+    ex = _Stdin(scripts={"getent": Result(2), "id": Result(0, stdout="1005\n")})
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(name="ADMIN", privilege="nopasswd"))
+    staged = [i for i, c in enumerate(ex.calls) if c[:2] == ["sudo", "tee"] and "sudoers" in c[-1]]
+    assert [ex.stdins[i] for i in staged] == ["#1005 ALL=(ALL) NOPASSWD: ALL\n"]
+    assert any(c[-1] == "/etc/sudoers.d/devboost-ADMIN" for c in ex.calls)

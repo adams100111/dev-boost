@@ -13,7 +13,15 @@ from rich.table import Table
 
 from devboost.accounts import bootstrap as bs
 from devboost.accounts import reconcile
-from devboost.accounts.config import ManagedUser, Privilege, load_users
+from devboost.accounts.config import (
+    AccountsError,
+    ManagedUser,
+    Privilege,
+    Users,
+    load_users,
+    teardown_user,
+    users_path,
+)
 from devboost.accounts.form import merge_flags, provisioning_hint, run_form
 from devboost.core import log, osinfo
 from devboost.core.settings import settings
@@ -25,6 +33,21 @@ app = typer.Typer(help="Manage self-contained, resource-capped sandbox users.")
 
 def _ctx() -> Ctx:
     return Ctx(os=osinfo.detect(), ex=RealExecutor())
+
+
+def load_registry() -> Users:
+    """users.toml, with every entry that could not be read reported once.
+
+    A bad entry is named with its reason and the other users stay usable; it is kept in
+    the file until it is fixed by hand or removed with `accounts delete`.
+    """
+    users = load_users()
+    for name, (_raw, why) in users.invalid.items():
+        log.warn(
+            f"{users_path()}: entry {name!r} is not usable ({why}) — fix it there or "
+            "remove it with 'devboost accounts delete'; the other users are not affected"
+        )
+    return users
 
 
 def _save_local(users: Mapping[str, ManagedUser]) -> None:
@@ -59,24 +82,33 @@ def create(
     ] = False,
 ) -> None:
     """Create a managed user (interactive form when NAME omitted)."""
-    if not name or interactive:
-        user = run_form()
-    else:
-        user = merge_flags(
-            name, ram=ram or None, cpu=cpu or None, disk=disk or None,
-            tasks=tasks or None, privilege=_privilege(privilege), sudo_commands=tuple(sudo_cmd),
-            shell=shell, lock_shell=lock_shell, linger=linger, ssh_keys=tuple(ssh_key),
-            bootstrap_profiles=tuple(with_profile),
-        )
-    users = load_users()
+    try:
+        if not name or interactive:
+            user = run_form()
+        else:
+            user = merge_flags(
+                name, ram=ram or None, cpu=cpu or None, disk=disk or None,
+                tasks=tasks or None, privilege=_privilege(privilege),
+                sudo_commands=tuple(sudo_cmd), shell=shell, lock_shell=lock_shell,
+                linger=linger, ssh_keys=tuple(ssh_key), bootstrap_profiles=tuple(with_profile),
+            )
+    except AccountsError as exc:
+        log.error(str(exc))
+        raise typer.Exit(2) from exc
+    users = load_registry()
     if user.name in users:
         log.error(f"{user.name}: already managed (use 'accounts edit')")
         raise typer.Exit(2)
+    if user.name in users.invalid:
+        log.error(f"{user.name}: users.toml already has an unusable entry of that name")
+        raise typer.Exit(2)
     from devboost.exec.primitives import usermgmt as um
     ctx = _ctx()
-    if um.exists(ctx, user.name) and not adopt:
+    present = um.exists(ctx, user.name)
+    if present and not adopt:
         log.error(f"{user.name}: account already exists; pass --adopt to manage it")
         raise typer.Exit(2)
+    _refuse_system_account(ctx, user.name, "adopt")
     users[user.name] = user
     _save_local(users)
     if apply_:
@@ -95,22 +127,21 @@ def create(
 @app.command(name="list")
 def list_() -> None:
     """List managed users and their declared caps."""
-    users = load_users()
+    users = load_registry()
     table = Table("user", "enabled", "ram", "cpu", "tasks", "disk", "privilege")
     for u in users.values():
         table.add_row(u.name, str(u.enabled), u.ram or "-", u.cpu or "-",
                       str(u.tasks or "-"), u.disk or "-", u.privilege)
+    for bad in users.invalid:
+        table.add_row(repr(bad), "unusable", "-", "-", "-", "-", "-")
     Console().print(table)
 
 
 @app.command()
 def edit(name: str) -> None:
     """Edit a managed user via a prefilled form, then re-apply."""
-    users = load_users()
-    if name not in users:
-        log.error(f"{name}: not managed")
-        raise typer.Exit(2)
-    updated = run_form(default=users[name])
+    users = load_registry()
+    updated = run_form(default=_require(users, name))
     users[name] = updated
     _save_local(users)
     reconcile.apply_user(_ctx(), updated)
@@ -120,9 +151,8 @@ def edit(name: str) -> None:
 @app.command()
 def disable(name: str) -> None:
     """Lock a managed user (reversible)."""
-    user = _require(name)
-    disabled = _with_enabled(user, False)
-    users = load_users()
+    users = load_registry()
+    disabled = _with_enabled(_require(users, name), False)
     users[name] = disabled
     _save_local(users)
     reconcile.disable_user(_ctx(), disabled)
@@ -132,8 +162,8 @@ def disable(name: str) -> None:
 @app.command()
 def enable(name: str) -> None:
     """Unlock + re-apply a managed user."""
-    user = _with_enabled(_require(name), True)
-    users = load_users()
+    users = load_registry()
+    user = _with_enabled(_require(users, name), True)
     users[name] = user
     _save_local(users)
     reconcile.enable_user(_ctx(), user)
@@ -147,7 +177,7 @@ def passwd(name: str) -> None:
     Run as root (e.g. `sudo devboost accounts passwd NAME`) — chpasswd needs privilege,
     and you can't reset the password of an account whose sudo you're locked out of.
     """
-    _require(name)
+    _require(load_registry(), name)
     pw = getpass.getpass(f"New password for {name}: ")
     if not pw:
         log.error("empty password — aborted")
@@ -169,10 +199,27 @@ def delete(
     ] = False,
 ) -> None:
     """Delete a managed user and tear down all its artifacts."""
-    user = _require(name)
-    reconcile.delete_user(_ctx(), user, purge=purge)
-    users = load_users()
+    users = load_registry()
+    if name in users.invalid:
+        # An entry that could not be read: tear down by its name when the name is
+        # usable; a refused name is never handed to userdel, pkill or rm.
+        stale = teardown_user(name, users.invalid[name][0])
+        if stale is None:
+            users.invalid.pop(name)
+            _save_local(users)
+            log.warn(
+                f"{name!r}: entry removed from {users_path()}; no account was touched, "
+                "because that name is never passed to a system tool"
+            )
+            return
+        user = stale
+    else:
+        user = _require(users, name)
+    ctx = _ctx()
+    _refuse_system_account(ctx, user.name, "delete")
+    reconcile.delete_user(ctx, user, purge=purge)
     users.pop(name, None)
+    users.invalid.pop(name, None)
     _save_local(users)
     log.ok(f"{name}: deleted")
 
@@ -180,9 +227,9 @@ def delete(
 @app.command()
 def apply(name: Annotated[str, typer.Argument(help="user (blank = all)")] = "") -> None:
     """Reconcile all managed users, or one."""
-    users = load_users()
+    users = load_registry()
     ctx = _ctx()
-    targets = [_require(name)] if name else list(users.values())
+    targets = [_require(users, name)] if name else list(users.values())
     for u in targets:
         reconcile.apply_user(ctx, u)
     log.ok(f"applied {len(targets)} user(s)")
@@ -195,12 +242,26 @@ def _privilege(value: str) -> Privilege:
     return value  # type: ignore[return-value]
 
 
-def _require(name: str) -> ManagedUser:
-    users = load_users()
+def _require(users: Users, name: str) -> ManagedUser:
+    if name in users.invalid:
+        log.error(f"{name!r}: its users.toml entry is not usable ({users.invalid[name][1]})")
+        raise typer.Exit(2)
     if name not in users:
         log.error(f"{name}: not managed")
         raise typer.Exit(2)
     return users[name]
+
+
+def _refuse_system_account(ctx: Ctx, name: str, verb: str) -> None:
+    from devboost.exec.primitives import usermgmt as um
+
+    why = um.system_account_reason(ctx, name)
+    if why:
+        log.error(
+            f"{name}: refusing to {verb} a system account ({why}); dev-boost manages "
+            "regular users only"
+        )
+        raise typer.Exit(2)
 
 
 def _with_enabled(u: ManagedUser, enabled: bool) -> ManagedUser:
