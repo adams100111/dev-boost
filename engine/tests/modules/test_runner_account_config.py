@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import os
+import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -29,6 +31,9 @@ RUNNER_TEXT = (REPO / "data" / "runner" / "finish-branch.md").read_text(encoding
 RUNNER_HEADING = "## Finishing a development branch — runner account"
 TMP = "/tmp/tmp.devboost"
 PINS = agent_cli_pins()
+#: Codex's installer writes this for the latest channel and removes it for `--release`.
+MARKER = ".codex/packages/standalone/auto-update-version"
+CODEX_RUN = ["sh", f"{TMP}/install.sh", "--release", PINS["codex"]]
 
 
 @pytest.fixture
@@ -46,11 +51,22 @@ def _bin(cli: str) -> str:
     return str(Path(os.environ["HOME"]) / ".local" / "bin" / cli)
 
 
+@dataclass
+class Installers(FakeExecutor):
+    """Codex's installer, run with `--release`, removes its latest-channel marker."""
+
+    def run(self, argv, **kw):  # type: ignore[no-untyped-def]
+        res = super().run(argv, **kw)
+        if list(argv) == CODEX_RUN and res.ok:
+            (Path(os.environ["HOME"]) / MARKER).unlink(missing_ok=True)
+        return res
+
+
 def _ex(claude: str | None = None, codex: str | None = None) -> FakeExecutor:
     """A fake whose natively installed CLIs report the given versions (default: the
     pinned ones). Keyed on the ~/.local/bin paths: a bare `claude` or `codex` answers
     nothing, as a copy elsewhere on PATH must never be the one that is asked."""
-    return FakeExecutor(scripts={
+    return Installers(scripts={
         "mktemp": Result(0, stdout=f"{TMP}\n"),
         _bin("claude"): Result(0, stdout=f"{claude or PINS['claude-code']} (Claude Code)\n"),
         _bin("codex"): Result(0, stdout=f"codex-cli {codex or PINS['codex']}\n"),
@@ -158,7 +174,7 @@ def test_section_at_end_of_file_is_replaced(home: Path) -> None:
     ("cli", "runs"),
     [
         ("claude", ["bash", f"{TMP}/install.sh", PINS["claude-code"]]),
-        ("codex", ["sh", f"{TMP}/install.sh", "--release", PINS["codex"]]),
+        ("codex", CODEX_RUN),
     ],
 )
 def test_pin_installs_only_when_version_differs(home: Path, cli: str, runs: list[str]) -> None:
@@ -225,5 +241,56 @@ def test_invalid_settings_json_left_untouched_and_fails(home: Path, body: str) -
         RunnerAccountConfig().install(_ctx(ex))
     assert str(settings) in str(err.value)
     assert _snapshot(home) == before  # settings.json and both rule files
+    assert [c for c in ex.calls if c[0] in ("curl", "bash", "sh")] == []
+    assert RunnerAccountConfig().verify(_ctx()) is False
+
+
+def test_codex_at_the_pinned_version_but_on_the_latest_channel_is_pinned(home: Path) -> None:
+    """The plain `codex-code` install leaves Codex following the latest channel. The
+    version can match the pin on the day and move the next: the pin is held only once
+    the installer has run with `--release`, which removes the marker."""
+    RunnerAccountConfig().install(_ctx())
+    marker = home / MARKER
+    marker.parent.mkdir(parents=True)
+    marker.write_text(PINS["codex"], encoding="utf-8")
+    ex = _ex()
+    assert RunnerAccountConfig().verify(_ctx(ex)) is False
+    RunnerAccountConfig().install(_ctx(ex))
+    assert [c for c in ex.calls if c[0] in ("bash", "sh")] == [CODEX_RUN]
+    assert not marker.exists()
+    assert RunnerAccountConfig().verify(_ctx(ex)) is True
+
+
+def test_codex_update_check_is_turned_off_keeping_other_keys(home: Path) -> None:
+    config = home / ".codex" / "config.toml"
+    config.write_text('model = "gpt"\n\n[features]\nhooks = true\n', encoding="utf-8")
+    RunnerAccountConfig().install(_ctx())
+    assert tomllib.loads(config.read_text(encoding="utf-8")) == {
+        "model": "gpt", "features": {"hooks": True}, "check_for_update_on_startup": False,
+    }
+    assert RunnerAccountConfig().verify(_ctx()) is True
+    config.write_text("check_for_update_on_startup = true\n", encoding="utf-8")
+    assert RunnerAccountConfig().verify(_ctx()) is False
+
+
+def test_codex_config_created_when_absent_and_part_of_verify(home: Path) -> None:
+    config = home / ".codex" / "config.toml"
+    RunnerAccountConfig().install(_ctx())
+    assert tomllib.loads(config.read_text(encoding="utf-8")) == {
+        "check_for_update_on_startup": False
+    }
+    config.unlink()
+    assert RunnerAccountConfig().verify(_ctx()) is False
+
+
+def test_invalid_codex_config_left_untouched_and_fails(home: Path) -> None:
+    config = home / ".codex" / "config.toml"
+    config.write_text("= not toml", encoding="utf-8")
+    before = _snapshot(home)
+    ex = _ex(codex="0.100.0")
+    with pytest.raises(ConfigError) as err:
+        RunnerAccountConfig().install(_ctx(ex))
+    assert str(config) in str(err.value)
+    assert _snapshot(home) == before
     assert [c for c in ex.calls if c[0] in ("curl", "bash", "sh")] == []
     assert RunnerAccountConfig().verify(_ctx()) is False
