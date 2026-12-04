@@ -15,6 +15,7 @@ from devboost.core.osinfo import OsInfo
 from devboost.exec.executor import FakeExecutor, Result
 from devboost.model import Ctx
 from devboost.modules.claude_code import ClaudeCode
+from tests.scripted import Scripted
 
 FEDORA = OsInfo("fedora", "fedora", "x86_64")
 MAC = OsInfo("macos", "macos", "aarch64")
@@ -62,14 +63,30 @@ def test_verify_checks_the_local_bin_path(tmp_path: Path) -> None:
 
 
 def test_other_copy_is_reported_not_removed(warned: list[str]) -> None:
-    ex = FakeExecutor(scripts=dict(MKTEMP), present={"npm", "brew"})
+    ex = Scripted(
+        scripts=dict(MKTEMP), present={"npm", "brew"},
+        answers={("brew", "list", "--cask", "claude-code@latest"): Result(1)},
+    )
     ClaudeCode().install(Ctx(os=MAC, ex=ex))
     assert ["npm", "ls", "-g", "@anthropic-ai/claude-code"] in ex.calls
     assert ["brew", "list", "--cask", "claude-code"] in ex.calls
     assert len(warned) == 2
     assert "npm uninstall -g @anthropic-ai/claude-code" in warned[0]
-    assert "brew uninstall --cask claude-code" in warned[1]
+    assert warned[1].endswith("brew uninstall --cask claude-code")
     assert not any("uninstall" in c for c in ex.calls)
+
+
+def test_the_latest_channel_cask_is_reported_with_its_own_command(warned: list[str]) -> None:
+    """Homebrew has two casks; `claude-code@latest` is not found by asking for
+    `claude-code`, and is not removed by uninstalling it."""
+    ex = Scripted(
+        scripts=dict(MKTEMP), present={"brew"},
+        answers={("brew", "list", "--cask", "claude-code"): Result(1)},
+    )
+    ClaudeCode().install(Ctx(os=MAC, ex=ex))
+    assert ["brew", "list", "--cask", "claude-code@latest"] in ex.calls
+    assert len(warned) == 1
+    assert warned[0].endswith("brew uninstall --cask claude-code@latest")
 
 
 def test_no_other_copy_no_warning(warned: list[str]) -> None:

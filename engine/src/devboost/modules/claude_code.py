@@ -18,7 +18,9 @@ from devboost.model import Ctx, Module
 #: The documented native installer. It takes one optional argument: a version or channel.
 INSTALLER_URL = "https://claude.ai/install.sh"
 _NPM_PACKAGE = "@anthropic-ai/claude-code"
-_BREW_CASK = "claude-code"
+#: Homebrew's two casks: `claude-code` tracks the stable channel, `claude-code@latest` the
+#: latest one (https://code.claude.com/docs/en/setup). Each is listed and removed by name.
+_BREW_CASKS = ("claude-code", "claude-code@latest")
 
 
 def native_bin() -> Path:
@@ -52,12 +54,11 @@ class ClaudeCode(Module):
                 f"claude-code: an npm copy is also installed; {native_bin()} is the one "
                 f"dev-boost manages. Remove the other with: npm uninstall -g {_NPM_PACKAGE}"
             )
-        if (
-            ctx.os.family == "macos"
-            and ctx.ex.which("brew")
-            and ctx.ex.run(["brew", "list", "--cask", _BREW_CASK]).ok
-        ):
-            log.warn(
-                f"claude-code: a Homebrew copy is also installed; {native_bin()} is the one "
-                f"dev-boost manages. Remove the other with: brew uninstall --cask {_BREW_CASK}"
-            )
+        if ctx.os.family != "macos" or not ctx.ex.which("brew"):
+            return
+        for cask in _BREW_CASKS:
+            if ctx.ex.run(["brew", "list", "--cask", cask]).ok:
+                log.warn(
+                    f"claude-code: a Homebrew copy is also installed; {native_bin()} is the "
+                    f"one dev-boost manages. Remove the other with: brew uninstall --cask {cask}"
+                )
