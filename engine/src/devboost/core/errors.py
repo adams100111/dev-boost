@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from devboost.core.log import printable
+
+#: Longest command text an ``InstallError`` message shows.
+_MAX_COMMAND = 400
+
 
 class DevbootError(Exception):
     """Base class for every dev-boost engine error."""
@@ -26,7 +31,10 @@ class InstallError(DevbootError):
         self.module = module
         self.command = command
         self.code = code
-        super().__init__(f"module {module!r}: command {command!r} failed (exit {code})")
+        # The command text may quote what a program printed (a refused line of its
+        # output): cleaned and capped like every such text.
+        shown = printable(command, limit=_MAX_COMMAND, one_line=True)
+        super().__init__(f"module {module!r}: command {shown!r} failed (exit {code})")
 
 
 class UnsupportedOS(DevbootError):

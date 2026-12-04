@@ -14,7 +14,8 @@ from collections.abc import Mapping
 from devboost.core.errors import InstallError
 from devboost.model import Ctx
 
-_DOWNLOAD = ("curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "-o")
+#: HTTPS only (redirects included), failing on an HTTP error; the output path follows.
+DOWNLOAD = ("curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "-o")
 
 
 def run_script(
@@ -33,7 +34,7 @@ def run_script(
     script = f"{tmp}/install.sh"
     try:
         for argv in (
-            [*_DOWNLOAD, script, url], ["test", "-s", script], [interpreter, script, *args],
+            [*DOWNLOAD, script, url], ["test", "-s", script], [interpreter, script, *args],
         ):
             res = ctx.ex.run(argv, env=env)
             if not res.ok:

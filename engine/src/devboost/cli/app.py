@@ -242,7 +242,7 @@ def _run(
             # Refresh the package index once up front so installs don't fail against a
             # stale index on a fresh box (no network access happens in offline/dry-run
             # modes).
-            pkg.refresh_index(ctx)
+            pkg.refresh_index_once(ctx)
         results = run_plan(plan, modules, ctx, forced=forced)
     if any(r.status == "fail" for r in results):
         raise typer.Exit(code=1)
@@ -324,7 +324,7 @@ def brain(
     """Provision the sandboxed brain: install brain-host tools + the capped devbrain account."""
     from devboost.accounts import bootstrap as bs
     from devboost.accounts import reconcile
-    from devboost.accounts.config import load_users
+    from devboost.cli.accounts import apply_one, load_registry
     from devboost.cli.brain import default_ssh_keys, devbrain_user
 
     # 1) host-level brain tools (sudo): mosh, caddy, crossarch-build.
@@ -339,14 +339,14 @@ def brain(
         )
     user = devbrain_user(ssh_keys=keys, ram=ram, cpu=cpu, disk=disk, tasks=tasks)
     ctx = Ctx(os=osinfo.detect(), ex=RealExecutor(), force=force, dry_run=dry_run)
-    users = load_users()
+    users = load_registry()
     users["devbrain"] = user
     if not dry_run:
         reconcile.save(ctx, users)
-        if apply_:
-            reconcile.apply_user(
-                ctx, user, bootstrap=lambda c, u: bs.bootstrap_user(c, u, root=root)
-            )
+        if apply_ and not apply_one(
+            ctx, user, bootstrap=lambda c, u: bs.bootstrap_user(c, u, root=root)
+        ):
+            raise typer.Exit(1)
     log.info(
         "review devbrain caps for this box (ram/cpu/disk/tasks) — production headroom "
         "matters: devboost accounts edit devbrain"

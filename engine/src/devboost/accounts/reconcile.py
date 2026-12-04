@@ -16,12 +16,12 @@ def home_of(user: ManagedUser) -> str:
     return f"/home/{user.name}"
 
 
-def _apply_privilege(ctx: Ctx, user: ManagedUser) -> None:
+def _apply_privilege(ctx: Ctx, user: ManagedUser, uid: int) -> None:
     if user.privilege in ("full", "nopasswd"):
         um.add_admin_group(ctx, user.name)
     else:
         um.remove_admin_group(ctx, user.name)
-    content = um.sudoers_content(user.name, user.privilege, user.sudo_commands)
+    content = um.sudoers_content(f"#{uid}", user.privilege, user.sudo_commands)
     if content is None:
         um.remove_sudoers(ctx, user.name)
     else:
@@ -29,6 +29,13 @@ def _apply_privilege(ctx: Ctx, user: ManagedUser) -> None:
 
 
 def apply_user(ctx: Ctx, user: ManagedUser, *, bootstrap: Bootstrap | None = None) -> None:
+    """Converge *user*. Root's part first, then what runs as the account.
+
+    The account may be hostile and owns its home: it can make any command that runs as
+    it fail or hang. So everything root enforces on it (lock, privilege, caps, quota,
+    linger) is applied before the first such command, and a re-apply can always tighten
+    the account. The key write raises ``AccountsError`` when the account blocks it.
+    """
     if not user.enabled:
         disable_user(ctx, user)
         return
@@ -39,14 +46,15 @@ def apply_user(ctx: Ctx, user: ManagedUser, *, bootstrap: Bootstrap | None = Non
         um.ensure_user(ctx, user.name, shell=shell, home=home)
     else:
         um.ensure_user(ctx, user.name, shell=shell)
-    um.set_authorized_keys(ctx, user.name, home, user.ssh_authorized_keys)
-    (um.enable_linger if user.linger else um.disable_linger)(ctx, user.name)
-    _apply_privilege(ctx, user)
     uid = um.uid_of(ctx, user.name)
+    _apply_privilege(ctx, user, uid)
     um.set_slice(ctx, uid, ram=user.ram, cpu=user.cpu, tasks=user.tasks)
     if user.disk is not None:
         status = um.set_quota(ctx, user.name, home, user.disk)
         (log.ok if status == "enforced" else log.warn)(f"{user.name}: disk quota {status}")
+    (um.enable_linger if user.linger else um.disable_linger)(ctx, user.name)
+    # Root's part is done. From here on commands run as the account.
+    um.set_authorized_keys(ctx, user.name, user.ssh_authorized_keys)
     if bootstrap is not None and user.bootstrap_profiles:
         bootstrap(ctx, user)
 

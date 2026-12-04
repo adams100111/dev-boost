@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from devboost.core import log
+from devboost.exec.executor import DemotingExecutor
 from devboost.model import Ctx
 
 
@@ -13,30 +15,90 @@ def uid_of(ctx: Ctx, user: str) -> int:
     return int(ctx.ex.run(["id", "-u", user]).stdout.strip())
 
 
+#: login.defs(5): "The default value for UID_MIN (resp. UID_MAX) is 1000 (resp. 60000)."
+_DEFAULT_UID_MIN = 1000
+
+
+def uid_min(ctx: Ctx) -> int:
+    """The lowest uid of a regular user here: ``UID_MIN`` of /etc/login.defs, else 1000."""
+    res = ctx.ex.run(["grep", "-E", "^[[:space:]]*UID_MIN[[:space:]]", "/etc/login.defs"])
+    fields = res.stdout.split()
+    try:
+        return int(fields[1], 0) if res.ok else _DEFAULT_UID_MIN
+    except (IndexError, ValueError):
+        return _DEFAULT_UID_MIN
+
+
+def system_account_reason(ctx: Ctx, user: str) -> str | None:
+    """Why *user* is a system account dev-boost does not manage, or None when it is not."""
+    if user == "root":
+        return "root is the superuser"
+    if not exists(ctx, user):
+        return None
+    uid, floor = uid_of(ctx, user), uid_min(ctx)
+    return f"its uid {uid} is below this system's UID_MIN ({floor})" if uid < floor else None
+
+
 def admin_group(ctx: Ctx) -> str:
     return "wheel" if ctx.ex.run(["getent", "group", "wheel"]).ok else "sudo"
 
 
 def ensure_user(ctx: Ctx, user: str, *, shell: str, home: str | None = None) -> None:
-    if exists(ctx, user):
-        return
-    argv = ["useradd", "-m", "-s", shell]
+    if not exists(ctx, user):
+        argv = ["useradd", "-m", "-s", shell]
+        if home is not None:
+            argv += ["-d", home]
+        argv.append(user)
+        res = ctx.ex.run(argv, sudo=True)
+        if not res.ok:
+            raise AccountsError(f"useradd failed for {user!r} (exit {res.code})")
     if home is not None:
-        argv += ["-d", home]
-    argv.append(user)
-    res = ctx.ex.run(argv, sudo=True)
-    if not res.ok:
-        raise AccountsError(f"useradd failed for {user!r} (exit {res.code})")
+        # A home given by path was made by root before the user existed (the btrfs
+        # subvolume), and `useradd -m` leaves a directory that already exists as it is.
+        # The name is an entry of the root-owned parent, so the account cannot swap it;
+        # -h changes a link itself, never what it points at.
+        own = ctx.ex.run(["chown", "-h", f"{user}:", home], sudo=True)
+        if not own.ok:
+            raise AccountsError(f"could not hand {home} to {user!r} (exit {own.code})")
 
 
-def set_authorized_keys(ctx: Ctx, user: str, home: str, keys: tuple[str, ...]) -> None:
+#: Runs as the account (``DemotingExecutor.run_script``); the keys arrive on stdin.
+#: ``$HOME`` is the passwd home (``sudo -H``), wherever that is. The keys go to a new
+#: file that is then renamed over ``authorized_keys``: a FIFO or a link the account put
+#: under that name is replaced, never opened or followed. A directory there is refused
+#: (``mv`` would move the file into it).
+_WRITE_KEYS = (
+    'umask 077; d="$HOME/.ssh"; mkdir -p "$d" && chmod 700 "$d" || exit 1; '
+    'if [ -d "$d/authorized_keys" ]; then '
+    'echo "$d/authorized_keys is a directory" >&2; exit 1; fi; '
+    'tmp=$(mktemp "$d/authorized_keys.XXXXXX") || exit 1; '
+    'cat > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$d/authorized_keys" && exit 0; '
+    'rm -f "$tmp"; exit 1'
+)
+#: Seconds the key write may take. It works in a directory the account owns.
+_KEYS_TIMEOUT = 30.0
+
+
+def set_authorized_keys(ctx: Ctx, user: str, keys: tuple[str, ...]) -> None:
+    """Write *keys* to the account's ``~/.ssh/authorized_keys``, as the account.
+
+    The account owns ``~/.ssh`` and can put any link there. Root writing or chowning by
+    path would follow it (`authorized_keys -> /etc/shadow`); the account's own write is
+    held to the account's rights by the kernel. Keys go on stdin, never in argv.
+
+    Raises ``AccountsError`` when the write fails or does not finish in time. The
+    account can make it fail, so callers run it after everything root enforces.
+    """
     if not keys:
         return
-    ssh = f"{home}/.ssh"
-    ctx.ex.run(["install", "-d", "-m", "700", "-o", user, "-g", user, ssh], sudo=True)
-    ctx.ex.run(["tee", f"{ssh}/authorized_keys"], sudo=True, stdin="\n".join(keys) + "\n")
-    ctx.ex.run(["chown", f"{user}:{user}", f"{ssh}/authorized_keys"], sudo=True)
-    ctx.ex.run(["chmod", "600", f"{ssh}/authorized_keys"], sudo=True)
+    res = DemotingExecutor(ctx.ex, user).run_script(
+        _WRITE_KEYS, stdin="\n".join(keys) + "\n", timeout=_KEYS_TIMEOUT
+    )
+    if not res.ok:
+        # stderr is the account's to write: cleaned and capped before it is shown.
+        said = log.printable(res.stderr.strip(), limit=300, one_line=True)
+        detail = said or f"exit {res.code}"
+        raise AccountsError(f"could not write ~/.ssh/authorized_keys as {user!r}: {detail}")
 
 
 def set_password(ctx: Ctx, user: str, password: str) -> None:
@@ -95,12 +157,20 @@ def remove_admin_group(ctx: Ctx, user: str) -> None:
 
 
 def sudoers_path(user: str) -> str:
-    return f"/etc/sudoers.d/devboost-{user}"
+    # sudoers(5) skips "file names that end in '~' or contain a '.' character", so a
+    # dot in the name is written as %2E; '%' is in no account name, so no two names
+    # share a file, and a name without a dot keeps the path it always had.
+    return f"/etc/sudoers.d/devboost-{user.replace('.', '%2E')}"
 
 
 def sudoers_content(
     user: str, privilege: Privilege, sudo_commands: tuple[str, ...]
 ) -> str | None:
+    """The drop-in for *user*: the sudoers user of the line, a name or a ``#uid``.
+
+    ``apply_user`` passes ``#<uid>``: sudoers reads an upper-case name as an alias and
+    ``ALL`` as every user, and a uid is neither.
+    """
     if privilege in ("none", "full"):
         return None
     if privilege == "nopasswd":
@@ -202,7 +272,11 @@ def clear_slice(ctx: Ctx, uid: int) -> None:
 # ---------------------------------------------------------------------------
 
 from devboost.core.errors import InstallError, UnsupportedOS  # noqa: E402
+from devboost.core.osinfo import OsMap  # noqa: E402
 from devboost.exec.primitives import pkg  # noqa: E402
+
+#: The package that ships ``setquota``. No default: an OS without an entry is "skipped".
+_QUOTA_PKG: OsMap[str] = OsMap(fedora="quota", debian="quota", arch="quota-tools")
 
 
 def fstype_of(ctx: Ctx, path: str) -> str:
@@ -231,7 +305,7 @@ def set_quota(ctx: Ctx, user: str, home: str, size: str) -> str:
             return f"skipped: quota not enabled on {mnt} (needs usrquota mount + reboot)"
         if not ctx.ex.which("setquota"):
             try:
-                pkg.install(ctx, "quota")
+                pkg.install(ctx, _QUOTA_PKG)
             except (InstallError, UnsupportedOS) as exc:
                 return f"skipped: cannot install quota tools — {exc}"
         ctx.ex.run(["setquota", "-u", user, "0", size, "0", "0", mnt], sudo=True)

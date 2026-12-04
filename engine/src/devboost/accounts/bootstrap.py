@@ -19,6 +19,7 @@ from devboost.core.profiles import expand, load_profiles
 from devboost.core.registry import load, validate_profiles
 from devboost.core.runner import run_plan
 from devboost.exec.executor import DemotingExecutor
+from devboost.exec.primitives import pkg
 from devboost.model import Ctx
 
 #: One ``os.fwalk`` yield: (dirpath, dirnames, filenames, an open fd for dirpath).
@@ -306,6 +307,11 @@ def bootstrap_user(ctx: Ctx, user: ManagedUser, *, root: Path) -> None:
             force=ctx.force,
             dry_run=ctx.dry_run,
         )
+        if not ctx.dry_run:
+            # As the install command does before its plan: a module that asks the package
+            # manager a question (Playwright's dry-run simulates an install) needs a
+            # current index, and this path never went through that command.
+            pkg.refresh_index_once(demoted)
         _run_profiles(demoted, list(user.bootstrap_profiles), root)
     finally:
         # Still inside the user's HOME: hand back whatever the in-process writers created

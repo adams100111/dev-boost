@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
@@ -101,6 +102,140 @@ _CHROMIUM_FEDORA_LIBS = (
 )
 
 
+# Chromium's libraries on the Arch family, by Arch's own package names: each is in the
+# `depends` of Arch's `chromium` package (archlinux.org/packages/extra/x86_64/chromium)
+# and provides the library Playwright's Debian table asks for (libasound.so.2 is
+# alsa-lib, libatk/libatk-bridge/libatspi are at-spi2-core, libgbm is mesa, …).
+_CHROMIUM_ARCH_LIBS = (
+    "alsa-lib", "at-spi2-core", "cairo", "dbus", "glib2", "libcups", "libdrm", "libx11",
+    "libxcb", "libxcomposite", "libxdamage", "libxext", "libxfixes", "libxkbcommon",
+    "libxrandr", "mesa", "nspr", "nss", "pango",
+)
+
+# What `playwright install-deps chromium` installs on the Debian family: the `chromium`
+# and `tools` groups (the command always adds `tools`) of Playwright's own table,
+# playwright-core src/server/registry/nativeDeps.ts, for ubuntu22.04, ubuntu24.04,
+# ubuntu26.04, debian12 and debian13 (x64 and arm64 share one list), read at
+# playwright-core 1.66.0-alpha-2026-11-18. Root installs a name only if it is here.
+_CHROMIUM_DEBS = frozenset({
+    # chromium
+    "libasound2", "libatk-bridge2.0-0", "libatk1.0-0", "libatspi2.0-0", "libcairo2",
+    "libcups2", "libdbus-1-3", "libdrm2", "libgbm1", "libglib2.0-0", "libnspr4", "libnss3",
+    "libpango-1.0-0", "libwayland-client0", "libx11-6", "libxcb1", "libxcomposite1",
+    "libxdamage1", "libxext6", "libxfixes3", "libxkbcommon0", "libxrandr2",
+    # chromium, as renamed by the 64-bit time_t transition (ubuntu24.04+, debian13)
+    "libasound2t64", "libatk-bridge2.0-0t64", "libatk1.0-0t64", "libatspi2.0-0t64",
+    "libcups2t64", "libglib2.0-0t64",
+    # tools
+    "xvfb", "fonts-noto-color-emoji", "fonts-unifont", "libfontconfig1", "libfreetype6",
+    "xfonts-cyrillic", "xfonts-scalable", "fonts-liberation", "fonts-ipafont-gothic",
+    "fonts-wqy-zenhei", "fonts-tlwg-loma-otf", "fonts-freefont-ttf",
+})
+
+#: The libraries of the table that have two names: before the rename -> after it. A
+#: release's archive has one of the two as a real package, never both.
+_T64_RENAMES = {name[:-3]: name for name in _CHROMIUM_DEBS if name.endswith("t64")}
+
+
+def _named_for_this_release(ctx: Ctx, names: list[str]) -> list[str]:
+    """*names* with each renamed library once, under the name this release's apt has.
+
+    The dry-run may print either name of a library, or both; asking apt for a name the
+    release does not have fails the whole install. Which one exists is apt's answer,
+    asked by root (`pkg.apt_candidates`), not what the account's program printed. A
+    library apt has under neither name fails the step: that is an empty or broken
+    package index, not a release.
+    """
+    def base(name: str) -> str:
+        return name[:-3] if name.endswith("t64") and name[:-3] in _T64_RENAMES else name
+
+    renamed = sorted({base(n) for n in names} & _T64_RENAMES.keys())
+    if not renamed:
+        return names
+    has = pkg.apt_candidates(ctx, *(n for b in renamed for n in (b, _T64_RENAMES[b])))
+    chosen: dict[str, str] = {}
+    for b in renamed:
+        if _T64_RENAMES[b] in has:
+            chosen[b] = _T64_RENAMES[b]
+        elif b in has:
+            chosen[b] = b
+        else:
+            raise InstallError(
+                "playwright", f"apt-cache policy {b} {_T64_RENAMES[b]} (apt has neither)", 1
+            )
+    return list(dict.fromkeys(chosen.get(base(n), n) for n in names))
+
+
+#: Asks Playwright which of Chromium's system packages are missing. It simulates the
+#: install (`apt-get install -s`), so it needs no root and changes nothing.
+_PLAYWRIGHT_DEPS_DRY_RUN = ("npx", "--yes", "playwright", "install-deps", "--dry-run", "chromium")
+# The two strings below are the two `console.log` lines of `reportMissingDependenciesLinux`
+# in playwright-core src/server/registry/dependencies.ts (what `installDependenciesLinux`
+# calls for --dry-run): "All system dependencies are installed." with exit 0, or
+# "Missing system dependencies (N):" followed by N names, two spaces each, with exit 1.
+# The names are every `Inst <package>` line of the simulated install, so they include
+# packages apt would pull in as dependencies, not only the names of the table.
+_DEPS_NONE_MISSING = "All system dependencies are installed."
+#: The count has four digits at most: a real answer lists a few hundred packages.
+_DEPS_MISSING_HEADER = re.compile(r"Missing system dependencies \((\d{1,4})\):")
+#: A Debian package name (Policy §5.6.1): lower-case letters, digits, `+`, `-`, `.`; at
+#: least two characters; starts with a letter or digit — so never an option or a path.
+#: Policy sets no length; no package in the archive comes near 100 characters.
+_DEB_PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]{1,99}")
+#: Bounds on the dry-run, which is the account's own program under a bootstrap: how long
+#: it may run (it starts npx and simulates an apt install), and how much it may print (a
+#: full answer is a few kilobytes).
+_DEPS_DRY_RUN_TIMEOUT = 300.0
+_DEPS_MAX_OUTPUT = 64 * 1024
+#: How many skipped names the warning spells out; the rest are counted.
+_DEPS_WARN_NAMES = 3
+
+
+def _missing_chromium_debs(ctx: Ctx) -> list[str]:
+    """The packages of Playwright's table that Chromium still needs, as Playwright reports.
+
+    The dry-run runs unprivileged, as whoever the module runs for — in an accounts
+    bootstrap, the account, with its own `npx`. So what it prints only *selects* from
+    `_CHROMIUM_DEBS`: a name outside that list is skipped with a warning and never
+    reaches the package manager (apt installs real dependencies of the listed libraries
+    itself). The answer is still read strictly: anything that is not exactly one of the
+    two documented answers, any line that is not a package name, an answer that takes
+    too long or is larger than any real one — each fails the step with `InstallError`.
+    """
+    res = ctx.ex.run(list(_PLAYWRIGHT_DEPS_DRY_RUN), timeout=_DEPS_DRY_RUN_TIMEOUT)
+    command = " ".join(_PLAYWRIGHT_DEPS_DRY_RUN)
+
+    def refuse(why: str) -> InstallError:
+        return InstallError("playwright", f"{command} ({why})", res.code)
+
+    if len(res.stdout) > _DEPS_MAX_OUTPUT:
+        raise refuse(f"it printed {len(res.stdout)} characters, more than any real answer")
+    lines = [ln.rstrip() for ln in res.stdout.splitlines() if ln.strip()]
+    if res.code == 0 and _DEPS_NONE_MISSING in lines:
+        return []
+    start = next((i for i, ln in enumerate(lines) if _DEPS_MISSING_HEADER.fullmatch(ln)), None)
+    if res.code != 1 or start is None:
+        raise refuse("it did not print a list of missing packages")
+    listed = lines[start + 1:]
+    names = [ln[2:] for ln in listed if ln.startswith("  ")]
+    bad = [ln for ln in listed if not (ln.startswith("  ") and _DEB_PACKAGE.fullmatch(ln[2:]))]
+    if bad:
+        raise refuse(f"not a package name: {bad[0]!r}")
+    counted = _DEPS_MISSING_HEADER.fullmatch(lines[start])
+    if not names or counted is None or int(counted.group(1)) != len(names):
+        raise refuse("the list does not match its own count")
+    skipped = [n for n in names if n not in _CHROMIUM_DEBS]
+    if skipped:
+        shown = ", ".join(skipped[:_DEPS_WARN_NAMES])
+        more = len(skipped) - _DEPS_WARN_NAMES
+        log.warn(
+            f"playwright: not installing {len(skipped)} name(s) ({shown}"
+            f"{f' and {more} more' if more > 0 else ''}) — not in Playwright's list of "
+            "Chromium's system packages (apt installs real dependencies itself)"
+        )
+    return _named_for_this_release(ctx, [n for n in names if n in _CHROMIUM_DEBS])
+
+
 @register
 class Playwright(Module):
     name = "playwright"
@@ -121,15 +256,16 @@ class Playwright(Module):
         # Native aarch64 Chromium ships with Playwright (Puppeteer has none) — so this
         # works unchanged on the Ampere VPS.
         ctx.ex.run(["npm", "install", "-g", "playwright", PLAYWRIGHT_MCP_PKG])
-        # Browser OS libs: Playwright's dep installer is apt-only. On Debian/Ubuntu it
-        # just works; on Fedora install libs via dnf (or run tests in a container).
+        # Browser OS libs: Playwright's dep installer is apt-only. On Debian/Ubuntu ask it
+        # what is missing and install that; on Arch and Fedora install the distro's own
+        # packages (or run tests in a container).
         if ctx.os.family == "debian":
-            # install-deps shells out to apt internally → same needrestart-prompt hang risk.
-            ctx.ex.run(
-                ["npx", "--yes", "playwright", "install-deps", "chromium"],
-                sudo=True,
-                env={"NEEDRESTART_MODE": "a"},
-            )
+            # Root never runs `npx`: it is a user-level program (mise's, or a managed
+            # account's own), and `install-deps` without --dry-run would run it as root.
+            # The unprivileged dry-run names the packages; root installs them with apt.
+            pkg.install(ctx, *_missing_chromium_debs(ctx))
+        elif ctx.os.family == "arch":
+            pkg.install(ctx, *_CHROMIUM_ARCH_LIBS)
         # macOS: Chromium bundles its own frameworks — no system libraries to add.
         elif ctx.os.family != "macos":
             # Fedora: Playwright's install-deps is apt-only, so install Chromium's system libs
@@ -247,10 +383,9 @@ class DotnetSdk(Module):
                 "https://packages.microsoft.com/config/ubuntu/"
                 f"{ctx.os.version_id}/packages-microsoft-prod.deb"
             )
-            ctx.ex.run(
-                ["sh", "-c", f"curl -fsSL -o /tmp/packages-microsoft-prod.deb {deb}"]
-            )
-            ctx.ex.run(["dpkg", "-i", "/tmp/packages-microsoft-prod.deb"], sudo=True)
+            # Root fetches and installs it in a directory of its own: a file a user
+            # downloaded (or any path in the shared /tmp) is theirs to swap before dpkg.
+            pkg.install_deb_from_url(ctx, deb)
             ctx.ex.run(
                 ["apt-get", "update"],
                 sudo=True,

@@ -169,7 +169,10 @@ def test_playwright_wires_mcp_with_chromium_browser(
     from devboost.modules.dev_stacks import Playwright
 
     monkeypatch.setenv("HOME", str(tmp_path))
-    ex = FakeExecutor(present={"claude"})
+    ex = FakeExecutor(
+        present={"claude"},
+        scripts={"npx": Result(0, stdout="All system dependencies are installed.\n")},
+    )
     Playwright().install(Ctx(os=OsInfo("ubuntu", "debian", "aarch64"), ex=ex))
     assert [
         "claude", "mcp", "add", "playwright", "--",

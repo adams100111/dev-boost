@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import platform
+import pwd
+import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -45,7 +47,58 @@ class Executor(Protocol):
     def which(self, cmd: str) -> bool: ...
 
 
+@runtime_checkable
+class SystemScoped(Protocol):
+    """An executor that can hand out a copy of itself confined to the system PATH."""
+
+    def system_scoped(self) -> Executor: ...
+
+
+def system_scoped(ex: Executor) -> Executor:
+    """*ex* confined to the system PATH.
+
+    A recording fake (``FakeExecutor`` and its subclasses) starts nothing and builds no
+    environment, so it is returned as it is. Any other executor that cannot confine
+    itself is refused: handing it back unchanged would run root's commands on whatever
+    PATH it builds.
+    """
+    if isinstance(ex, SystemScoped):
+        return ex.system_scoped()
+    if isinstance(ex, FakeExecutor):
+        return ex
+    raise TypeError(
+        f"{type(ex).__name__} has no system_scoped(): it cannot run root's commands "
+        "confined to the system PATH"
+    )
+
+
 _HOMEBREW_DIRS = ("/opt/homebrew/bin", "/opt/homebrew/sbin")
+
+#: The only directories a system-scoped command is looked up in. All absolute, none under
+#: a home directory. On a stock install of the Linux distros dev-boost targets only root
+#: can write them; that is the system's own guarantee and is not checked here.
+SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+#: Variables that say where per-user tools and config live. A system-scoped command does
+#: not inherit them: during an accounts bootstrap they describe the target account.
+_PER_USER_ENV = ("MISE_", "XDG_")
+
+
+def _own_home() -> str:
+    """The home of the user this process runs as, from the passwd database — not from
+    ``$HOME``, which an accounts bootstrap points at the target account."""
+    try:
+        return pwd.getpwuid(os.geteuid()).pw_dir
+    except KeyError:
+        return "/"
+
+
+def _system_env(env: Mapping[str, str] | None) -> dict[str, str]:
+    """The environment of a system-scoped command: the process's own, without the
+    per-user variables, plus the caller's — with PATH and HOME fixed last, so neither the
+    process nor a caller can point them into an account's directories."""
+    inherited = {k: v for k, v in os.environ.items() if not k.startswith(_PER_USER_ENV)}
+    return {**inherited, **dict(env or {}), "PATH": SYSTEM_PATH, "HOME": _own_home()}
 
 
 def _prepend_mise_dirs(path: str, system: str | None = None) -> str:
@@ -87,7 +140,40 @@ class RealExecutor:
     ``cwd`` runs the command in a directory: some third-party scripts resolve their own
     helpers relative to the caller's working directory, so it is part of the contract, not
     a convenience.
+
+    ``system_scoped()`` gives the executor root uses while it works on another account
+    (``DemotingExecutor``): every command, ``sudo`` included, is looked up on
+    ``SYSTEM_PATH`` only and gets this process's own passwd home as ``HOME``. Nothing is
+    taken from ``$HOME``, which an accounts bootstrap points at the target account — whose
+    directories that account can write, so a command found there would be the account's
+    program running as root. A system-scoped command given no ``cwd`` starts in ``/``,
+    not in whatever directory the process stands in.
     """
+
+    #: A class default, so a subclass with an ``__init__`` of its own is a self-run executor.
+    _system_only: bool = False
+
+    def __init__(self, *, system_only: bool = False) -> None:
+        self._system_only = system_only
+
+    def system_scoped(self) -> RealExecutor:
+        return RealExecutor(system_only=True)
+
+    def _env(self, env: Mapping[str, str] | None) -> dict[str, str]:
+        if self._system_only:
+            return _system_env(env)
+        # Start from the full process environment so that PATH, HOME, USER, etc. are
+        # available.  Then prepend mise shims unconditionally.
+        base: dict[str, str] = {
+            **os.environ,
+            "PATH": _prepend_mise_dirs(os.environ.get("PATH", "")),
+        }
+        if env is None:
+            return base
+        # Caller-supplied overrides take precedence, but we still ensure mise dirs
+        # appear at the front of whatever PATH the caller chose.
+        caller_path = env.get("PATH", base["PATH"])
+        return {**base, **dict(env), "PATH": _prepend_mise_dirs(caller_path)}
 
     def run(
         self,
@@ -101,21 +187,9 @@ class RealExecutor:
         timeout: float | None = None,
     ) -> Result:
         cmd = (["sudo", *argv]) if sudo else list(argv)
-        # Start from the full process environment so that PATH, HOME, USER, etc. are
-        # available.  Then prepend mise shims unconditionally.
-        base: dict[str, str] = {
-            **os.environ,
-            "PATH": _prepend_mise_dirs(os.environ.get("PATH", "")),
-        }
-        if env is not None:
-            # Caller-supplied overrides take precedence, but we still ensure mise dirs
-            # appear at the front of whatever PATH the caller chose.
-            caller_path = env.get("PATH", base["PATH"])
-            effective: dict[str, str] = {
-                **base, **dict(env), "PATH": _prepend_mise_dirs(caller_path),
-            }
-        else:
-            effective = base
+        effective = self._env(env)
+        if self._system_only and cwd is None:
+            cwd = Path("/")
         try:
             if interactive:
                 # Hand the real terminal to the child. A tool that drives its own TUI or
@@ -133,6 +207,9 @@ class RealExecutor:
                 cwd=cwd,
                 capture_output=True,
                 text=True,
+                # Output is whatever bytes the program writes (an account's program,
+                # under a bootstrap): undecodable ones become U+FFFD, never an exception.
+                errors="replace",
                 check=False,
                 timeout=timeout,
             )
@@ -148,6 +225,8 @@ class RealExecutor:
         return Result(code=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
 
     def which(self, cmd: str) -> bool:
+        if self._system_only:
+            return _which(cmd, path=SYSTEM_PATH) is not None
         return _which(cmd, path=_prepend_mise_dirs(os.environ.get("PATH", ""))) is not None
 
 
@@ -186,17 +265,143 @@ class FakeExecutor:
         return cmd in self.present
 
 
+#: An account name dev-boost will act on: what useradd(8) documents ("lower and upper
+#: case letters, digits, underscores, dashes, or dots ... Dashes are not allowed at the
+#: beginning of the username ... up to 256 characters long"), without the trailing `$`
+#: of a machine account. So never an option (`-u`), a `#uid` (sudo(8): "a numeric
+#: user-ID (UID) prefixed with the '#' character (e.g., '#0' for UID 0)"), a `%group`,
+#: a path, white space, or anything a shell or sudoers reads as syntax.
+_ACCOUNT_NAME = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]{0,255}")
+
+
+def account_name_problem(name: str) -> str | None:
+    """Why *name* cannot be an account dev-boost acts on, or None when it can.
+
+    One rule for the stored name (users.toml, the flags, the form) and for the name
+    handed to ``sudo --user=``, so the two cannot drift apart.
+    """
+    if not _ACCOUNT_NAME.fullmatch(name):
+        return (
+            "letters, digits, '_', '.' and '-' only, not starting with '-'; "
+            "256 characters at most"
+        )
+    if name.isdigit():
+        return "an all-digit name is read as a uid"
+    if name in (".", ".."):
+        return "'.' and '..' are directory names"
+    if name == "ALL":
+        return "ALL is sudoers' word for every user"
+    return None
+
+
+#: The shell of everything root starts as an account: the system's, by absolute path. It
+#: is never looked up on a PATH, so it is never the account's own ``~/.local/bin/sh``.
+_SYSTEM_SH = "/bin/sh"
+#: The account's ``~/.local/bin`` and mise shims, then the PATH sudo gave. ``$HOME`` is
+#: expanded by the shell that runs as the account (``sudo -H`` set it), never by root.
+_ACCOUNT_PATH = 'PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"'
+#: How a demoted ``which`` asks its question; the name looked up follows as one argument.
+#: ``command -v`` is a builtin of that one shell: the probe starts no other program.
+_WHICH_PROBE = f'{_ACCOUNT_PATH}; command -v "$1" >/dev/null'
+#: Seconds a probe may take. An account controls its own PATH directories (a FIFO or a
+#: dead network mount there can block a lookup); root's run must not wait on it for ever.
+_PROBE_TIMEOUT = 15.0
+
+
+@dataclass
+class AccountFakeExecutor(FakeExecutor):
+    """The fake to put *inside* a ``DemotingExecutor`` in tests.
+
+    A demoted ``which`` is a command, not a call to the inner ``which``, and a plain
+    ``FakeExecutor`` answers every command with ``Result(0)`` — so every tool would look
+    installed. This one answers the probe from ``present`` (what the account can run) and
+    is a ``FakeExecutor`` for every other call.
+    """
+
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        sudo: bool = False,
+        stdin: str | None = None,
+        env: Mapping[str, str] | None = None,
+        cwd: Path | None = None,
+        interactive: bool = False,
+        timeout: float | None = None,
+    ) -> Result:
+        result = super().run(
+            argv, sudo=sudo, stdin=stdin, env=env, cwd=cwd, interactive=interactive,
+            timeout=timeout,
+        )
+        if list(argv[-3:-1]) == [_WHICH_PROBE, "sh"]:
+            return Result(0 if argv[-1] in self.present else 1)
+        return result
+
+
 class DemotingExecutor:
     """Run as root, but demote unprivileged commands to *target_user*.
 
     Used by the accounts bootstrap: the engine runs as root, so sudo=True commands
     execute directly, while sudo=False commands (user-scoped writes to the user's HOME)
-    are wrapped in ``sudo -u <user> -H`` so they run as — and create files owned by — the
-    target user.
+    are wrapped in ``sudo --user=<user> -H`` so they run as — and create files owned by —
+    the target user. The name is one ``--user=<name>`` argument, which sudo cannot read
+    as an option of its own, and it is checked first (``account_name_problem``): sudo(8)
+    reads a name that starts with ``#`` as a uid in either form.
+
+    A demoted command runs through the system's ``/bin/sh``, running as the account,
+    with the account's user-level tool dirs put first on PATH. ``sudo`` looks a command
+    up in — and hands it — sudoers'
+    ``secure_path`` where one is set (the stock Fedora and Debian/Ubuntu sudoers), which
+    holds no home directory, so a tool the bootstrap just installed for the account would
+    otherwise be "command not found". ``which`` asks the same question on the same PATH,
+    inside that one system shell: it is true only when the account can run the command,
+    whatever root has.
+
+    That PATH is for the account's own tools only. A script root wrote for its own
+    purposes (writing the account's ``authorized_keys``) goes through ``run_script``:
+    the same system shell, with ``SYSTEM_PATH`` and nothing else, so its ``cat``,
+    ``mkdir`` or ``chmod`` is never a program the account put in ``~/.local/bin``.
+
+    Nothing from the caller reaches the shell text: ``$HOME`` is expanded by that shell,
+    as the account (``sudo -H`` sets it from the passwd entry), and the command is passed as
+    separate arguments that ``exec "$@"`` hands on untouched.
+
+    A caller's ``env=`` reaches a demoted command by name only: sudo's default
+    ``env_reset`` drops what its own environment holds, so the names (validated) are
+    listed in ``--preserve-env=`` and the values travel in the environment of the ``sudo``
+    process. No value is ever an argument, because arguments are readable by every user
+    in ``ps``; this holds for a secret as well, so no caller needs a second channel.
+    sudoers lets the invoking user name variables this way when its rule for the command
+    is ``ALL`` (which implies ``SETENV``; sudoers(5)), as root's stock rule is. Where it
+    is not, sudo refuses and the command fails without running. ``HOME``, ``PATH`` and
+    the account's other identity variables are never carried: sudo sets them for the
+    account.
+
+    sudo-rs (the default ``sudo`` of recent Ubuntu) takes the same three options. Its
+    sudo(8) documents ``-u user, --user=user`` and ``--preserve-env=list`` ("the
+    comma-separated list of environment variables to those preserved from the user's
+    environment"); only the bare ``-E`` is unsupported. ``-H`` is not in its man page:
+    its option parser accepts it and does nothing ("this option is ignored, since it is
+    the default for sudo-rs"), and its sudoers(5) says ``HOME`` is "initialized based on
+    the target user".
+
+    Everything root starts here — a root-run (``sudo=True``) command, and the ``sudo`` that
+    launches a demoted one — goes through the system-scoped form of the inner executor, so
+    it is looked up on ``SYSTEM_PATH`` and never in a directory the account can write. The
+    account's dirs exist only inside the shell that runs as the account.
     """
 
+    _AS_ACCOUNT = f'{_ACCOUNT_PATH} exec "$@"'
+    _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+    #: What sudo sets for the account from its passwd entry (and the wrapper, for PATH).
+    #: A caller's value for one of these is root's view and is never carried.
+    _SET_FOR_ACCOUNT = frozenset({"HOME", "PATH", "USER", "LOGNAME", "SHELL", "MAIL"})
+
     def __init__(self, inner: Executor, target_user: str) -> None:
-        self._inner = inner
+        problem = account_name_problem(target_user)
+        if problem:
+            raise ValueError(f"not an account name: {target_user!r} ({problem})")
+        self._inner = system_scoped(inner)
         self._user = target_user
 
     def run(
@@ -215,14 +420,42 @@ class DemotingExecutor:
                 argv, sudo=False, stdin=stdin, env=env, cwd=cwd, interactive=interactive,
                 timeout=timeout,
             )
-        wrapped = ["sudo", "-u", self._user, "-H", *argv]
+        wrapped = [*self._sudo(env), _SYSTEM_SH, "-c", self._AS_ACCOUNT, "sh", *argv]
         return self._inner.run(
             wrapped, sudo=False, stdin=stdin, env=env, cwd=cwd, interactive=interactive,
             timeout=timeout,
         )
 
+    def _sudo(self, env: Mapping[str, str] | None = None) -> list[str]:
+        return ["sudo", f"--user={self._user}", "-H", *self._carry(env)]
+
+    def run_script(
+        self, script: str, *args: str, stdin: str | None = None, timeout: float
+    ) -> Result:
+        """Run *script*, written by root for root's purposes, as the account.
+
+        The system shell with ``SYSTEM_PATH`` only: no tool the script names is looked
+        up in a directory the account can write. *script* is constant text; anything
+        that varies goes in *args* (``$1`` …) or on *stdin*. The timeout is required:
+        the script works in the account's own directories, where the account decides
+        what a name is.
+        """
+        text = f"PATH={SYSTEM_PATH}; export PATH; {script}"
+        return self._inner.run(
+            [*self._sudo(), _SYSTEM_SH, "-c", text, "sh", *args], stdin=stdin, timeout=timeout
+        )
+
+    def _carry(self, env: Mapping[str, str] | None) -> list[str]:
+        """The sudo option that lets the caller's variables through ``env_reset``."""
+        bad = [name for name in env or {} if not self._ENV_NAME.fullmatch(name)]
+        if bad:
+            raise ValueError(f"not an environment variable name: {bad[0]!r}")
+        names = [name for name in env or {} if name not in self._SET_FOR_ACCOUNT]
+        return [f"--preserve-env={','.join(names)}"] if names else []
+
     def which(self, cmd: str) -> bool:
-        return self._inner.which(cmd)
+        probe = [*self._sudo(), _SYSTEM_SH, "-c", _WHICH_PROBE, "sh", cmd]
+        return self._inner.run(probe, timeout=_PROBE_TIMEOUT).ok
 
 
 class NoPromptSudoExecutor:
@@ -237,6 +470,9 @@ class NoPromptSudoExecutor:
 
     def __init__(self, inner: Executor) -> None:
         self._inner = inner
+
+    def system_scoped(self) -> NoPromptSudoExecutor:
+        return NoPromptSudoExecutor(system_scoped(self._inner))
 
     def run(
         self,
