@@ -92,6 +92,8 @@ run removes nothing.
 The marker is written before the first right is removed and is removed last, after the
 unlock. So a run that fails or is interrupted at any point in between (the caps cannot
 be set, the unlock fails, Ctrl-C) is finished by the next run: lock, caps, kill, unlock.
+When a step after the lock fails (the caps cannot be set), the kill is still done in
+that same run; the account stays locked and the run fails with that step's error.
 
 The account is removed from every admin group the machine has (`wheel` and `sudo`), and
 its groups are read again afterwards: if it is still in one, the command fails.
@@ -209,21 +211,31 @@ sudo devboost accounts delete runner --purge # also remove its files outside its
 reinstall the profile; `devboost runner` does.
 
 `disable` locks the account first and leaves no process of it running, also when a
-later step (its rights, its caps) fails. `delete` first takes away its sudo rule and
-admin groups, then kills its processes and removes the account, and only when the
-account is really gone removes its caps and its registry entry. If a step fails
-(a process that will not die, `userdel` refusing), the command fails and says so: the
-account is still listed, locked, under the caps it had and without the sudo dev-boost
-gave it, so you can run `delete` again.
+later step (its rights, its caps) fails. `delete` first writes the marker and locks the
+account, then takes away its sudo rule and admin groups, kills its processes and
+removes the account, and only when the account is really gone removes its caps and its
+registry entry. If a step fails (a process that will not die, `userdel` refusing), the
+command fails and says so: the account is still listed, locked, under the caps it had
+and without the sudo dev-boost gave it, so you can run `delete` again. If you keep the
+account instead, `accounts apply` or `accounts enable` ends its processes first and
+then unlocks it.
 
 After the account is gone, `delete` runs `systemctl revert user-<uid>.slice`. That
 removes everything set for that uid's slice, also a drop-in you put there yourself, so
 the next account that gets the uid does not start with the old caps. If this clean-up
 fails, the command says the account is gone and what is left; run `delete` again and it
-finishes (the uid is kept in the marker next to `users.toml` until then).
+finishes (the uid is kept in the marker next to `users.toml` until then). If you run
+`devboost runner` or `accounts apply` for that name instead, the clean-up for the old
+uid is finished first, and the account is not made again until it is.
+
+`userdel` can remove the account and still end with an error (it could not remove the
+home directory). The clean-up for the uid is then done all the same, and `delete` ends
+with what `userdel` said, so you can remove what is left by hand. Run `delete` once
+more to drop the entry from `users.toml`.
 
 A cap you take out of `users.toml` (`accounts edit`) is now taken off the account by
-the next apply, and stays off after a reboot.
+the next apply, and stays off after a reboot. Only a cap dev-boost set is taken off: one
+you set yourself with `systemctl set-property user-<uid>.slice …` stays.
 
 ## How it differs from `devbrain`
 

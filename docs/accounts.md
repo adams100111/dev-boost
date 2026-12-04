@@ -222,12 +222,14 @@ config (FR-014); this is an imperative action, not persisted state.
 
 ### `accounts delete NAME [--purge]`
 
-Full teardown, in this order: remove the sudoers drop-in and the admin-group membership,
-lock the account, end its sessions and kill its processes until none is left, `userdel -r`
-(its status is checked and the account must be gone), and only then remove the slice
-drop-in and the disk quota and drop the entry from `users.toml`. If a step fails the
-command fails: the account stays in `users.toml`, capped and without sudo, and `delete`
-can be run again.
+Full teardown, in this order: write the kill marker and lock the account, remove the
+sudoers drop-in and the admin-group membership, end its sessions and kill its processes
+until none is left, `userdel -r` (the account must be gone), and only then remove the
+slice drop-in and the disk quota and drop the entry from `users.toml`. If a step fails the
+command fails: the account stays in `users.toml`, locked, capped and without sudo, and
+`delete` can be run again; `apply` or `enable` instead ends its processes and unlocks it.
+If `userdel` removes the account but ends with an error (it could not remove the home),
+the clean-up is still done and the command ends with what `userdel` said.
 
 ```
 devboost accounts delete dev          # full teardown; leaves any UID-owned files outside home in place

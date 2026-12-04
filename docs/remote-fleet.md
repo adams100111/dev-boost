@@ -117,12 +117,17 @@ a process that drops from root to `devbrain` and cannot come back (see
 the host tools and the SSH key are yours either way, never root's. The new process is
 started from `/`, without the `SUDO_*` variables (they would name root), and "you" is read
 from the passwd database by uid, never from `SUDO_USER`. If nobody has that uid any
-more (the user was deleted, the directory is down), the command stops and names the uid.
+more (the user was deleted, the directory is down), the command stops and names the uid;
+so does every other command that needs to know who it runs for (`verify`, `doctor`,
+`diff`, `update`). `devboost accounts disable` and `delete` still work then.
 
 In a root login with no `sudo` there is no "you", and nothing is set up for root: the
 command stops and tells you to name the admin. `devboost brain --admin <login>` starts
-again as that user, the same way. The login must exist, must not be root and must not be
-an account dev-boost manages.
+again as that user, the same way. The login must exist, must not be root or another
+system account (`daemon`, `www-data`) and must not be an account dev-boost manages.
+
+Running `devboost brain` again on a `devbrain` you disabled leaves it disabled
+(`devboost accounts enable devbrain` turns it back on).
 
 This does two things, in order:
 1. **Installs `brain-host`** (sudo, host-level tools): `mosh`, `caddy`,
