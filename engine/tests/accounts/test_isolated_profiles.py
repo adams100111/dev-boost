@@ -51,3 +51,13 @@ def test_mise_is_the_one_module_with_a_root_step_in_the_runner_profile() -> None
     order = toposort(expand(["runner"], profiles, modules), modules)
     hooked = [n for n in order if modules[n].host_setup is not Module.host_setup]
     assert hooked == ["mise"]
+
+
+def test_roots_part_of_mise_is_reached_for_the_runner_profile_on_ubuntu_arm64() -> None:
+    """The parent calls host_setup for every module of the plan that is not skipped
+    (bootstrap.py, `_bootstrap_isolated`); a plan never skips a module for being
+    installed already (core/plan.py, `build_plan`)."""
+    from devboost.accounts.bootstrap import isolated_plan
+
+    _, plan = isolated_plan(["runner"], settings.root, OsInfo("ubuntu", "debian", "aarch64"))
+    assert [pm.skip_reason for pm in plan if pm.name == "mise"] == [None]
