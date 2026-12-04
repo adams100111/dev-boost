@@ -6,7 +6,6 @@ Kept out of the Typer wiring so each rule is a plain, testable function.
 from __future__ import annotations
 
 import os
-import pwd
 import subprocess
 import threading
 from collections.abc import Callable, Iterator
@@ -16,6 +15,7 @@ from types import TracebackType
 
 from devboost.core import log
 from devboost.core.osinfo import OsInfo
+from devboost.exec.invoker import run_user
 
 LINUX_ONLY: frozenset[str] = frozenset({"installer", "accounts", "brain", "runner"})
 
@@ -34,29 +34,10 @@ def invocation_error(os_info: OsInfo, subcommand: str | None, euid: int) -> str 
     return None
 
 
-def sudo_invoker() -> pwd.struct_passwd | None:
-    """The user who started this process through sudo, when it runs as root for them.
-
-    sudo(8), ENVIRONMENT: "SUDO_UID  Set to the user-ID of the user who invoked sudo."
-    Read from the passwd database by that uid, never from ``$HOME`` or ``$USER``. None
-    when the process is not root, or is root in its own right (a root login).
-    """
-    raw = os.environ.get("SUDO_UID", "")
-    if os.geteuid() != 0 or not raw.isdigit() or int(raw) == 0:
-        return None
-    try:
-        return pwd.getpwuid(int(raw))
-    except KeyError:
-        return None
-
-
 def admin_home() -> Path:
     """The home of the admin this run acts for: who invoked sudo, else this user."""
-    invoker = sudo_invoker()
-    try:
-        return Path(invoker.pw_dir if invoker else pwd.getpwuid(os.getuid()).pw_dir)
-    except KeyError:
-        return Path("/nonexistent")
+    user = run_user()
+    return Path(user.pw_dir) if user is not None else Path("/nonexistent")
 
 
 def _run_quiet(argv: list[str]) -> int:

@@ -25,6 +25,11 @@ def _tmp_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     # "The admin's home" is read from the passwd database, not from $HOME.
     monkeypatch.setattr("devboost.cli.host.admin_home", lambda: Path(os.environ["HOME"]))
+    # "The user this run is for" is read from the passwd database too: a test names it
+    # with $USER, and never gets this machine's real login.
+    monkeypatch.setattr(
+        "devboost.exec.invoker.run_user_name", lambda: os.environ.get("USER", "")
+    )
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / ".local" / "share"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / ".local" / "state"))

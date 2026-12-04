@@ -8,6 +8,7 @@ from devboost.core import log
 from devboost.core.errors import ConfigError
 from devboost.core.osinfo import OsMap
 from devboost.core.registry import register
+from devboost.exec import invoker
 from devboost.exec.primitives import pkg, systemd
 from devboost.model import Ctx, Module
 
@@ -92,10 +93,6 @@ WantedBy=default.target
 """
 
 
-def _invoking_user() -> str:
-    return os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
-
-
 @register
 class OrcaServe(Module):
     name = "orca-serve"
@@ -131,7 +128,7 @@ class OrcaServe(Module):
         port = os.environ.get("DEVBOOST_ORCA_PORT", "6768")
         unit = _ORCA_UNIT.format(cmd=orca_cmd(ctx), port=port, addr=addr)
         systemd.write_user_unit(ctx, "orca-serve.service", unit)
-        user = _invoking_user()
+        user = invoker.run_user_name()
         if user:
             ctx.ex.run(["loginctl", "enable-linger", user], sudo=True)
         systemd.enable_user_unit(ctx, "orca-serve.service", now=True)

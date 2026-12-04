@@ -7,17 +7,13 @@ tailnet, executing on the brain. Closes the "edit from a browser-only device" ga
 
 from __future__ import annotations
 
-import os
 from typing import ClassVar
 
 from devboost.core.osinfo import LINUX_FAMILIES
 from devboost.core.registry import register
+from devboost.exec import invoker
 from devboost.exec.primitives import systemd
 from devboost.model import Ctx, Module
-
-
-def _invoking_user() -> str:
-    return os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
 
 
 @register
@@ -39,6 +35,6 @@ class CodeServer(Module):
         if not ctx.ex.which("code-server"):
             ctx.ex.run(["sh", "-c", "curl -fsSL https://code-server.dev/install.sh | sh"])
         # Enable the per-user service so it's up on boot; tailscale serve fronts localhost:8080.
-        user = _invoking_user()
+        user = invoker.run_user_name()
         if user:
             systemd.enable_system_unit(ctx, f"code-server@{user}", now=True)

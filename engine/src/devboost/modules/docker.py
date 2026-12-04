@@ -15,6 +15,7 @@ from devboost.core import log
 from devboost.core.errors import PresentUnmanaged
 from devboost.core.osinfo import OsMap
 from devboost.core.registry import register
+from devboost.exec import invoker
 from devboost.exec.primitives import config, pkg, systemd
 from devboost.model import AptRepo, Ctx, Module
 from devboost.modules import _docker_colima, _docker_desktop
@@ -48,11 +49,6 @@ def _docker_apt_source(ctx: Ctx) -> pkg.Source:
             key_url="https://download.docker.com/linux/ubuntu/gpg",
         )
     )
-
-
-def _invoking_user() -> str:
-    """Return the real (non-root) user; prefers SUDO_USER over USER."""
-    return os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
 
 
 # Docker CE on Fedora, per Docker's official docs (docs.docker.com/engine/install/fedora).
@@ -152,7 +148,7 @@ class Docker(Module):
             return False
         if not systemd.is_enabled(ctx, "docker.service"):
             return False
-        user = _invoking_user()
+        user = invoker.run_user_name()
         if user:
             res = ctx.ex.run(["id", "-nG", user])
             if not res.ok or "docker" not in res.stdout.split():
@@ -195,7 +191,7 @@ class Docker(Module):
                 # Fedora: docker-ce from Docker's official repo (removes the conflicting shim).
                 ctx.ex.run(["sh", "-c", _DOCKER_CE_FEDORA], sudo=True)
         systemd.enable_system_unit(ctx, "docker.service", now=True)
-        user = _invoking_user()
+        user = invoker.run_user_name()
         if user:
             ctx.ex.run(["usermod", "-aG", "docker", user], sudo=True)
 

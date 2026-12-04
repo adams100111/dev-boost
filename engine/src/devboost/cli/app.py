@@ -34,6 +34,7 @@ from devboost.core.registry import load, validate_profiles
 from devboost.core.runner import RunResult, module_ctx, run_plan
 from devboost.core.settings import settings
 from devboost.exec.executor import NoPromptSudoExecutor, RealExecutor
+from devboost.exec.invoker import sudo_invoker
 from devboost.exec.primitives import pkg
 from devboost.exec.resources import self_argv
 from devboost.model import Ctx, Module
@@ -75,6 +76,8 @@ AppOpt = Annotated[
 #: aggregate scoped to what dev-boost actually adds there — Omarchy and macOS each
 #: get their own, narrower default.
 _DEFAULT_PROFILE = {"omarchy": "omarchy", "macos": "macos"}
+#: What sudo(8) sets in every command it starts, naming whoever invoked it.
+_SUDO_VARS = ("SUDO_USER", "SUDO_UID", "SUDO_GID", "SUDO_COMMAND")
 
 
 def default_profile(os_info: osinfo.OsInfo | None = None) -> str:
@@ -329,7 +332,7 @@ def brain(
     from devboost.cli.accounts import apply_one, load_registry
     from devboost.cli.brain import default_ssh_keys, devbrain_user
 
-    invoker = plat.sudo_invoker()
+    invoker = sudo_invoker()
     if invoker is not None:
         # `sudo devboost brain`: the host step configures the admin's own account (the
         # Caddyfile, browser-view) and the default key is the admin's. As root both
@@ -338,7 +341,11 @@ def brain(
         carried = sorted(k for k in os.environ if k.startswith("DEVBOOST_"))
         argv = ["sudo", f"--user={invoker.pw_name}", "-H"]
         argv += [f"--preserve-env={','.join(carried)}"] if carried else []
-        os.execvp("sudo", [*argv, "--", *self_argv(), *sys.argv[1:]])
+        # sudo(8) sets these itself in what it starts ("SUDO_USER  Set to the login name
+        # of the user who invoked sudo": root, here), so they are dropped after it, by
+        # env(1) ("-u name ... remove it"): the admin's process is nobody's sudo run.
+        unset = [f for name in _SUDO_VARS for f in ("-u", name)]
+        os.execvp("sudo", [*argv, "--", "/usr/bin/env", *unset, *self_argv(), *sys.argv[1:]])
 
     # 1) host-level brain tools, for the admin running this (sudo where a step needs
     # root): mosh, caddy, crossarch-build.

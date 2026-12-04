@@ -12,6 +12,7 @@ from pathlib import Path
 from devboost.accounts.config import ManagedUser
 from devboost.accounts.form import merge_flags
 from devboost.cli import host
+from devboost.exec.invoker import sudo_invoker
 
 
 def default_ssh_keys(
@@ -24,7 +25,7 @@ def default_ssh_keys(
     Returns () when none are found, and when that admin is itself one of the *managed*
     accounts: root reads no key file out of a home such an account owns.
     """
-    invoker = host.sudo_invoker()
+    invoker = sudo_invoker()
     if invoker is not None and invoker.pw_name in managed:
         return ()
     ssh = (home if home is not None else host.admin_home()) / ".ssh"

@@ -141,6 +141,12 @@ def test_brain_under_sudo_starts_again_as_the_admin_who_ran_sudo(
     assert "--preserve-env=DEVBOOST_HERDR_TELEGRAM_TOKEN,DEVBOOST_USERS_PATH" in argv
     assert "t0ken" not in " ".join(argv)  # a value is never an argument
     assert argv[-3:] == ["brain", "--ram", "4G"]
+    # sudo sets SUDO_* itself, naming root as the invoker: the admin's process drops them.
+    after = argv[argv.index("--") + 1:]
+    assert after[:9] == [
+        "/usr/bin/env", "-u", "SUDO_USER", "-u", "SUDO_UID", "-u", "SUDO_GID",
+        "-u", "SUDO_COMMAND",
+    ]
     assert calls["run"] == [] and calls["save"] == []  # root did nothing itself
 
 
