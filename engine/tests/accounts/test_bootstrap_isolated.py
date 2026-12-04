@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import pwd
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from typing import Any, ClassVar
 
 import pytest
 
+import devboost
 from devboost.accounts import bootstrap
 from devboost.accounts import isolated as iso
 from devboost.accounts.config import AccountsError, ManagedUser
@@ -22,7 +24,7 @@ from devboost.accounts.isolated import Account
 from devboost.core import log
 from devboost.core import plan as plan_module
 from devboost.core.osinfo import OsInfo
-from devboost.exec.executor import Executor, FakeExecutor
+from devboost.exec.executor import Executor, FakeExecutor, Result
 from devboost.model import Ctx, Module
 
 # pytest's own helper threads make CPython warn on every fork here; the engine itself
@@ -129,6 +131,8 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     monkeypatch.setattr(iso, "become_account", _soft_drop)
     monkeypatch.setattr(iso, "_single_threaded", lambda: True)
+    monkeypatch.setattr(iso, "chain_problem", lambda path: None)  # tmp_path is not root's
+    monkeypatch.setattr(iso, "_SYSTEMD_RUNNING", tmp_path / "no-systemd")
     monkeypatch.setattr(iso, "bundle_paths", lambda root: [root / "profiles.toml"])
     monkeypatch.setattr(
         bootstrap, "load",
@@ -197,28 +201,92 @@ def test_a_failed_module_fails_the_bootstrap(home: Path, tmp_path: Path) -> None
         _go(tmp_path, bootstrap_profiles=("rooty",))
 
 
-def test_the_safety_net_runs_after_the_child_even_when_it_failed(
+def test_the_isolated_path_never_walks_the_accounts_home(
     home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    calls: list[dict[str, Any]] = []
+    """Nothing here writes in the home as root, so there is nothing to hand back, and a
+    walk would be root reading a tree the account controls."""
+    walked: list[Path] = []
 
-    def recorder(h: Path, *, uid: int, gid: int, since: float) -> list[Path]:
-        calls.append({"home": h, "uid": uid, "gid": gid, "pid": os.getpid()})
+    def walk(h: Path, **kw: Any) -> list[Path]:
+        walked.append(h)
         return []
 
-    monkeypatch.setattr(bootstrap, "reclaim_home", recorder)
+    monkeypatch.setattr(bootstrap, "reclaim_home", walk)
+    _go(tmp_path)
     with pytest.raises(AccountsError):
         _go(tmp_path, bootstrap_profiles=("rooty",))
-    assert calls == [{"home": home, "uid": home.stat().st_uid, "gid": 4343, "pid": os.getpid()}]
+    assert walked == []
 
 
-def test_an_isolated_bootstrap_needs_root(
+class Interactive(FakeExecutor):
+    """Records which calls asked for the terminal."""
+
+    def __init__(self, **kw: Any) -> None:
+        super().__init__(**kw)
+        self.interactive: list[bool] = []
+
+    def run(self, argv: Any, **kw: Any) -> Result:
+        self.interactive.append(bool(kw.get("interactive")))
+        return super().run(argv, **kw)
+
+
+def test_a_process_that_is_not_root_hands_the_step_to_root(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`devboost brain` runs as the admin: one root command does the account's part."""
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setenv("DEVBOOST_SECRETS_KEY", "/root/age.key")  # declared by no module here
+    ex = Interactive()
+    _go(tmp_path, ex)
+    assert ex.calls == [[
+        "sudo", "--", sys.executable, "-m", "devboost.cli.app",
+        "accounts", "bootstrap", "dev", "--root", str(tmp_path),
+    ]]
+    assert ex.interactive == [True]  # in the foreground: sudo may ask for the password
+    assert not (home / ".config").exists() and HOOKS == []  # nothing ran in this process
+
+
+def test_a_failed_hand_over_is_an_error(
     home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    with pytest.raises(AccountsError, match="status 1"):
+        _go(tmp_path, FakeExecutor(scripts={"sudo": Result(1)}))
+
+
+def test_the_process_root_was_handed_never_hands_over_again(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    ex = FakeExecutor()
     with pytest.raises(AccountsError, match="as root"):
-        _go(tmp_path)
-    assert not (home / ".config").exists() and HOOKS == []  # nothing ran, in-process or not
+        bootstrap.bootstrap_user(
+            Ctx(os=FEDORA, ex=ex), _user(), root=tmp_path, isolated=True, handed_over=True
+        )
+    assert ex.calls == []
+
+
+def test_a_frozen_binary_outside_the_stage_dir_is_staged_and_run_from_there(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The binary get.sh installs is in the admin's home, which the account cannot
+    read: root copies it to a root-owned place and the bootstrap runs from the copy."""
+    binary = tmp_path / "admin-home" / "devboost"
+    binary.parent.mkdir()
+    binary.write_bytes(b"ELF")
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "_MEI1"), raising=False)
+    monkeypatch.setattr(sys, "executable", str(binary))
+    monkeypatch.setattr(iso, "STAGE_DIR", tmp_path / "stage")
+    ex = Interactive(scripts={"cmp": Result(1)})
+    _go(tmp_path, ex)
+    staged = str(tmp_path / "stage" / f"devboost-{devboost.__version__}")
+    assert ex.calls[-1] == [staged, "accounts", "bootstrap", "dev", "--root", str(tmp_path)]
+    assert ex.interactive[-1] is True
+    assert ["install", "-m", "0755", "-o", "root", "-g", "root", str(binary), f"{staged}.new"] \
+        in ex.calls
+    assert ["mv", "-f", f"{staged}.new", staged] in ex.calls
+    assert HOOKS == []  # the copy does the work, not this process
 
 
 def test_an_unreadable_bundle_stops_before_any_change(
@@ -317,5 +385,5 @@ def test_the_isolated_path_does_not_warn(
     warned: list[str] = []
     monkeypatch.setattr(log, "warn", warned.append)
     _go(tmp_path)
-    assert warned == []
+    assert not [w for w in warned if "trusted" in w]  # (no systemd here: that is said)
 

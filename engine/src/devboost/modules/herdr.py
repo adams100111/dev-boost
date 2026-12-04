@@ -118,6 +118,8 @@ class HerdrPlugins(Module):
     requires = (Herdr, XcodeClt)
     after = (PassStore,)
     profiles = ("cli", "optional-agents", "brain-tools")
+    # The Telegram notify plugin's settings, when `pass` does not hold them (_telegram).
+    env_names = ("DEVBOOST_HERDR_TELEGRAM_TOKEN", "DEVBOOST_HERDR_TELEGRAM_CHAT_ID")
     portable: ClassVar[bool] = True  # only calls the herdr CLI
 
     def verify(self, ctx: Ctx) -> bool:

@@ -15,6 +15,17 @@ def resource_root() -> Path:
     return Path(__file__).resolve().parents[4]
 
 
+def self_argv() -> list[str]:
+    """The argv prefix that starts this same devboost again (a re-run as another user).
+
+    Frozen: the binary itself. From source: this interpreter and the CLI module, since
+    the console script may not be on the other user's PATH.
+    """
+    if getattr(sys, "_MEIPASS", None) is not None:
+        return [sys.executable]
+    return [sys.executable, "-m", "devboost.cli.app"]
+
+
 def resource_path(*parts: str) -> Path:
     return resource_root().joinpath(*parts)
 

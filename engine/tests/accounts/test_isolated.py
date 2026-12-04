@@ -170,6 +170,8 @@ def test_lookup_takes_a_home_the_account_owns(
         pytest.skip("run as root: there is no non-root owner to look up")
     pw = _pw(pw_uid=tmp_path.stat().st_uid, pw_dir=str(tmp_path))
     monkeypatch.setattr(pwd, "getpwnam", lambda name: pw)
+    # tmp_path is not under root's directories; that rule has its own tests.
+    monkeypatch.setattr(iso, "chain_problem", lambda path: None)
     assert iso.lookup("dev").home == str(tmp_path)
 
 
@@ -203,9 +205,8 @@ def test_account_env_is_built_from_the_passwd_entry_not_inherited() -> None:
         "LANG": "C.UTF-8",
         "DEVBOOST_NONINTERACTIVE": "1",
         "https_proxy": "http://proxy:3128",
-        "DEVBOOST_HERDR_TELEGRAM_TOKEN": "t",
         "TERM": "xterm",
-    }
+    }  # and no DEVBOOST_HERDR_TELEGRAM_TOKEN: no module of this plan declared it
 
 
 def test_account_env_keeps_the_callers_language() -> None:

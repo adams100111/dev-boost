@@ -21,6 +21,10 @@ class Ctx:
     ex: Executor
     force: bool = False
     dry_run: bool = False
+    #: True while the modules run for a managed account (``accounts/bootstrap.py``), not
+    #: for the person at the keyboard: what the account's own programs print is then
+    #: untrusted, and nothing of the account's goes into a system-wide file.
+    account_bootstrap: bool = False
     #: True on a macOS run whose session holds no sudo timestamp (the password was not
     #: asked for, or was not given). A ``needs_sudo_on_macos`` module whose sudo step is
     #: still pending is then reported ``blocked`` and never attempted (runner._run_one).
@@ -93,6 +97,11 @@ class Module:
     #: approval).
     after: ClassVar[tuple[type[Module], ...]] = ()
     profiles: ClassVar[tuple[str, ...]] = ()
+    #: Environment variables this module reads when it installs. An isolated account
+    #: bootstrap builds the account's environment from scratch and carries, from the
+    #: admin's, only the names declared by the modules of its own plan: a module that
+    #: reads a variable not listed here does not see it there.
+    env_names: ClassVar[tuple[str, ...]] = ()
     self_updating: ClassVar[bool] = False
     families: ClassVar[tuple[str, ...]] = ()
     #: Distro ids / families whose base platform ALREADY provides this concern, so

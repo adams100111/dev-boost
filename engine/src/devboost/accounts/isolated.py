@@ -13,8 +13,16 @@ What the kernel then refuses the account, it refuses the modules.
 The root parent trusts one thing from the child: its exit status. The child's output is
 text from an untrusted process: it is relayed line by line through ``log.printable``,
 capped in line length and line count. The child is in a session of its own without a
-terminal, its stdin is ``/dev/null``, and a child that outlives the timeout is killed
-with its whole process group.
+terminal, its stdin is ``/dev/null``, and it cannot gain privileges through a
+set-user-ID program (``no_new_privs``).
+
+On a systemd host the child is first placed in a transient scope of the account's own
+slice (``SliceScope``): the account's caps bind the whole bootstrap, and when the phase
+ends, times out or is interrupted the scope is killed as a cgroup, which also reaches a
+process that made a session of its own. Without systemd only the process group is.
+
+A frozen binary is run from a root-owned copy in ``STAGE_DIR`` (``stage_binary``): the
+one ``get.sh`` installs lives in the admin's home, which the account cannot read.
 
 Linux only in practice (``accounts``/``brain`` are in ``cli/host.LINUX_ONLY``).
 """
@@ -32,19 +40,22 @@ import sys
 import sysconfig
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import devboost
 from devboost.accounts.config import AccountsError
 from devboost.core import log
 from devboost.core.settings import settings
-from devboost.exec.executor import SYSTEM_PATH
+from devboost.exec.executor import SYSTEM_PATH, Executor
 
-#: Seconds the account's whole module phase may take before it is killed. Generous: a
-#: first bootstrap downloads toolchains on whatever link the machine has.
-PHASE_TIMEOUT = 2 * 60 * 60.0
+#: Seconds the account's whole module phase may take before it is killed: enough for a
+#: first bootstrap to download its toolchains on a slow link, short enough that a phase
+#: the account stalls does not hold root's run for hours. ``DEVBOOST_BOOTSTRAP_TIMEOUT``
+#: (seconds) overrides it (``phase_timeout``).
+PHASE_TIMEOUT = 30 * 60.0
 #: Seconds the readability probe may take: it only calls ``access`` on a few paths.
 _PROBE_TIMEOUT = 60.0
 
@@ -73,12 +84,33 @@ _CARRIED = frozenset({
     "http_proxy", "https_proxy", "no_proxy", "all_proxy",
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE",
-    # dev-boost's own switches that a module of the isolated profiles reads when it runs
-    # (herdr-plugins, docs/remote-fleet.md). A new one is added here by name.
-    "DEVBOOST_HERDR_TELEGRAM_TOKEN", "DEVBOOST_HERDR_TELEGRAM_CHAT_ID",
 })
-#: prctl(2) option, from <linux/prctl.h>.
+#: prctl(2) options, from <linux/prctl.h>.
 _PR_SET_DUMPABLE = 4
+_PR_SET_NO_NEW_PRIVS = 38
+
+#: Where root keeps the copy of the frozen binary that account bootstraps run from.
+#: Under ``/opt``, not ``/usr/local``: Debian makes ``/usr/local`` writable by the
+#: ``staff`` group. Created root:root 0755 by ``stage_binary``.
+STAGE_DIR = Path("/opt/devboost")
+#: systemd's own test for "this system runs systemd" (sd_booted(3)).
+_SYSTEMD_RUNNING = Path("/run/systemd/system")
+
+
+def phase_timeout() -> float:
+    """Seconds the module phase may take: ``DEVBOOST_BOOTSTRAP_TIMEOUT`` or the default."""
+    raw = settings.bootstrap_timeout
+    if raw is None:
+        return PHASE_TIMEOUT
+    try:
+        seconds = float(raw)
+    except ValueError:
+        seconds = 0.0
+    if not 0 < seconds < float("inf"):
+        raise AccountsError(
+            f"DEVBOOST_BOOTSTRAP_TIMEOUT={raw!r} is not a number of seconds above 0"
+        )
+    return seconds
 
 
 @dataclass(frozen=True)
@@ -94,6 +126,48 @@ class Account:
 
 #: The child-side drop: (account, the environment to install).
 Drop = Callable[[Account, dict[str, str]], None]
+
+
+def chain_problem(
+    path: str,
+    *,
+    lstat: Callable[[str], os.stat_result] = os.lstat,
+    readlink: Callable[[str], str] = os.readlink,
+) -> str | None:
+    """Why the directory *path* is not reached through root's directories only, or None.
+
+    Walked from ``/`` one name at a time, as the kernel resolves it. Every directory on
+    the way must belong to root and be writable by nobody else, and every link on the
+    way must be root's (its target is then walked the same way). Otherwise somebody
+    other than root can put another directory under one of the names.
+    """
+    todo = [part for part in path.split("/") if part]
+    here, hops = "/", 0
+    while True:
+        try:
+            st = lstat(here)
+        except OSError as exc:
+            return f"{here} cannot be read ({exc.strerror})"
+        if st.st_uid != 0:
+            return f"{here} does not belong to root"
+        if stat.S_ISLNK(st.st_mode):
+            hops += 1
+            if hops > 40:
+                return f"{path} goes through too many links"
+            target = readlink(here)
+            todo = [part for part in target.split("/") if part] + todo
+            here = "/" if target.startswith("/") else os.path.dirname(here)
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            return f"{here} is not a directory"
+        if st.st_mode & 0o022:
+            return f"{here} is writable by others than root"
+        while todo and todo[0] in (".", ".."):
+            if todo.pop(0) == "..":
+                here = os.path.dirname(here)
+        if not todo:
+            return None
+        here = os.path.join(here, todo.pop(0))
 
 
 def lookup(name: str) -> Account:
@@ -116,17 +190,35 @@ def lookup(name: str) -> Account:
             f"{name}: its passwd home {acct.home!r} is not a directory that {name} owns — "
             "an account is bootstrapped only into a home of its own"
         )
+    # And nobody but root decides which directory that name is.
+    problem = chain_problem(os.path.dirname(acct.home))
+    if problem is not None:
+        raise AccountsError(
+            f"{name}: its passwd home {acct.home!r} is not under directories only root "
+            f"controls — {problem}"
+        )
     return acct
 
 
-def account_env(acct: Account, inherited: Mapping[str, str]) -> dict[str, str]:
+def carried_names(declared: Iterable[str] = ()) -> frozenset[str]:
+    """The variable names an account's process may take from root's environment:
+    ``_CARRIED`` plus what the modules of this bootstrap's plan declare."""
+    return _CARRIED | frozenset(declared)
+
+
+def account_env(
+    acct: Account, inherited: Mapping[str, str], declared: Iterable[str] = ()
+) -> dict[str, str]:
     """The whole environment of the child, built from scratch.
 
     The account's identity comes from its passwd entry; PATH is its user tool dirs (where
     the bootstrap installs) and then the system's. From *inherited* (root's environment)
-    only the names in ``_CARRIED`` pass.
+    only the names in ``_CARRIED`` pass, and the names in *declared*: what the modules
+    of this bootstrap's own plan say they read (``Module.env_names``). A variable one
+    profile needs (a token) therefore never reaches an account of another profile.
     """
-    env = {k: v for k, v in inherited.items() if k in _CARRIED}
+    carried = carried_names(declared)
+    env = {k: v for k, v in inherited.items() if k in carried}
     env.setdefault("LANG", "C.UTF-8")
     env.update(
         HOME=acct.home,
@@ -156,12 +248,33 @@ def _no_dump() -> None:
         raise OSError(err, f"prctl(PR_SET_DUMPABLE, 0): {os.strerror(err)}")
 
 
+def _no_new_privs() -> None:
+    """Set ``no_new_privs`` (Linux): no program this process starts can gain privileges.
+
+    PR_SET_NO_NEW_PRIVS(2const): "With no_new_privs set to 1, execve(2) promises not to
+    grant privileges to do anything that could not have been done without the execve(2)
+    call (for example, rendering the set-user-ID and set-group-ID mode bits, and file
+    capabilities non-functional). Once set, the no_new_privs attribute cannot be unset.
+    The setting of this attribute is inherited by children created by fork(2) and
+    clone(2), and preserved across execve(2)." So a bootstrap cannot reach root through
+    ``sudo``, ``su`` or any other set-user-ID program, whatever sudo rights the account
+    has. Nothing in the runner or brain-tools profiles runs such a program.
+    """
+    if sys.platform != "linux":
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"prctl(PR_SET_NO_NEW_PRIVS, 1): {os.strerror(err)}")
+
+
 def become_account(
     acct: Account,
     env: dict[str, str],
     *,
     osm: Any = os,
     no_dump: Callable[[], None] = _no_dump,
+    no_new_privs: Callable[[], None] = _no_new_privs,
 ) -> None:
     """Turn this process into *acct*, irreversibly. Raises on the first step that fails.
 
@@ -194,6 +307,7 @@ def become_account(
         except OSError:
             continue
         raise RuntimeError(f"the process could regain root after the drop to {acct.name}")
+    no_new_privs()
     no_dump()
     osm.environ.clear()
     osm.environ.update(env)
@@ -207,12 +321,15 @@ def _single_threaded() -> bool:
 
 
 def _in_child(acct: Account, env: dict[str, str], drop: Drop, work: Callable[[], int],
-              read_end: int, write_end: int) -> None:
+              read_end: int, write_end: int, go_read: int, go_write: int) -> None:
     """The child's whole life. Never returns: every path ends in ``os._exit``."""
     code = EXIT_SETUP
     try:
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(signum, signal.SIG_DFL)  # not the parent's clean-up handlers
         os.setsid()  # no controlling terminal; one group the parent can kill
         os.close(read_end)
+        os.close(go_write)
         devnull = os.open(os.devnull, os.O_RDONLY)
         os.dup2(devnull, 0)
         os.dup2(write_end, 1)
@@ -225,6 +342,11 @@ def _in_child(acct: Account, env: dict[str, str], drop: Drop, work: Callable[[],
         sys.stdout = os.fdopen(1, "w", buffering=1, errors="replace", closefd=False)
         sys.stderr = os.fdopen(2, "w", buffering=1, errors="replace", closefd=False)
         log.use_stream(sys.stderr)
+        # Wait until the parent has placed this process (the account's slice). End of
+        # file instead means the parent is gone or gave up: nothing runs.
+        if os.read(go_read, 1) != b"1":
+            raise RuntimeError("the parent did not release the bootstrap")
+        os.close(go_read)
         drop(acct, env)
         code = EXIT_FAILED
         code = int(work())
@@ -244,6 +366,104 @@ def _kill_group(pid: int) -> None:
     for send in (os.killpg, os.kill):
         with contextlib.suppress(ProcessLookupError, PermissionError):
             send(pid, signal.SIGKILL)
+
+
+def _cgroup_of(pid: int) -> str:
+    """The cgroup membership of *pid* as the kernel reports it, empty when unreadable."""
+    try:
+        return Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+class SliceScope:
+    """A transient systemd scope in the account's own slice, for one bootstrap.
+
+    The child is adopted into it before it becomes the account, so the caps on
+    ``user-<uid>.slice`` bind everything the bootstrap starts, and ``kill`` signals the
+    whole cgroup: a process that made its own session or process group is still in it.
+
+    Made with ``StartTransientUnit`` and the ``PIDs`` property (systemd's
+    CONTROL_GROUP_INTERFACE: "``PIDs`` for scope units ... is used for construction of
+    the scope only and specifies the initial PIDs to add to the scope object"), the
+    documented way to put an existing process in a scope. ``systemd-run --scope`` can
+    only place itself and the command it then executes, which a forked Python child is
+    not; writing the pid into the slice's ``cgroup.procs`` would be a second writer in a
+    cgroup tree systemd owns, and the slice has child cgroups, where cgroup v2 allows no
+    processes. The start is a queued job, so the move is confirmed from
+    ``/proc/<pid>/cgroup`` (root's own view; the child is still root then).
+    """
+
+    def __init__(
+        self,
+        ex: Executor,
+        acct: Account,
+        *,
+        cgroup_of: Callable[[int], str] = _cgroup_of,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._ex = ex
+        self._cgroup_of = cgroup_of
+        self._sleep = sleep
+        self.slice = f"user-{acct.uid}.slice"
+        self.unit = f"devboost-bootstrap-{acct.uid}-{os.getpid()}.scope"
+
+    def adopt(self, pid: int) -> None:
+        """Move *pid* into the scope, or raise ``AccountsError``: a bootstrap that
+        could not be confined does not run."""
+        res = self._ex.run(
+            ["busctl", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+             "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))",
+             self.unit, "fail", "2", "PIDs", "au", "1", str(pid), "Slice", "s", self.slice,
+             "0"],
+            sudo=True,
+        )
+        if res.ok:
+            for _ in range(50):
+                if any(
+                    line.rstrip().endswith(f"/{self.slice}/{self.unit}")
+                    for line in self._cgroup_of(pid).splitlines()
+                ):
+                    return
+                self._sleep(0.1)
+        said = log.printable(res.stderr.strip(), limit=300, one_line=True)
+        raise AccountsError(
+            f"could not place the bootstrap in {self.slice} (busctl exit {res.code}) "
+            f"{said}".rstrip()
+        )
+
+    def kill(self) -> None:
+        """SIGKILL every process left in the scope (systemctl kill signals the whole
+        unit unless ``--kill-whom`` narrows it). A scope that is already gone is fine."""
+        self._ex.run(["systemctl", "kill", "--signal=SIGKILL", self.unit], sudo=True)
+
+
+def slice_scope(ex: Executor, acct: Account) -> SliceScope | None:
+    """The scope for *acct*'s bootstrap; None, with a warning, on a host without systemd
+    (no slice exists there: caps do not apply and only the process group is killed)."""
+    if not _SYSTEMD_RUNNING.is_dir():
+        log.warn(
+            f"{acct.name}: this host does not run systemd — the bootstrap is not held "
+            "by the account's caps, and only its process group is killed when it ends"
+        )
+        return None
+    return SliceScope(ex, acct)
+
+
+@contextlib.contextmanager
+def _stop_on_signals() -> Iterator[None]:
+    """SIGTERM and SIGHUP end the parent the way Ctrl-C does: as an exception, so the
+    ``finally`` blocks kill and reap the child before the process exits."""
+
+    def stop(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    old = {s: signal.signal(s, stop) for s in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        yield
+    finally:
+        for signum, handler in old.items():
+            signal.signal(signum, handler)
 
 
 class _Relay:
@@ -333,6 +553,7 @@ def run_as_account(
     drop: Drop | None = None,
     timeout: float = PHASE_TIMEOUT,
     relay: Callable[[str], None] | None = None,
+    scope: SliceScope | None = None,
 ) -> int:
     """Fork; in the child become *acct* (``drop``) and run *work*; return its exit status.
 
@@ -343,7 +564,11 @@ def run_as_account(
 
     *drop* defaults to ``become_account``; a test passes one that changes no privilege.
     *relay* receives each cleaned line of the child's output (default: the log, prefixed
-    with the account's name).
+    with the account's name). *scope* confines the child before it starts (it waits for
+    that) and is killed when the phase is over, however it ended.
+
+    The parent may be interrupted (Ctrl-C) or stopped (SIGTERM, SIGHUP): the child's
+    process group and scope are killed and the child is reaped before the parent exits.
     """
     if not _single_threaded():
         names = ", ".join(t.name for t in threading.enumerate())
@@ -357,14 +582,36 @@ def run_as_account(
     sys.stdout.flush()
     sys.stderr.flush()
     read_end, write_end = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        _in_child(acct, env, do_drop, work, read_end, write_end)
-    os.close(write_end)
-    try:
-        code = _supervise(pid, read_end, timeout, _Relay(relay))
-    finally:
-        os.close(read_end)
+    go_read, go_write = os.pipe()
+    with _stop_on_signals():
+        pid = os.fork()
+        if pid == 0:
+            # Nothing may unwind out of this branch: it would be the parent's code,
+            # running as root in the child. _in_child ends in os._exit itself; this
+            # guard covers an interrupt before it gets there.
+            try:
+                _in_child(acct, env, do_drop, work, read_end, write_end, go_read, go_write)
+            finally:
+                os._exit(EXIT_SETUP)
+        os.close(write_end)
+        os.close(go_read)
+        try:
+            try:
+                if scope is not None:
+                    scope.adopt(pid)
+                os.write(go_write, b"1")
+            except BaseException:
+                _kill_group(pid)
+                with contextlib.suppress(ChildProcessError):
+                    os.waitpid(pid, 0)
+                raise
+            finally:
+                os.close(go_write)
+            code = _supervise(pid, read_end, timeout, _Relay(relay))
+        finally:
+            os.close(read_end)
+            if scope is not None:
+                scope.kill()
     if code is None:
         raise AccountsError(
             f"{acct.name}: its part ran longer than {timeout:.0f}s and was killed"
@@ -426,13 +673,69 @@ def bundle_paths(root: Path) -> list[Path]:
     return list(dict.fromkeys(paths))
 
 
-def _fix_hint(path: Path) -> str:
-    if getattr(sys, "_MEIPASS", None) is not None and path == Path(sys.executable).resolve():
-        return (
-            "Put a copy of the binary where every account can read it and run that copy: "
-            f"`sudo install -D -m 0755 {path} /opt/devboost/devboost`, then "
-            "`sudo /opt/devboost/devboost …`"
+def staged_binary(version: str | None = None) -> Path:
+    """Where the staged copy of this release's binary lives."""
+    return STAGE_DIR / f"devboost-{version or devboost.__version__}"
+
+
+def runs_staged() -> bool:
+    """Is this process the frozen binary, started from ``STAGE_DIR``?"""
+    return (
+        getattr(sys, "_MEIPASS", None) is not None
+        and Path(sys.executable).resolve().parent == STAGE_DIR.resolve()
+    )
+
+
+def stage_binary(ex: Executor, source: Path | None = None) -> Path:
+    """Put a root-owned, world-readable copy of the frozen binary in ``STAGE_DIR``.
+
+    Every step is a root-run command (``sudo=True`` on *ex*). The directory is made
+    and reset to root:root 0755 each time; the copy is written under another name in
+    it and renamed over the final one, so a reader never sees half a file; a copy that
+    is already identical is reused; copies of other versions are removed. Returns the
+    path to run. Raises ``AccountsError`` when a step fails.
+    """
+    src = str(source if source is not None else Path(sys.executable).resolve())
+    dest = staged_binary()
+    new = f"{dest}.new"
+
+    def root(*argv: str) -> bool:
+        return ex.run(list(argv), sudo=True).ok
+
+    ok = (
+        root("install", "-d", "-m", "0755", "-o", "root", "-g", "root", str(STAGE_DIR))
+        and root("chown", "root:root", str(STAGE_DIR))
+        and root("chmod", "0755", str(STAGE_DIR))
+    )
+    if ok and not root("cmp", "-s", src, str(dest)):
+        ok = (
+            root("install", "-m", "0755", "-o", "root", "-g", "root", src, new)
+            and root("mv", "-f", new, str(dest))
         )
+    if not ok:
+        raise AccountsError(
+            f"could not put a copy of {src} in {STAGE_DIR} for the account to run from"
+        )
+    root(
+        "find", str(STAGE_DIR), "-maxdepth", "1", "-type", "f", "-name", "devboost-*",
+        "!", "-name", dest.name, "-delete",
+    )
+    return dest
+
+
+def require_rooted(path: Path) -> None:
+    """Raise unless *path* is a root-owned file nobody else can write, in directories
+    only root controls: no account may be able to replace what a bootstrap runs."""
+    problem = chain_problem(str(path.parent))
+    if problem is None:
+        st = os.lstat(path)
+        if st.st_uid != 0 or not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022:
+            problem = f"{path} is not a root-owned file that only root can write"
+    if problem is not None:
+        raise AccountsError(f"refusing to run an account bootstrap from {path} — {problem}")
+
+
+def _fix_hint(path: Path) -> str:
     return (
         "Keep dev-boost where every account can read it (a checkout under /opt, not in a "
         f"private home), or open it: `chmod -R o+rX {path}` and `chmod o+x` on each "

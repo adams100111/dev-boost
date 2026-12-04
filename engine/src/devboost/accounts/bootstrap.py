@@ -13,6 +13,7 @@ import math
 import os
 import pwd
 import stat
+import sys
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -27,8 +28,15 @@ from devboost.core.plan import PlannedModule, build_plan
 from devboost.core.profiles import expand, load_profiles
 from devboost.core.registry import load, validate_profiles
 from devboost.core.runner import RunResult, module_ctx, run_plan
-from devboost.exec.executor import AccountExecutor, DemotingExecutor, RootExecutor
+from devboost.core.settings import settings
+from devboost.exec.executor import (
+    AccountExecutor,
+    DemotingExecutor,
+    RootExecutor,
+    system_scoped,
+)
 from devboost.exec.primitives import pkg
+from devboost.exec.resources import self_argv
 from devboost.model import Ctx, Module
 
 #: One ``os.fwalk`` yield: (dirpath, dirnames, filenames, an open fd for dirpath).
@@ -51,9 +59,10 @@ PROTECTED_HARDLINKS = Path("/proc/sys/fs/protected_hardlinks")
 _WARN_LIMIT = 10
 
 
-def _plan(
+def plan_profiles(
     tokens: list[str], root: Path, os_info: OsInfo, *, gpu_inject: bool = True
 ) -> tuple[dict[str, type[Module]], list[PlannedModule]]:
+    """The registry and the plan for *tokens* on this OS, from root-owned inputs only."""
     modules = load()
     profiles = load_profiles(root / "profiles.toml")
     validate_profiles(modules, set(profiles))
@@ -61,11 +70,51 @@ def _plan(
     return modules, build_plan(order, modules, os_info, gpu_inject=gpu_inject)
 
 
+def isolated_plan(
+    tokens: list[str], root: Path, os_info: OsInfo
+) -> tuple[dict[str, type[Module]], list[PlannedModule]]:
+    """The plan of an isolated account bootstrap: no GPU module is ever added to it.
+    The one builder for the bootstrap itself and for every preview of it (--dry-run)."""
+    return plan_profiles(tokens, root, os_info, gpu_inject=False)
+
+
 def _run_profiles(
     ctx: Ctx, tokens: list[str], root: Path, *, gpu_inject: bool = True
 ) -> list[RunResult]:
-    modules, plan = _plan(tokens, root, ctx.os, gpu_inject=gpu_inject)
+    modules, plan = plan_profiles(tokens, root, ctx.os, gpu_inject=gpu_inject)
     return run_plan(plan, modules, ctx)
+
+
+def _hand_to_root(ctx: Ctx, user: ManagedUser, root: Path, declared: frozenset[str]) -> None:
+    """Run this account's isolated bootstrap in a root process that can do it.
+
+    Two cases end here: this process is not root (`devboost brain` runs as the admin
+    and asks for sudo itself), or it is the frozen binary from somebody's home, which
+    the account cannot read and so cannot run from. Either way root gets one command,
+    in the foreground with the terminal: `accounts bootstrap <name>`, from the staged
+    root-owned copy when frozen. Its exit status is all that comes back.
+
+    Under sudo the variables the account's process may take travel by name
+    (``--preserve-env``), their values in sudo's environment and never in an argument.
+    """
+    am_root = os.geteuid() == 0
+    ex = RootExecutor(ctx.ex) if am_root else system_scoped(ctx.ex)
+    frozen = getattr(sys, "_MEIPASS", None) is not None
+    argv = [str(iso.stage_binary(ex))] if frozen else self_argv()
+    argv += ["accounts", "bootstrap", user.name]
+    if root != settings.root:
+        argv += ["--root", str(root)]
+    argv += ["--force"] if ctx.force else []
+    argv += ["--dry-run"] if ctx.dry_run else []
+    if not am_root:
+        names = sorted(n for n in (*declared, "DEVBOOST_BOOTSTRAP_TIMEOUT") if n in os.environ)
+        argv = ["sudo", *([f"--preserve-env={','.join(names)}"] if names else []), "--", *argv]
+    res = ex.run(argv, interactive=True)
+    if not res.ok:
+        raise AccountsError(
+            f"{user.name}: its bootstrap did not finish (status {res.code}) — see the "
+            "lines above"
+        )
 
 
 def _fwalk_nofollow(home: Path) -> Iterator[FwalkEntry]:
@@ -197,7 +246,7 @@ def reclaim_home(
     """Give (uid, gid) back every root-owned path under *home* touched since *since*.
 
     The root path of an ``accounts`` run writes plenty of user config in-process —
-    ``jsonc_merge_deep``, ``_atomic_write``, ``_zed.seed_files``, the ``fs.write`` helpers,
+    ``jsonc_merge_deep``, ``atomic_write``, ``_zed.seed_files``, the ``fs.write`` helpers,
     the ``shell.py`` rc writers — and ``DemotingExecutor`` only demotes *shelled-out*
     commands, so those files land root-owned. One post-pass fixes all of them at once.
 
@@ -309,36 +358,43 @@ def reclaim_home(
     return sorted(reclaimed)
 
 
-def _reclaim(home: str, uid: int, gid: int, since: float) -> None:
-    """The reclaim pass, contained: whatever it raises never masks the run's own error."""
-    try:
-        done = reclaim_home(Path(home), uid=uid, gid=gid, since=since)
-        if done:
-            log.info(f"accounts: reclaimed {len(done)} root-owned path(s) in {home}")
-    except Exception as exc:  # never mask the run's own error
-        log.warn(f"accounts: could not reclaim root-owned files in {home} — {exc}")
-
-
-def _bootstrap_isolated(ctx: Ctx, user: ManagedUser, root: Path) -> None:
+def _bootstrap_isolated(
+    ctx: Ctx, user: ManagedUser, root: Path, *, handed_over: bool = False
+) -> None:
     """Root's part here, then the module phase in a child that has become the account.
 
     This process keeps its own HOME and environment throughout, builds its plan from
     root-owned inputs only (the registry, ``profiles.toml`` under *root*, the OS), and
     reads nothing from the account's home. From the child it takes the exit status.
+
+    A process that cannot do that itself (not root, or a frozen binary outside
+    ``STAGE_DIR``) hands the whole step to one that can (``_hand_to_root``);
+    *handed_over* marks that process, which must never hand over again.
     """
-    if os.geteuid() != 0:
-        raise AccountsError(
-            f"{user.name}: its bootstrap drops from root to the account, so it must run "
-            "as root — re-run this command with sudo"
-        )
-    acct = iso.lookup(user.name)
-    env = iso.account_env(acct, os.environ)
     tokens = list(user.bootstrap_profiles)
+    modules, plan = isolated_plan(tokens, root, ctx.os)
+    # What the account's process may take from the admin's environment: only what the
+    # modules of this very plan declare.
+    declared = frozenset(
+        name for pm in plan if pm.skip_reason is None for name in modules[pm.name].env_names
+    )
+    frozen = getattr(sys, "_MEIPASS", None) is not None
+    if os.geteuid() != 0 or (frozen and not iso.runs_staged()):
+        if handed_over:
+            raise AccountsError(
+                f"{user.name}: its bootstrap must run as root"
+                + (f", from the copy in {iso.STAGE_DIR}" if frozen else "")
+            )
+        _hand_to_root(ctx, user, root, declared)
+        return
+    if frozen:
+        iso.require_rooted(Path(sys.executable).resolve())
+    acct = iso.lookup(user.name)
+    env = iso.account_env(acct, os.environ, declared)
     iso.open_unpack_dir()
     iso.require_readable(acct, iso.bundle_paths(root), env=env)
 
     host = Ctx(os=ctx.os, ex=RootExecutor(ctx.ex), force=ctx.force, dry_run=ctx.dry_run)
-    modules, plan = _plan(tokens, root, ctx.os, gpu_inject=False)
     if not ctx.dry_run:
         pkg.refresh_index_once(host)  # as the install command does before its plan
         for pm in plan:
@@ -352,20 +408,23 @@ def _bootstrap_isolated(ctx: Ctx, user: ManagedUser, root: Path) -> None:
                     f"account — {exc}"
                 ) from exc
 
-    child = Ctx(os=ctx.os, ex=AccountExecutor(), force=ctx.force, dry_run=ctx.dry_run)
+    child = Ctx(
+        os=ctx.os, ex=AccountExecutor(), force=ctx.force, dry_run=ctx.dry_run,
+        account_bootstrap=True,
+    )
 
     def module_phase() -> int:
-        results = _run_profiles(child, tokens, root, gpu_inject=False)
+        results = run_plan(plan, modules, child)
         return 1 if any(r.status == "fail" for r in results) else 0
 
-    since = math.floor(time.time())
-    try:
-        code = iso.run_as_account(acct, module_phase, env=env)
-    finally:
-        # A safety net only: the child cannot create a root-owned file. Should a host
-        # step ever leave one in the home, it is handed back as before.
-        if not ctx.dry_run:
-            _reclaim(acct.home, acct.uid, acct.gid, since)
+    # No reclaim walk afterwards: nothing in this path writes in the home as root. The
+    # modules run as the account, the key write runs as the account, and a host_setup
+    # hook works with root-owned files only. A walk would be root reading a tree the
+    # account controls, to chown files that cannot exist.
+    code = iso.run_as_account(
+        acct, module_phase, env=env, timeout=iso.phase_timeout(),
+        scope=iso.slice_scope(host.ex, acct),
+    )
     if code == iso.EXIT_SETUP:
         raise AccountsError(
             f"{user.name}: could not become the account — none of its modules ran"
@@ -380,7 +439,8 @@ def _bootstrap_isolated(ctx: Ctx, user: ManagedUser, root: Path) -> None:
 
 
 def bootstrap_user(
-    ctx: Ctx, user: ManagedUser, *, root: Path, isolated: bool = False
+    ctx: Ctx, user: ManagedUser, *, root: Path, isolated: bool = False,
+    handed_over: bool = False,
 ) -> None:
     """Install user.bootstrap_profiles for *user*.
 
@@ -393,7 +453,7 @@ def bootstrap_user(
     trusts that home, and says so.
     """
     if isolated:
-        _bootstrap_isolated(ctx, user, root)
+        _bootstrap_isolated(ctx, user, root, handed_over=handed_over)
         return
     log.warn(
         f"accounts: bootstrapping {user.name} inside root's process — {user.name}'s home "
@@ -411,6 +471,7 @@ def bootstrap_user(
             ex=DemotingExecutor(ctx.ex, user.name),
             force=ctx.force,
             dry_run=ctx.dry_run,
+            account_bootstrap=True,
         )
         if not ctx.dry_run:
             # As the install command does before its plan: a module that asks the package
