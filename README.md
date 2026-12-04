@@ -99,9 +99,9 @@ enrollment on NVIDIA when Secure Boot is on.
 | `apps` | `obsidian`, `bruno`, `bitwarden`, `flameshot`, `localsend`, `vlc`, `gearlever`, `obsidian-sync` |
 | `base` | `xcode-clt`, `homebrew`, `rosetta`, `secrets`, `ssh-setup`, `rpmfusion`, `dnf-tune`, `fedora-third-party`, `flatpak`, `coreutils`, `git`, `curl`, `wget`, `unzip`, `jq`, `htop`, `ripgrep`, `fd`, `fzf`, `tmux`, `build-tools`, `mise`, `chezmoi`, `chezmoi-repo`, `docker`, `docker-build-gc`, `pass`, `pass-store` |
 | `brain-host` | `mosh`, `caddy`, `crossarch-build`, `code-server`, `browser-view` |
-| `brain-tools` | `herdr`, `herdr-plugins` |
+| `brain-tools` | `herdr`, `herdr-plugins`, `worktrunk`, `worktrunk-agents` |
 | `claude` | `claude-code`, `claude-plugins`, `claude-skills`, `claude-mcp` |
-| `cli` | `eza`, `bat`, `btop`, `zoxide`, `atuin`, `direnv`, `delta`, `lazygit`, `lazydocker`, `dust`, `duf`, `sd`, `yq`, `gh`, `tealdeer`, `tpm`, `tmux-persist`, `herdr`, `mosh`, `fastfetch`, `claude-code`, `herdr-plugins`, `glow` |
+| `cli` | `eza`, `bat`, `btop`, `zoxide`, `atuin`, `direnv`, `delta`, `lazygit`, `lazydocker`, `dust`, `duf`, `sd`, `yq`, `gh`, `tealdeer`, `tpm`, `tmux-persist`, `herdr`, `mosh`, `fastfetch`, `claude-code`, `herdr-plugins`, `glow`, `worktrunk`, `worktrunk-agents` |
 | `codex` | `codex-code`, `codex-config`, `codex-plugins`, `codex-mcp`, `codex-skills` |
 | `data` | `data-services` |
 | `dev-hygiene` | `aspire-gc` |
@@ -130,6 +130,7 @@ enrollment on NVIDIA when Secure Boot is on.
 | `python` | `uv`, `python-lsp` |
 | `react-native` | `web-runtimes`, `android-sdk`, `expo` |
 | `remote` | `tailscale`, `mosh` |
+| `runner` | `claude-code`, `codex-code`, `agent-config` |
 | `security-cli` | `pass`, `pass-store` |
 | `server` | `tailscale`, `server-firewall`, `zram`, `restic-b2`, `tmux-persist`, `docker`, `docker-build-gc` |
 | `shell` | `starship`, `bash-config`, `zsh-config`, `zsh-plugins`, `bash`, `ghostty`, `nerd-fonts`, `dotfiles`, `claude-statusline`, `claude-notify`, `wl-clipboard` |
@@ -141,6 +142,7 @@ enrollment on NVIDIA when Secure Boot is on.
 | Module | Category | Description |
 |---|---|---|
 | `aerospace` | macos-desktop | AeroSpace — i3-like tiling window manager (MIT); config via dotfiles. |
+| `agent-config` | shell | Apply the agent subset of the dotfiles: rules, skills and the skill lock file. |
 | `agent-sudo` | server | Passwordless sudo for your user — so agents/automation never hang on a prompt. |
 | `alt-tab` | macos-desktop | AltTab — Windows-style window switcher with previews (GPL-3.0). |
 | `android-emulator` | react-native | Android emulator + a Pixel AVD (API 35; arm64-v8a on Apple Silicon). |
@@ -308,6 +310,8 @@ enrollment on NVIDIA when Secure Boot is on.
 | `wezterm` | shell | GPU terminal + multiplexer (nightly) — opt-in, deprecated: Ghostty is the default and herdr the multiplexer. |
 | `wget` | base |  |
 | `wl-clipboard` | shell | Wayland clipboard CLI (wl-copy/wl-paste). |
+| `worktrunk` | cli | worktrunk (wt) — git worktrees for parallel agents (pinned binary). |
+| `worktrunk-agents` | cli | worktrunk plugins for Claude Code and Codex (wt-managed agent worktrees). |
 | `xcode` | ios | Xcode (pinned in catalog.toml) via xcodes; license accepted, first launch run. |
 | `xcode-clt` | base | Xcode Command Line Tools (clang, make, git) — installed without a dialog. |
 | `xcodes` | ios | xcodes — install and switch Xcode versions (MIT). |

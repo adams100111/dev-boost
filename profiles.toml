@@ -65,6 +65,9 @@ claude = ["claude-code","claude-plugins","claude-skills","claude-mcp"]
 codex = ["codex-code","codex-config","codex-plugins","codex-mcp","codex-skills"]
 # pi — bootstrap the operator's Pi coding-agent harness (harness-cli) and delegate config.
 pi = ["pi-harness"]
+# runner — the lean set for a runners machine account: agent CLIs, rules and skills. No plugins, MCP servers,
+# editors or shell extras. Separate entry point; not part of full, macos, server or brain-tools.
+runner = ["claude-code","codex-code","agent-config"]
 brain-host = ["mosh","caddy","crossarch-build","code-server","browser-view"]
 brain-tools = ["herdr","herdr-plugins","worktrunk","worktrunk-agents"]
 gnome            = ["gnome-settings","gnome-extensions","gnome-manager-apps"]
