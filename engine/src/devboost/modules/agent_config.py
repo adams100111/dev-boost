@@ -2,7 +2,9 @@
 
 An account that only runs agent jobs needs the agent CLIs' rules and skills, not the whole
 workstation shell. This applies just those targets from the same chezmoi source the
-`dotfiles` module applies in full, so it is safe before or after a full apply. Left out on
+`dotfiles` module applies in full, so it is safe before or after a full apply. After a
+full apply of the same source there is nothing left to do and nothing is applied again.
+Left out on
 purpose: `.claude/hooks`, `.claude/statusline.sh`, `.codex/hooks` and `.codex/hooks.json`
 (workstation extras; the Codex hook calls a multiplexer script).
 """
@@ -18,6 +20,7 @@ from devboost.core.registry import register
 from devboost.core.settings import settings
 from devboost.model import Ctx, Module
 from devboost.modules.base import Chezmoi
+from devboost.modules.shell import Dotfiles
 
 #: Home-relative targets handed to `chezmoi apply`, in this order.
 AGENT_TARGETS: tuple[str, ...] = (
@@ -82,6 +85,12 @@ class AgentConfig(Module):
         home = _home()
         src = settings.root / "dotfiles"
         digest = _source_digest(src)  # raises on an incomplete source, before any apply
+        if not ctx.force and self._full_apply_is_current(src):
+            # A workstation that had dotfiles before agent-config existed: the targets
+            # are already this source's. Applying again would only overwrite local edits
+            # (CLAUDE.md, the lock file), so record the state and stop.
+            self._write_stamp(digest)
+            return
         targets = [home / t for t in AGENT_TARGETS]
         # --force: never prompt on a changed target (see Dotfiles.install).
         # --parent-dirs: chezmoi makes each target's parents itself, as whoever it runs as
@@ -93,6 +102,24 @@ class AgentConfig(Module):
         ])
         if not res.ok:
             raise InstallError(self.name, "chezmoi apply", res.code)
+        self._write_stamp(digest)
+
+    def _full_apply_is_current(self, src: Path) -> bool:
+        """True when `dotfiles` has applied this exact source and the lock file is there.
+
+        Its stamp is the digest of the whole source (`Dotfiles._source_digest`), and
+        `.chezmoiignore` skips none of the agent targets on any OS, so a matching stamp
+        means every target here was laid down from the content this module would apply.
+        A runner account has no dotfiles stamp and always gets the apply.
+        """
+        full = Dotfiles()._stamp()
+        return (
+            (_home() / ".agents" / ".skill-lock.json").is_file()
+            and full.is_file()
+            and full.read_text(encoding="utf-8").strip() == Dotfiles._source_digest(src)
+        )
+
+    def _write_stamp(self, digest: str) -> None:
         stamp = self._stamp()
         stamp.parent.mkdir(parents=True, exist_ok=True)
         stamp.write_text(digest + "\n", encoding="utf-8")

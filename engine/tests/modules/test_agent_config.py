@@ -14,6 +14,7 @@ from devboost.core.settings import Settings, settings
 from devboost.exec.executor import FakeExecutor, RealExecutor, Result
 from devboost.model import Ctx
 from devboost.modules.agent_config import AGENT_TARGETS, AgentConfig, _source_digest
+from devboost.modules.shell import Dotfiles
 
 FEDORA = OsInfo("fedora", "fedora", "x86_64")
 #: The four workstation extras the subset leaves out (plan decision P2).
@@ -168,3 +169,69 @@ def test_a_missing_hashed_source_path_is_an_error_naming_it(_hermetic: Path) -> 
 
 def test_the_repo_source_has_every_hashed_path() -> None:
     assert _source_digest(Settings().root / "dotfiles")
+
+
+def _full_apply_done(home: Path) -> Path:
+    """A home as a workstation's full `dotfiles` apply leaves it, with a local edit."""
+    stamp = home / ".config" / "devboost" / "dotfiles.sha256"
+    stamp.parent.mkdir(parents=True)
+    digest = Dotfiles._source_digest(settings.root / "dotfiles")
+    stamp.write_text(digest + "\n", encoding="utf-8")
+    lock = home / ".agents" / ".skill-lock.json"
+    lock.parent.mkdir()
+    lock.write_text('{"mine": true}', encoding="utf-8")
+    return stamp
+
+
+def test_a_current_full_dotfiles_apply_is_adopted_not_applied_again(_hermetic: Path) -> None:
+    """A workstation upgrading to this version has no agent-config stamp. The full apply
+    already laid this same source down, so nothing is applied again (which would overwrite
+    a locally changed CLAUDE.md or lock file); the stamp is written instead."""
+    _full_apply_done(_hermetic)
+    ex = Chezmoi()
+    ctx = Ctx(FEDORA, ex)
+    assert AgentConfig().verify(ctx) is False  # verify itself writes nothing
+    AgentConfig().install(ctx)
+    assert ex.calls == []
+    assert (_hermetic / ".agents" / ".skill-lock.json").read_text(encoding="utf-8") == (
+        '{"mine": true}'
+    )
+    assert AgentConfig().verify(ctx) is True
+    # The stamp is agent-config's own from here on: a change outside the subset makes the
+    # dotfiles stamp stale and still applies nothing here.
+    (settings.root / "dotfiles" / "dot_bashrc").write_text("changed", encoding="utf-8")
+    assert AgentConfig().verify(ctx) is True
+
+
+def test_a_stale_dotfiles_stamp_is_not_adopted(_hermetic: Path) -> None:
+    _full_apply_done(_hermetic).write_text("0" * 64 + "\n", encoding="utf-8")
+    ex = Chezmoi()
+    AgentConfig().install(Ctx(FEDORA, ex))
+    assert [c[:2] for c in ex.calls] == [["chezmoi", "apply"]]
+
+
+def test_a_full_apply_without_the_lock_file_is_not_adopted(_hermetic: Path) -> None:
+    _full_apply_done(_hermetic)
+    (_hermetic / ".agents" / ".skill-lock.json").unlink()
+    ex = Chezmoi()
+    AgentConfig().install(Ctx(FEDORA, ex))
+    assert [c[:2] for c in ex.calls] == [["chezmoi", "apply"]]
+
+
+def test_force_applies_even_after_a_full_apply(_hermetic: Path) -> None:
+    _full_apply_done(_hermetic)
+    ex = Chezmoi()
+    AgentConfig().install(Ctx(FEDORA, ex, force=True))
+    assert [c[:2] for c in ex.calls] == [["chezmoi", "apply"]]
+
+
+def test_the_ignore_list_skips_no_agent_target() -> None:
+    """Adoption rests on this: a full apply lays every agent target down on every OS."""
+    text = (Settings().root / "dotfiles" / ".chezmoiignore").read_text(encoding="utf-8")
+    patterns = [
+        line.strip() for line in text.split("*/ -}}", 1)[1].splitlines()
+        if line.strip() and not line.startswith("{{")
+    ]
+    assert patterns
+    for pattern in patterns:
+        assert not pattern.startswith((".claude", ".agents", ".codex")), pattern
