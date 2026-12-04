@@ -116,8 +116,8 @@ def test_delete_takes_rights_first_and_caps_last() -> None:
     ex = _ex(["dev"], **{"getent passwd dev": [Result(0), Result(2)]})
     reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
     order = [
+        _index(ex, "sudo", "usermod", "-L"),  # held before the first right goes
         _index(ex, "sudo", "rm", "-f", "/etc/sudoers.d/devboost-dev"),
-        _index(ex, "sudo", "usermod", "-L"),
         _index(ex, "sudo", "pkill", "-KILL"),
         _index(ex, "sudo", "userdel", "-r", "dev"),
         _index(ex, "sudo", "rm", "-f", "/etc/systemd/system/user-1005.slice.d/50-devboost.conf"),
@@ -136,7 +136,7 @@ def test_a_failed_userdel_leaves_the_caps_in_place() -> None:
 def test_an_account_that_is_already_gone_only_loses_its_sudoers_file() -> None:
     ex = _ex(["dev"], **{"getent passwd dev": [Result(2)]})
     reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
-    assert ex.calls[0] == ["sudo", "rm", "-f", "/etc/sudoers.d/devboost-dev"]
+    assert ["sudo", "rm", "-f", "/etc/sudoers.d/devboost-dev"] in ex.calls
     assert not any("userdel" in c for c in ex.calls)
 
 
@@ -392,8 +392,8 @@ def test_delete_reverts_the_slice_once_the_account_is_gone() -> None:
     reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
     marker = str(reconcile.kill_marker("dev"))
     order = [
-        _index(ex, "sudo", "pkill", "-KILL"),
         _index(ex, "sudo", "tee", marker),  # the uid, kept for a delete that is run again
+        _index(ex, "sudo", "pkill", "-KILL"),
         _index(ex, "sudo", "userdel", "-r", "dev"),
         _index(ex, *REVERT),
         _index(ex, "sudo", "rm", "-f", marker),
@@ -505,3 +505,36 @@ def test_an_enabled_account_that_is_not_held_is_not_killed_when_a_step_fails() -
     with pytest.raises(AccountsError, match="resource caps"):
         reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
     assert not _killed(ex) and not _has(ex, "sudo", "usermod", "-L")
+
+
+# --- delete holds the account before it takes a right, like apply -------------------------
+
+
+def test_delete_writes_the_marker_and_locks_before_the_first_right_goes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its processes do not die and the operator keeps the account after all: `enable`
+    must find the marker, or it would unlock with the old group still in use."""
+    _stuck(monkeypatch)
+    ex = _ex(["dev wheel", "dev"], pgrep=[Result(0)])
+    with pytest.raises(AccountsError, match="still has processes"):
+        reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user(privilege="full"))
+    marker = str(reconcile.kill_marker("dev"))
+    order = [
+        _index(ex, "sudo", "tee", marker),
+        _index(ex, "sudo", "usermod", "-L"),
+        _index(ex, "sudo", "rm", "-f", "/etc/sudoers.d/devboost-dev"),
+        _index(ex, "sudo", "gpasswd", "-d", "dev", "wheel"),
+        _index(ex, "sudo", "pkill", "-KILL"),
+    ]
+    assert order == sorted(order)
+    assert not _has(ex, "sudo", "rm", "-f", marker) and not _has(ex, "sudo", "userdel")
+
+
+def test_delete_changes_nothing_when_the_marker_cannot_be_written() -> None:
+    ex = _ex(["dev wheel"], tee=[Result(1)])
+    with pytest.raises(AccountsError, match="was not removed"):
+        reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user(privilege="full"))
+    assert [c for c in ex.calls if c[0] == "sudo"] == [
+        ["sudo", "tee", str(reconcile.kill_marker("dev"))]
+    ]

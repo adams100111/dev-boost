@@ -287,28 +287,31 @@ def delete_user(ctx: Ctx, user: ManagedUser, *, purge: bool = False) -> None:
     """Remove the account and what was set for its uid. Any failure raises, and the
     caller keeps the account in the registry; running it again finishes the job.
 
-    What gives the account rights goes first (the sudoers drop-in, the admin groups):
-    a delete that stops half-way must never leave it with more than it had. Until
+    The account is held first, as in ``apply_user``: the marker, then the lock, before
+    the first right goes, so a delete that stops at the kill is finished by the next
+    apply or enable (kill, then unlock) and never by an unlock alone. Then what gives
+    the account rights goes (the sudoers drop-in, the admin groups): a delete that
+    stops half-way must never leave it with more than it had. Until
     ``userdel`` has succeeded the account is locked, without those rights, and under
     whatever caps the last apply set: what holds it down (the caps, the quota) goes
     last, once the account is really gone, so a surviving process is never left
     uncapped. Its other groups (``docker``) go with ``userdel``: a process keeps the
     groups it started with until it is killed, whenever the membership is removed.
 
-    The uid is written in root's marker before ``userdel``: afterwards no name leads to
-    it, and a clean-up that failed could not be run again. Everything of the clean-up
+    The marker holds the uid: after ``userdel`` no name leads to it, and a clean-up
+    that failed could not be run again. Everything of the clean-up
     is tried; the marker goes last, and only when nothing failed.
     """
-    um.remove_sudoers(ctx, user.name)
     marker = str(kill_marker(user.name))
     if um.exists(ctx, user.name):
         uid = um.uid_of(ctx, user.name)
+        if not ctx.ex.run(["tee", marker], sudo=True, stdin=f"{uid}\n").ok:
+            raise AccountsError(f"could not write {marker}; {user.name} was not removed")
         um.lock(ctx, user.name)
+        um.remove_sudoers(ctx, user.name)
         um.remove_admin_group(ctx, user.name)
         um.disable_linger(ctx, user.name)
         um.end_processes(ctx, user.name, uid)
-        if not ctx.ex.run(["tee", marker], sudo=True, stdin=f"{uid}\n").ok:
-            raise AccountsError(f"could not write {marker}; {user.name} was not removed")
         try:
             um.delete(ctx, user.name)
         except AccountsError:
@@ -318,6 +321,7 @@ def delete_user(ctx: Ctx, user: ManagedUser, *, purge: bool = False) -> None:
             ctx.ex.run(["rm", "-f", marker], sudo=True)
             raise
     else:
+        um.remove_sudoers(ctx, user.name)
         left = _left_uid(user.name)
         if left is not None and ctx.ex.run(["getent", "passwd", str(left)]).ok:
             log.warn(
