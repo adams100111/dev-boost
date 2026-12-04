@@ -131,7 +131,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     monkeypatch.setattr(iso, "become_account", _soft_drop)
     monkeypatch.setattr(iso, "_single_threaded", lambda: True)
-    monkeypatch.setattr(iso, "chain_problem", lambda path: None)  # tmp_path is not root's
+    monkeypatch.setattr(iso, "chain_problem", lambda path, **fs: None)  # tmp_path is not root's
     monkeypatch.setattr(iso, "slice_scope", lambda ex, acct: None)  # has its own tests
     monkeypatch.setattr(iso, "bundle_paths", lambda root: [root / "profiles.toml"])
     monkeypatch.setattr(
@@ -286,6 +286,7 @@ def test_a_frozen_binary_outside_the_stage_dir_is_staged_and_run_from_there(
     monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "_MEI1"), raising=False)
     monkeypatch.setattr(sys, "executable", str(binary))
     monkeypatch.setattr(iso, "STAGE_DIR", tmp_path / "stage")
+    monkeypatch.setattr(iso, "rooted_problem", lambda path, **fs: None)  # tmp_path is not root's
     ex = Interactive(scripts={"cmp": Result(1)})
     _go(tmp_path, ex)
     staged = str(tmp_path / "stage" / f"devboost-{devboost.__version__}")
@@ -295,6 +296,24 @@ def test_a_frozen_binary_outside_the_stage_dir_is_staged_and_run_from_there(
         in ex.calls
     assert ["mv", "-f", f"{staged}.new", staged] in ex.calls
     assert HOOKS == []  # the copy does the work, not this process
+
+
+def test_a_staged_copy_that_is_not_roots_is_never_run(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check is the parent's, before the hand-over: the copy does not get to run
+    first and vouch for itself."""
+    binary = tmp_path / "admin-home" / "devboost"
+    binary.parent.mkdir()
+    binary.write_bytes(b"ELF")
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "_MEI1"), raising=False)
+    monkeypatch.setattr(sys, "executable", str(binary))
+    monkeypatch.setattr(iso, "STAGE_DIR", tmp_path / "stage")  # this user's, not root's
+    ex = Interactive()
+    with pytest.raises(AccountsError, match="refusing to run an account bootstrap from"):
+        _go(tmp_path, ex)
+    assert not any("bootstrap" in c for c in ex.calls)
+
 
 
 def test_an_unreadable_bundle_stops_before_any_change(

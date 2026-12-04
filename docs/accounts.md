@@ -308,7 +308,11 @@ capped. Consequences:
   home is refused with the path named; keep it somewhere like `/opt`. The frozen binary
   that `get.sh` puts under your own home needs no step from you: root copies it to
   `/opt/devboost/devboost-<version>` (root-owned, mode 0755, replaced atomically, other
-  versions removed) and the account's part runs from that copy.
+  versions removed) and the account's part runs from that copy. Before the copy is run,
+  and before an identical copy from an earlier run is reused, it is checked: a regular
+  file owned by root that nobody else can write, under directories owned by root that
+  nobody else can write. A copy that fails is written again; if it still fails (for
+  example `/opt` belongs to somebody else) the command stops and never runs it.
 - NVIDIA modules are never auto-added to an account's plan.
 
 Example: `--with-profile terminal` provisions the account and installs ~32 terminal/shell tools

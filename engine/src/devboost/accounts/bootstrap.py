@@ -92,7 +92,9 @@ def _hand_to_root(ctx: Ctx, user: ManagedUser, root: Path) -> None:
     and asks for sudo itself), or it is the frozen binary from somebody's home, which
     the account cannot read and so cannot run from. Either way root gets one command,
     in the foreground with the terminal: `accounts bootstrap <name>`, from the staged
-    root-owned copy when frozen. Its exit status is all that comes back.
+    root-owned copy when frozen (``stage_binary`` has checked, in this process, that
+    only root can replace that copy, before it is run). Its exit status is all that
+    comes back.
 
     Under sudo this run's own ``DEVBOOST_*`` settings travel by name
     (``--preserve-env``), their values in sudo's environment and never in an argument:

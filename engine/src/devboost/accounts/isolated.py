@@ -686,14 +686,25 @@ def runs_staged() -> bool:
     )
 
 
-def stage_binary(ex: Executor, source: Path | None = None) -> Path:
+def stage_binary(
+    ex: Executor,
+    source: Path | None = None,
+    *,
+    lstat: Callable[[str], os.stat_result] = os.lstat,
+    readlink: Callable[[str], str] = os.readlink,
+) -> Path:
     """Put a root-owned, world-readable copy of the frozen binary in ``STAGE_DIR``.
 
     Every step is a root-run command (``sudo=True`` on *ex*). The directory is made
     and reset to root:root 0755 each time; the copy is written under another name in
-    it and renamed over the final one, so a reader never sees half a file; a copy that
-    is already identical is reused; copies of other versions are removed. Returns the
-    path to run. Raises ``AccountsError`` when a step fails.
+    it and renamed over the final one, so a reader never sees half a file; copies of
+    other versions are removed.
+
+    A copy that is already there is reused only when it is identical and ``rooted``:
+    the same bytes in a file somebody else owns or can write would be theirs to change
+    before it runs. Whatever is there in the end is checked the same way here, by the
+    caller's own process, before the path is returned: the copy is never started to
+    vouch for itself. Raises ``AccountsError`` when a step fails or the check does.
     """
     src = str(source if source is not None else Path(sys.executable).resolve())
     dest = staged_binary()
@@ -707,7 +718,12 @@ def stage_binary(ex: Executor, source: Path | None = None) -> Path:
         and root("chown", "root:root", str(STAGE_DIR))
         and root("chmod", "0755", str(STAGE_DIR))
     )
-    if ok and not root("cmp", "-s", src, str(dest)):
+    reuse = (
+        ok
+        and root("cmp", "-s", src, str(dest))
+        and rooted_problem(dest, lstat=lstat, readlink=readlink) is None
+    )
+    if ok and not reuse:
         ok = (
             root("install", "-m", "0755", "-o", "root", "-g", "root", src, new)
             and root("mv", "-f", new, str(dest))
@@ -716,6 +732,7 @@ def stage_binary(ex: Executor, source: Path | None = None) -> Path:
         raise AccountsError(
             f"could not put a copy of {src} in {STAGE_DIR} for the account to run from"
         )
+    require_rooted(dest, lstat=lstat, readlink=readlink)
     root(
         "find", str(STAGE_DIR), "-maxdepth", "1", "-type", "f", "-name", "devboost-*",
         "!", "-name", dest.name, "-delete",
@@ -723,14 +740,38 @@ def stage_binary(ex: Executor, source: Path | None = None) -> Path:
     return dest
 
 
-def require_rooted(path: Path) -> None:
+def rooted_problem(
+    path: Path,
+    *,
+    lstat: Callable[[str], os.stat_result] = os.lstat,
+    readlink: Callable[[str], str] = os.readlink,
+) -> str | None:
+    """Why somebody other than root could replace or rewrite the file *path*, or None.
+
+    Its directories are root's all the way up (``chain_problem``), and it is itself a
+    regular file that root owns and nobody else can write.
+    """
+    problem = chain_problem(str(path.parent), lstat=lstat, readlink=readlink)
+    if problem is not None:
+        return problem
+    try:
+        st = lstat(str(path))
+    except OSError as exc:
+        return f"{path} cannot be read ({exc.strerror})"
+    if st.st_uid != 0 or not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022:
+        return f"{path} is not a root-owned file that only root can write"
+    return None
+
+
+def require_rooted(
+    path: Path,
+    *,
+    lstat: Callable[[str], os.stat_result] = os.lstat,
+    readlink: Callable[[str], str] = os.readlink,
+) -> None:
     """Raise unless *path* is a root-owned file nobody else can write, in directories
     only root controls: no account may be able to replace what a bootstrap runs."""
-    problem = chain_problem(str(path.parent))
-    if problem is None:
-        st = os.lstat(path)
-        if st.st_uid != 0 or not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022:
-            problem = f"{path} is not a root-owned file that only root can write"
+    problem = rooted_problem(path, lstat=lstat, readlink=readlink)
     if problem is not None:
         raise AccountsError(f"refusing to run an account bootstrap from {path} — {problem}")
 

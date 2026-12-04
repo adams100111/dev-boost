@@ -330,16 +330,46 @@ def test_the_timeout_setting_is_read_from_the_environment(monkeypatch: pytest.Mo
 # --- 7: the staged copy of the frozen binary -----------------------------------------------
 
 
-def test_staging_makes_a_root_owned_directory_and_replaces_the_copy_atomically(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+FILE = stat.S_IFREG | 0o755
+STAGE = "/opt/devboost"
+
+
+def _staged() -> str:
     import devboost
 
-    monkeypatch.setattr(iso, "STAGE_DIR", Path("/opt/devboost"))
-    ex = FakeExecutor(scripts={"cmp": Result(1)})  # no copy yet, or another build
-    dest = iso.stage_binary(ex, source=tmp_path / "devboost")
-    name = f"devboost-{devboost.__version__}"
-    assert str(dest) == f"/opt/devboost/{name}"
+    return f"{STAGE}/devboost-{devboost.__version__}"
+
+
+class Staging(FakeExecutor):
+    """Records the commands; a ``mv`` into place leaves a root-owned 0755 file there."""
+
+    def __init__(self, entries: dict[str, tuple[Any, ...]], **kw: Any) -> None:
+        super().__init__(**kw)
+        self.entries = {"/": (DIR, 0), "/opt": (DIR, 0), STAGE: (DIR, 0), **entries}
+        self.fs = _fs(self.entries)
+
+    def run(self, argv: Any, **kw: Any) -> Result:
+        res = super().run(argv, **kw)
+        if argv[0] == "mv" and res.ok:
+            self.entries[argv[-1]] = (FILE, 0)
+        return res
+
+    def restaged(self) -> bool:
+        return any(c[1] == "mv" for c in self.calls)
+
+
+@pytest.fixture
+def stage_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(iso, "STAGE_DIR", Path(STAGE))
+
+
+def test_staging_makes_a_root_owned_directory_and_replaces_the_copy_atomically(
+    tmp_path: Path, stage_dir: None
+) -> None:
+    ex = Staging({}, scripts={"cmp": Result(1)})  # no copy yet, or another build
+    dest = iso.stage_binary(ex, source=tmp_path / "devboost", **ex.fs)
+    name = Path(_staged()).name
+    assert str(dest) == _staged()
     assert ex.calls == [
         ["sudo", "install", "-d", "-m", "0755", "-o", "root", "-g", "root", "/opt/devboost"],
         ["sudo", "chown", "root:root", "/opt/devboost"],
@@ -353,10 +383,55 @@ def test_staging_makes_a_root_owned_directory_and_replaces_the_copy_atomically(
     ]
 
 
-def test_an_identical_copy_is_reused(tmp_path: Path) -> None:
-    ex = FakeExecutor()  # cmp says: the same
-    iso.stage_binary(ex, source=tmp_path / "devboost")
-    assert not [c for c in ex.calls if c[1] in ("mv",) or c[1:3] == ["install", "-m"]]
+def test_an_identical_copy_is_reused(tmp_path: Path, stage_dir: None) -> None:
+    ex = Staging({_staged(): (FILE, 0)})  # cmp says: the same, and it is root's
+    iso.stage_binary(ex, source=tmp_path / "devboost", **ex.fs)
+    assert not ex.restaged()
+
+
+@pytest.mark.parametrize(
+    "existing",
+    [
+        (FILE, 1005),  # the same bytes, but the file is an account's to rewrite
+        (stat.S_IFREG | 0o775, 0),  # group-writable
+        (stat.S_IFREG | 0o757, 0),  # world-writable
+        (LINK, 0, "/home/dev/devboost"),  # not a file at all
+    ],
+)
+def test_an_identical_copy_somebody_else_can_write_is_staged_again(
+    tmp_path: Path, stage_dir: None, existing: tuple[Any, ...]
+) -> None:
+    ex = Staging({_staged(): existing})  # cmp says: the same
+    dest = iso.stage_binary(ex, source=tmp_path / "devboost", **ex.fs)
+    assert ex.restaged() and ex.entries[str(dest)] == (FILE, 0)
+
+
+@pytest.mark.parametrize(
+    "above",
+    [{"/opt": (DIR, 1005)}, {"/opt": (stat.S_IFDIR | 0o777, 0)}, {"/": (DIR, 1005)}],
+)
+def test_a_staged_copy_under_a_directory_somebody_else_controls_is_refused(
+    tmp_path: Path, stage_dir: None, above: dict[str, tuple[Any, ...]]
+) -> None:
+    """Root cannot make /opt its own from here: the copy is never handed back to run."""
+    ex = Staging({_staged(): (FILE, 0), **above})
+    with pytest.raises(AccountsError, match="refusing to run an account bootstrap from"):
+        iso.stage_binary(ex, source=tmp_path / "devboost", **ex.fs)
+
+
+def test_a_copy_that_is_still_not_roots_after_staging_is_refused(
+    tmp_path: Path, stage_dir: None
+) -> None:
+    class Stubborn(Staging):
+        def run(self, argv: Any, **kw: Any) -> Result:
+            res = super().run(argv, **kw)
+            if argv[0] == "mv":
+                self.entries[argv[-1]] = (FILE, 1005)  # somebody swapped it at once
+            return res
+
+    ex = Stubborn({}, scripts={"cmp": Result(1)})
+    with pytest.raises(AccountsError, match="refusing to run an account bootstrap from"):
+        iso.stage_binary(ex, source=tmp_path / "devboost", **ex.fs)
 
 
 @pytest.mark.parametrize("step", ["install", "chown", "mv"])
@@ -373,7 +448,7 @@ def test_a_binary_somebody_else_could_replace_is_refused(
     binary.write_bytes(b"ELF")
     with pytest.raises(AccountsError, match="refusing to run an account bootstrap from"):
         iso.require_rooted(binary)  # tmp_path is not root's
-    monkeypatch.setattr(iso, "chain_problem", lambda path: None)
+    monkeypatch.setattr(iso, "chain_problem", lambda path, **fs: None)
     if binary.stat().st_uid != 0:
         with pytest.raises(AccountsError, match="root-owned file"):
             iso.require_rooted(binary)  # the directories pass, the file is not root's

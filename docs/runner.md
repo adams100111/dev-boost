@@ -57,7 +57,8 @@ The home directory must sit under directories that only root controls; otherwise
 command stops and names the directory. If `devboost` is the single-file binary in your
 home (where `get.sh` puts it), root first copies it to `/opt/devboost/devboost-<version>`
 (root-owned, readable by all) and the account's part runs from that copy. Copies of other
-versions are removed.
+versions are removed. The copy is checked before it is run or reused: only root may be
+able to write it or any directory above it, otherwise it is written again or refused.
 
 ## When a right is taken away
 
