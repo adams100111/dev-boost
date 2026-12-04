@@ -13,7 +13,7 @@ import hashlib
 import os
 from pathlib import Path
 
-from devboost.core.errors import InstallError
+from devboost.core.errors import ConfigError, InstallError
 from devboost.core.registry import register
 from devboost.core.settings import settings
 from devboost.model import Ctx, Module
@@ -36,10 +36,16 @@ def _home() -> Path:
 
 
 def _source_digest(src: Path) -> str:
-    """Content+name digest of the hashed source paths (as `Dotfiles._source_digest`)."""
+    """Content+name digest of the hashed source paths (as `Dotfiles._source_digest`).
+
+    A hashed path that is missing raises: hashed as nothing, a source that lost a target
+    would stamp as applied.
+    """
     h = hashlib.sha256()
     for rel in _HASHED:
         root = src / rel
+        if not root.exists():
+            raise ConfigError(f"agent-config: the dotfiles source has no {root}")
         files = [root] if root.is_file() else sorted(p for p in root.rglob("*") if p.is_file())
         for p in files:
             h.update(p.relative_to(src).as_posix().encode())
@@ -62,16 +68,20 @@ class AgentConfig(Module):
 
     def verify(self, ctx: Ctx) -> bool:
         stamp = self._stamp()
+        try:
+            digest = _source_digest(settings.root / "dotfiles")
+        except ConfigError:
+            return False  # install raises it, naming the path
         return (
             (_home() / ".agents" / ".skill-lock.json").is_file()
             and stamp.is_file()
-            and stamp.read_text(encoding="utf-8").strip()
-            == _source_digest(settings.root / "dotfiles")
+            and stamp.read_text(encoding="utf-8").strip() == digest
         )
 
     def install(self, ctx: Ctx) -> None:
         home = _home()
         src = settings.root / "dotfiles"
+        digest = _source_digest(src)  # raises on an incomplete source, before any apply
         targets = [home / t for t in AGENT_TARGETS]
         # --force: never prompt on a changed target (see Dotfiles.install).
         # --parent-dirs: chezmoi makes each target's parents itself, as whoever it runs as
@@ -85,4 +95,4 @@ class AgentConfig(Module):
             raise InstallError(self.name, "chezmoi apply", res.code)
         stamp = self._stamp()
         stamp.parent.mkdir(parents=True, exist_ok=True)
-        stamp.write_text(_source_digest(src) + "\n", encoding="utf-8")
+        stamp.write_text(digest + "\n", encoding="utf-8")

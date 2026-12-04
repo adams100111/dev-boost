@@ -8,12 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from devboost.core.errors import InstallError
+from devboost.core.errors import ConfigError, InstallError
 from devboost.core.osinfo import OsInfo
 from devboost.core.settings import Settings, settings
 from devboost.exec.executor import FakeExecutor, RealExecutor, Result
 from devboost.model import Ctx
-from devboost.modules.agent_config import AGENT_TARGETS, AgentConfig
+from devboost.modules.agent_config import AGENT_TARGETS, AgentConfig, _source_digest
 
 FEDORA = OsInfo("fedora", "fedora", "x86_64")
 #: The four workstation extras the subset leaves out (plan decision P2).
@@ -151,3 +151,20 @@ def test_targets_are_a_subset_of_the_dotfiles_source() -> None:
     src = Settings().root / "dotfiles"  # the repo's real source
     for target in AGENT_TARGETS:
         assert _source_entry(src, target) is not None, target
+
+
+def test_a_missing_hashed_source_path_is_an_error_naming_it(_hermetic: Path) -> None:
+    """Hashed as nothing, a path that went missing would stamp as applied."""
+    gone = settings.root / "dotfiles" / "private_dot_codex" / "AGENTS.md"
+    gone.unlink()
+    ex = Chezmoi()
+    assert AgentConfig().verify(Ctx(FEDORA, ex)) is False
+    with pytest.raises(ConfigError) as err:
+        AgentConfig().install(Ctx(FEDORA, ex))
+    assert str(gone) in str(err.value)
+    assert ex.calls == []  # nothing applied from a source that is not whole
+    assert not _stamp(_hermetic).exists()
+
+
+def test_the_repo_source_has_every_hashed_path() -> None:
+    assert _source_digest(Settings().root / "dotfiles")
