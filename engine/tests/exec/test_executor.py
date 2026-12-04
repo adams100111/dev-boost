@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 from devboost.exec.executor import FakeExecutor, RealExecutor, Result, _prepend_mise_dirs
@@ -119,3 +120,16 @@ def test_homebrew_not_duplicated() -> None:
     path = f"/opt/homebrew/bin{os.pathsep}/usr/bin"
     out = _prepend_mise_dirs(path, system="Darwin").split(os.pathsep)
     assert out.count("/opt/homebrew/bin") == 1
+
+
+def test_a_subclass_with_its_own_init_is_still_a_self_run_executor() -> None:
+    # A subclass that defines __init__ without calling RealExecutor's (a test's device
+    # executor does) must still run commands and answer `which`.
+    class Device(RealExecutor):
+        def __init__(self) -> None:
+            self.label = "device"
+
+    device = Device()
+    result = device.run([sys.executable, "-c", "print('ran')"])
+    assert result.ok and result.stdout.strip() == "ran"
+    assert device.which("sh") is True
