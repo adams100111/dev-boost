@@ -415,7 +415,7 @@ def test_a_delete_whose_cleanup_failed_is_finished_when_it_is_run_again() -> Non
     assert _index(ex, *REVERT) < _index(ex, "sudo", "find", "/", "-xdev", "-uid", "1005")
 
     marker = _left_marker("1005\n")
-    ex = _ex(["dev"], **GONE)
+    ex = _ex(["dev"], **{**GONE, f"cat {marker}": [UID]})
     reconcile.delete_user(Ctx(os=FEDORA, ex=ex), user)
     assert not _has(ex, "sudo", "userdel")
     assert _index(ex, *REVERT) < _index(ex, "sudo", "rm", "-f", marker)
@@ -428,7 +428,8 @@ def test_a_uid_that_now_belongs_to_another_account_is_left_alone(
     said: list[str] = []
     monkeypatch.setattr(log, "warn", said.append)
     marker = _left_marker("1005\n")
-    ex = _ex(["dev"], **{"getent passwd dev": [Result(2)]})  # `getent passwd 1005` answers
+    # `getent passwd 1005` answers
+    ex = _ex(["dev"], **{"getent passwd dev": [Result(2)], f"cat {marker}": [UID]})
     reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user(), purge=True)
     assert not _has(ex, *REVERT) and not _has(ex, "sudo", "find")
     assert _has(ex, "sudo", "rm", "-f", marker)
@@ -638,3 +639,30 @@ def test_a_userdel_that_complains_and_a_cleanup_that_fails_keep_the_uid() -> Non
     with pytest.raises(AccountsError, match="dev is gone, but .*run .*delete.* again"):
         reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
     assert not _has(ex, "sudo", "rm", "-f", str(reconcile.kill_marker("dev")))
+
+
+# --- the marker is read the way it is written: by root ----------------------------------
+
+
+def test_a_marker_only_root_can_read_still_gives_the_uid() -> None:
+    """Written by `sudo tee`, under root's umask: the admin's own process may not be
+    able to open it."""
+    marker = reconcile.kill_marker("dev")
+    _left_marker("1005\n")
+    marker.chmod(0)
+    ex = _ex(["dev"], **{**GONE, f"cat {marker}": [UID]})
+    reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user(), purge=True)
+    assert _index(ex, *REVERT) < _index(ex, "sudo", "rm", "-f", str(marker))
+    assert _has(ex, "sudo", "find", "/", "-xdev", "-uid", "1005")
+
+
+@pytest.mark.parametrize("answer", [Result(1), Result(0, stdout="not a uid\n")])
+def test_a_marker_that_cannot_be_read_is_an_error_never_no_uid(answer: Result) -> None:
+    marker = _left_marker("1005\n")
+    ex = _ex(["dev"], **{**GONE, f"cat {marker}": [answer]})
+    with pytest.raises(AccountsError, match="could not read"):
+        reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user(), purge=True)
+    assert not _has(ex, "sudo", "rm", "-f", marker)
+    with pytest.raises(AccountsError, match="could not read"):
+        reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert not _has(ex, "sudo", "useradd")

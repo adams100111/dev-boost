@@ -280,13 +280,25 @@ def enable_user(ctx: Ctx, user: ManagedUser) -> None:
     apply_user(ctx, user)
 
 
-def _left_uid(name: str) -> int | None:
-    """The uid ``delete_user`` wrote in *name*'s marker before `userdel`, if any."""
-    try:
-        text = kill_marker(name).read_text(encoding="utf-8").strip()
-    except OSError:
+def _left_uid(ctx: Ctx, name: str) -> int | None:
+    """The uid ``delete_user`` wrote in *name*'s marker, None when it holds none.
+
+    Read by root, as it is written (`sudo tee`, under root's umask): the caller may be
+    an admin who cannot open it. A marker that is there and cannot be read, or holds
+    something else, raises: it is never taken for "no uid", which would end the
+    clean-up with nothing removed.
+    """
+    marker = kill_marker(name)
+    if not marker.exists():
         return None
-    return int(text) if text.isdigit() else None
+    res = ctx.ex.run(["cat", str(marker)], sudo=True)
+    text = res.stdout.strip()
+    if not res.ok or (text and not text.isdigit()):
+        raise AccountsError(
+            f"could not read the uid in {marker} (cat exit {res.code}); nothing was "
+            f"removed for {name}"
+        )
+    return int(text) if text else None
 
 
 def delete_user(ctx: Ctx, user: ManagedUser, *, purge: bool = False) -> None:
@@ -369,7 +381,7 @@ def _clear_uid(ctx: Ctx, user: ManagedUser, uid: int, *, purge: bool) -> None:
 def _finish_delete(ctx: Ctx, user: ManagedUser, *, purge: bool = False) -> None:
     """With the name gone: finish the clean-up for the uid an earlier delete left in the
     marker, then remove the marker. Raises, and keeps the marker, when it cannot."""
-    left = _left_uid(user.name)
+    left = _left_uid(ctx, user.name)
     if left is not None and ctx.ex.run(["getent", "passwd", str(left)]).ok:
         log.warn(
             f"{user.name}: its uid {left} now belongs to another account, so nothing "
