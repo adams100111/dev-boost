@@ -700,6 +700,10 @@ def stage_binary(
     it and renamed over the final one, so a reader never sees half a file; copies of
     other versions are removed.
 
+    Before the first of them, the directories above ``STAGE_DIR`` are checked
+    (``chain_problem``, from the deepest one that exists): root writes nothing under a
+    name somebody else could have put there.
+
     A copy that is already there is reused only when it is identical and ``rooted``:
     the same bytes in a file somebody else owns or can write would be theirs to change
     before it runs. Whatever is there in the end is checked the same way here, by the
@@ -713,6 +717,17 @@ def stage_binary(
     def root(*argv: str) -> bool:
         return ex.run(list(argv), sudo=True).ok
 
+    def there(path: Path) -> bool:
+        try:
+            lstat(str(path))
+        except FileNotFoundError:
+            return False
+        return True
+
+    above = next((p for p in STAGE_DIR.parents if there(p)), Path("/"))
+    problem = chain_problem(str(above), lstat=lstat, readlink=readlink)
+    if problem is not None:
+        raise AccountsError(f"refusing to run an account bootstrap from {dest} — {problem}")
     ok = (
         root("install", "-d", "-m", "0755", "-o", "root", "-g", "root", str(STAGE_DIR))
         and root("chown", "root:root", str(STAGE_DIR))

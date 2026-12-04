@@ -352,6 +352,8 @@ class Staging(FakeExecutor):
         res = super().run(argv, **kw)
         if argv[0] == "mv" and res.ok:
             self.entries[argv[-1]] = (FILE, 0)
+        if argv[:2] == ["install", "-d"] and res.ok:
+            self.entries[argv[-1]] = (DIR, 0)
         return res
 
     def restaged(self) -> bool:
@@ -413,10 +415,21 @@ def test_an_identical_copy_somebody_else_can_write_is_staged_again(
 def test_a_staged_copy_under_a_directory_somebody_else_controls_is_refused(
     tmp_path: Path, stage_dir: None, above: dict[str, tuple[Any, ...]]
 ) -> None:
-    """Root cannot make /opt its own from here: the copy is never handed back to run."""
+    """Root cannot make /opt its own from here: the copy is never handed back to run,
+    and root writes nothing under a name somebody else could have put there."""
     ex = Staging({_staged(): (FILE, 0), **above})
     with pytest.raises(AccountsError, match="refusing to run an account bootstrap from"):
         iso.stage_binary(ex, source=tmp_path / "devboost", **ex.fs)
+    assert ex.calls == []
+
+
+def test_a_stage_directory_that_is_not_there_yet_is_made_under_roots_directories(
+    tmp_path: Path, stage_dir: None
+) -> None:
+    ex = Staging({}, scripts={"cmp": Result(1)})
+    del ex.entries[STAGE]  # the first run on this machine
+    dest = iso.stage_binary(ex, source=tmp_path / "devboost", **ex.fs)
+    assert ex.calls[0][:3] == ["sudo", "install", "-d"] and ex.entries[str(dest)] == (FILE, 0)
 
 
 def test_a_copy_that_is_still_not_roots_after_staging_is_refused(
@@ -438,7 +451,7 @@ def test_a_copy_that_is_still_not_roots_after_staging_is_refused(
 def test_a_failed_staging_step_is_an_error(tmp_path: Path, step: str) -> None:
     ex = FakeExecutor(scripts={"cmp": Result(1), step: Result(1)})
     with pytest.raises(AccountsError, match="could not put a copy"):
-        iso.stage_binary(ex, source=tmp_path / "devboost")
+        iso.stage_binary(ex, source=tmp_path / "devboost", **_fs({"/": (DIR, 0), "/opt": (DIR, 0)}))
 
 
 def test_a_binary_somebody_else_could_replace_is_refused(
