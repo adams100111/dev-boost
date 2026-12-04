@@ -8,8 +8,11 @@ from devboost.model import Ctx
 
 
 def use_global(ctx: Ctx, spec: str) -> None:
-    """`mise use -g <spec>` — e.g. node@22, java@21, npm:@anthropic-ai/claude-code."""
-    ctx.ex.run(["mise", "use", "-g", spec])
+    """`mise use -g <spec>` — e.g. node@22, java@21, npm:@anthropic-ai/claude-code.
+    A failed pin raises: the caller goes on to use the tool."""
+    res = ctx.ex.run(["mise", "use", "-g", spec])
+    if not res.ok:
+        raise InstallError("mise", f"mise use -g {spec}", res.code)
 
 
 class UnknownSetting(DevbootError):

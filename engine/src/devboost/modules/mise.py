@@ -9,7 +9,7 @@ from devboost.core import log
 from devboost.core.errors import InstallError
 from devboost.core.osinfo import OsMap
 from devboost.core.registry import register
-from devboost.exec.primitives import config, mise
+from devboost.exec.primitives import config, mise, pkg
 from devboost.exec.primitives.config import atomic_write
 from devboost.model import Ctx, Module
 from devboost.modules._brew import BrewFormula
@@ -77,6 +77,27 @@ def _warn_no_credential_setting() -> None:
         )
 
 
+#: The shared library Node's own binaries load, and a minimal install does not have:
+#: on Ubuntu 24.04 arm64 `mise use -g node@lts` ends in "node: error while loading shared
+#: libraries: libatomic.so.1". A host package, so root's to install. Arch has it in
+#: `gcc-libs`, part of its base system; macOS needs none.
+_NODE_LIB: OsMap[str] = OsMap(debian="libatomic1", fedora="libatomic")
+
+
+def _node_lib_missing(ctx: Ctx) -> str | None:
+    """The package of Node's library when this OS has one and it is not installed."""
+    name = _NODE_LIB.get(ctx.os)
+    return name if name is not None and not pkg.installed(ctx, name) else None
+
+
+def _ensure_node_lib(ctx: Ctx) -> None:
+    """Root is asked only when the package is missing: an account that became itself
+    (an isolated bootstrap) has none to ask, and host_setup already installed it."""
+    name = _node_lib_missing(ctx)
+    if name is not None:
+        pkg.install(ctx, name)
+
+
 def _home() -> Path:
     return Path(os.environ["HOME"])
 
@@ -107,7 +128,10 @@ class Mise(Module):
         # Not done while `gh` is there and the credential command is unset: mise may have
         # gone in before `gh` did (`install base`, then `cli`), and install() skipped the
         # step then. A command the user chose counts as set; install() keeps it.
-        return present and not (ctx.ex.which("gh") and self._credential_command_missing(ctx))
+        # Nor while Node's library is missing: mise may be older than that step.
+        if not present or (s is None and _node_lib_missing(ctx) is not None):
+            return False
+        return not (ctx.ex.which("gh") and self._credential_command_missing(ctx))
 
     def _credential_command_missing(self, ctx: Ctx) -> bool:
         """True when install() still has the credential command to write."""
@@ -127,6 +151,7 @@ class Mise(Module):
             # itself (an isolated bootstrap) has none to ask, and host_setup already ran.
             if ctx.os.family == "debian" and any(map(os.path.lexists, _LEGACY_APT_FILES)):
                 self._cleanup_legacy_apt_source(ctx)
+            _ensure_node_lib(ctx)
             if not ctx.ex.which("mise"):
                 # Official cross-distro installer → ~/.local/bin (on PATH), no root. mise
                 # is not in Fedora's default repos (`dnf install mise` fails), so use the
@@ -137,10 +162,11 @@ class Mise(Module):
         self._migrate_sdkman(ctx)
 
     def host_setup(self, ctx: Ctx) -> None:
-        """Root's part in an isolated account bootstrap: the one step install() runs as
-        root, on the one family that has it."""
+        """Root's part in an isolated account bootstrap: what install() runs as root.
+        The legacy apt source on the one family that has it, and Node's library."""
         if ctx.os.family == "debian":
             self._cleanup_legacy_apt_source(ctx)
+        _ensure_node_lib(ctx)
 
     def _authenticate_github(self, ctx: Ctx) -> None:
         """Point mise at `gh` for GitHub tokens, so tool installs are not rate-limited.
@@ -183,7 +209,7 @@ class Mise(Module):
         if alias.is_file():
             ver = alias.read_text(encoding="utf-8").strip().lstrip("v")
             if ver:
-                mise.use_global(ctx, f"node@{ver}")
+                self._carry_over(ctx, f"node@{ver}", "nvm")
 
     def _migrate_sdkman(self, ctx: Ctx) -> None:
         sdkman_dir = _home() / ".sdkman"
@@ -194,7 +220,19 @@ class Mise(Module):
         if current.exists():
             ver = current.resolve().name
             if ver and ver != "current":
-                mise.use_global(ctx, f"java@{ver}")
+                self._carry_over(ctx, f"java@{ver}", "sdkman")
+
+    def _carry_over(self, ctx: Ctx, spec: str, source: str) -> None:
+        """Pin in mise the default *source* had. Best effort, and said: that default can
+        be something mise has no version for (nvm's `lts/*`, a vendor build of sdkman),
+        and it is the user's old choice, not something a later step relies on."""
+        try:
+            mise.use_global(ctx, spec)
+        except InstallError as exc:
+            log.warn(
+                f"mise: could not carry over the default of {source} ({exc}) — pin the "
+                "version you want yourself: `mise use -g <tool>@<version>`"
+            )
 
     def _rc_files(self, ctx: Ctx) -> tuple[Path, ...]:
         names = _RC_FILES.get(ctx.os.family, _RC_FILES_DEFAULT)

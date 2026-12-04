@@ -314,14 +314,15 @@ def test_mise_host_setup_removes_the_legacy_apt_source_as_root() -> None:
     assert ctx.ex.calls == [  # type: ignore[attr-defined]
         ["sudo", "rm", "-f",
          "/etc/apt/sources.list.d/mise-jdx-dev.list",
-         "/etc/apt/keyrings/mise-jdx-dev.gpg"]
+         "/etc/apt/keyrings/mise-jdx-dev.gpg"],
+        ["dpkg", "-s", "libatomic1"],  # Node's library: there already, nothing installed
     ]
 
 
-def test_mise_host_setup_does_nothing_off_debian() -> None:
+def test_mise_host_setup_only_looks_for_nodes_library_off_debian() -> None:
     ctx = Ctx(os=OsInfo("fedora", "fedora", "x86_64"), ex=FakeExecutor())
     Mise().host_setup(ctx)
-    assert ctx.ex.calls == []  # type: ignore[attr-defined]
+    assert ctx.ex.calls == [["rpm", "-q", "libatomic"]]  # type: ignore[attr-defined]
 
 
 # ---------------------------------------------------------------------------
