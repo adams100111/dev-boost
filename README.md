@@ -100,9 +100,9 @@ enrollment on NVIDIA when Secure Boot is on.
 | `base` | `xcode-clt`, `homebrew`, `rosetta`, `secrets`, `ssh-setup`, `rpmfusion`, `dnf-tune`, `fedora-third-party`, `flatpak`, `coreutils`, `git`, `curl`, `wget`, `unzip`, `jq`, `htop`, `ripgrep`, `fd`, `fzf`, `tmux`, `build-tools`, `mise`, `chezmoi`, `chezmoi-repo`, `docker`, `docker-build-gc`, `pass`, `pass-store` |
 | `brain-host` | `mosh`, `caddy`, `crossarch-build`, `code-server`, `browser-view` |
 | `brain-tools` | `herdr`, `herdr-plugins`, `worktrunk`, `worktrunk-agents` |
-| `claude` | `claude-code`, `claude-plugins`, `claude-skills`, `claude-mcp` |
+| `claude` | `dotfiles`, `claude-code`, `claude-plugins`, `claude-skills`, `claude-mcp` |
 | `cli` | `eza`, `bat`, `btop`, `zoxide`, `atuin`, `direnv`, `delta`, `lazygit`, `lazydocker`, `dust`, `duf`, `sd`, `yq`, `gh`, `tealdeer`, `tpm`, `tmux-persist`, `herdr`, `mosh`, `fastfetch`, `claude-code`, `herdr-plugins`, `glow`, `worktrunk`, `worktrunk-agents` |
-| `codex` | `codex-code`, `codex-config`, `codex-plugins`, `codex-mcp`, `codex-skills` |
+| `codex` | `dotfiles`, `codex-code`, `codex-config`, `codex-plugins`, `codex-mcp`, `codex-skills` |
 | `data` | `data-services` |
 | `dev-hygiene` | `aspire-gc` |
 | `devops` | `devops-tools`, `devops-lsp` |
@@ -130,7 +130,7 @@ enrollment on NVIDIA when Secure Boot is on.
 | `python` | `uv`, `python-lsp` |
 | `react-native` | `web-runtimes`, `android-sdk`, `expo` |
 | `remote` | `tailscale`, `mosh` |
-| `runner` | `claude-code`, `codex-code`, `agent-config` |
+| `runner` | `claude-code`, `codex-code`, `agent-config`, `claude-skills`, `codex-skills` |
 | `security-cli` | `pass`, `pass-store` |
 | `server` | `tailscale`, `server-firewall`, `zram`, `restic-b2`, `tmux-persist`, `docker`, `docker-build-gc` |
 | `shell` | `starship`, `bash-config`, `zsh-config`, `zsh-plugins`, `bash`, `ghostty`, `nerd-fonts`, `dotfiles`, `claude-statusline`, `claude-notify`, `wl-clipboard` |

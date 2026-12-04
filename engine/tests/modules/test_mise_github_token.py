@@ -36,7 +36,7 @@ def test_install_points_mise_at_gh_for_github_tokens() -> None:
     """`gh` is already in the `cli` profile and authenticated per user, which lifts the
     limit to 5000/hour. mise runs the command on demand, so no token is written to disk
     or exported into the environment."""
-    ex = FakeExecutor(scripts={"mise": Result(1)})  # setting unset
+    ex = FakeExecutor(scripts={"mise": Result(1)}, present={"gh"})  # setting unset
     Mise().install(Ctx(os=MAC, ex=ex))
     assert _sets(ex) == [["mise", "settings", "set", _GH_CREDENTIAL_KEY, _GH_CREDENTIAL_CMD]]
 
@@ -57,7 +57,7 @@ def test_a_credential_command_the_user_chose_is_kept() -> None:
 
 def test_linux_gets_the_same_treatment() -> None:
     """The rate limit is per IP, not per OS."""
-    ex = FakeExecutor(scripts={"mise": Result(1)}, present={"mise"})
+    ex = FakeExecutor(scripts={"mise": Result(1)}, present={"mise", "gh"})
     Mise().install(Ctx(os=LINUX, ex=ex))
     assert _sets(ex) == [["mise", "settings", "set", _GH_CREDENTIAL_KEY, _GH_CREDENTIAL_CMD]]
 

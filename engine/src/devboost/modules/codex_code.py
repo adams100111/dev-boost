@@ -5,9 +5,8 @@ from __future__ import annotations
 from typing import ClassVar
 
 from devboost.core.registry import register
-from devboost.exec.primitives import mise
 from devboost.model import Ctx, Module
-from devboost.modules.mise import Mise
+from devboost.modules.mise import Mise, ensure_node
 
 
 @register
@@ -15,7 +14,7 @@ class CodexCode(Module):
     name = "codex-code"
     category = "cli"
     description = "OpenAI Codex CLI (standalone binary; self-updating via `codex update`)."
-    requires = (Mise,)  # node for `npx skills`
+    requires = (Mise,)  # node for the `npx` servers codex-mcp registers
     profiles = ("codex",)
     portable: ClassVar[bool] = True  # its install.sh handles darwin/aarch64
 
@@ -23,7 +22,6 @@ class CodexCode(Module):
         return ctx.ex.which("codex")
 
     def install(self, ctx: Ctx) -> None:
-        if not ctx.ex.which("node"):
-            mise.use_global(ctx, "node@lts")
+        ensure_node(ctx)
         # Official standalone installer → ~/.codex/packages/standalone, symlinked onto PATH.
         ctx.ex.run(["sh", "-c", "curl -fsSL https://chatgpt.com/codex/install.sh | sh"])

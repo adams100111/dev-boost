@@ -25,6 +25,7 @@ from devboost.exec.primitives import launchd, systemd
 from devboost.model import Ctx, Module
 from devboost.modules._launchd_jobs import launchd_path, log_path
 from devboost.modules._playwright_mcp import PLAYWRIGHT_MCP_VERSION
+from devboost.modules.mise import Mise, ensure_node
 from devboost.modules.shell import Dotfiles
 
 _NAME = "browser-mcp"
@@ -81,6 +82,7 @@ class _MacBrowserMcp:
 
     def install(self, ctx: Ctx) -> None:
         _require_launcher()
+        ensure_node(ctx)  # the launcher runs `npx`
         log.warn(ACL_WARNING)
         launchd.user_agent(ctx, **_agent())
 
@@ -93,7 +95,7 @@ class BrowserMcp(Module):
         "Opt-in: Playwright MCP on the tailnet for remote Claude Code sessions "
         "(systemd unit / launchd agent)."
     )
-    requires = (Dotfiles,)
+    requires = (Dotfiles, Mise)  # Mise: the launcher runs `npx` from mise's shims
     # No profile (C-M4-SEC2): opt-in by name only, like agent-sudo.
     profiles = ()
     gui = True
@@ -118,6 +120,7 @@ class BrowserMcp(Module):
             raise ConfigError(
                 f"{systemd._user_unit_dir() / _UNIT} is missing — run: devboost install dotfiles"
             )
+        ensure_node(ctx)  # the launcher runs `npx`
         log.warn(ACL_WARNING)
         ctx.ex.run(["systemctl", "--user", "daemon-reload"])
         systemd.enable_user_unit(ctx, _UNIT, now=True)

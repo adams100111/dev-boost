@@ -9,6 +9,7 @@ from devboost.core.registry import register
 from devboost.exec.executor import Result
 from devboost.model import Ctx, Module
 from devboost.modules.claude_code import ClaudeCode
+from devboost.modules.mise import Mise, ensure_node
 from devboost.modules.shell import Dotfiles
 
 # google-docs: public npm server; secrets resolved from `pass` at runtime in a login shell.
@@ -32,7 +33,7 @@ class ClaudeMcp(Module):
     name = "claude-mcp"
     category = "cli"
     description = "Register user-global MCP servers (google-docs, fathom)."
-    requires = (ClaudeCode, Dotfiles)
+    requires = (ClaudeCode, Dotfiles, Mise)  # Mise: both servers start with `npx`
     profiles = ("claude",)
     portable: ClassVar[bool] = True  # only drives the claude CLI
 
@@ -50,6 +51,7 @@ class ClaudeMcp(Module):
         if not ctx.ex.which("claude"):
             log.warn("claude-mcp: claude CLI not found — skipping MCP registration")
             return
+        ensure_node(ctx)
         listed = self._installed(ctx)
         for name, spec in MCP_SERVERS.items():
             if name in listed:

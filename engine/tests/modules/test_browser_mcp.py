@@ -76,7 +76,7 @@ def test_metadata() -> None:
     assert BrowserMcp.families == ()  # macOS LaunchAgent and the Linux systemd unit
     assert BrowserMcp.profiles == ()  # opt-in: `devboost install browser-mcp` (C-M4-SEC2)
     assert BrowserMcp.gui is True
-    assert [c.name for c in BrowserMcp.requires] == ["dotfiles"]
+    assert [c.name for c in BrowserMcp.requires] == ["dotfiles", "mise"]  # npx
 
 
 def test_no_profile_installs_it() -> None:
@@ -148,3 +148,17 @@ def test_the_dotfiles_no_longer_enable_the_unit() -> None:
     assert not (wants.exists() and list(wants.glob("*browser-mcp*")))
     unit = REPO / "dotfiles" / "dot_config" / "systemd" / "user" / "browser-mcp.service"
     assert unit.is_file()  # the unit itself still ships, inert until the module enables it
+
+
+@pytest.mark.parametrize("os_", [FEDORA, MAC])
+def test_mcp_modules_ensure_node(tmp_path: Path, os_: OsInfo) -> None:
+    """The launcher runs `npx`: the module makes sure Node is there for it, on both OSes."""
+    _launcher(tmp_path)
+    _unit(tmp_path)
+    node = ["mise", "use", "-g", "node@lts"]
+    ctx = Ctx(os=os_, ex=FakeExecutor())  # no node
+    BrowserMcp().install(ctx)
+    assert node in ctx.ex.calls  # type: ignore[attr-defined]
+    have = Ctx(os=os_, ex=FakeExecutor(present={"node"}))
+    BrowserMcp().install(have)
+    assert node not in have.ex.calls  # type: ignore[attr-defined]

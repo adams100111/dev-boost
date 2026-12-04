@@ -32,8 +32,9 @@ _MISE_INSTALL = "curl https://mise.run | sh"
 #: mise's own mechanism for this is a credential command, which it runs on demand, so the
 #: token is never written to disk and never appears in the environment. `gh` is already
 #: part of dev-boost's `cli` profile and authenticated per user, which raises the limit to
-#: 5000/hour. When `gh` is missing or logged out the command simply fails and mise falls
-#: back to unauthenticated requests — exactly today's behaviour, never an error.
+#: 5000/hour. When `gh` is logged out the command simply fails and mise falls back to
+#: unauthenticated requests, never an error. With no `gh` on PATH at all (an account that
+#: only runs agent jobs) the setting is not written: there is nothing for it to call.
 #: Docs: https://mise.jdx.dev/dev-tools/github-tokens.html
 _GH_CREDENTIAL_KEY = "github.credential_command"
 _GH_CREDENTIAL_CMD = 'gh auth token --hostname "$MISE_CREDENTIAL_HOST"'
@@ -50,6 +51,16 @@ _RC_FILES_DEFAULT: tuple[str, ...] = (".bashrc",)
 
 def _home() -> Path:
     return Path(os.environ["HOME"])
+
+
+def ensure_node(ctx: Ctx) -> None:
+    """Install `node@lts` globally through mise, only when `node` is missing.
+
+    Every module that runs `npx`/`npm`, or configures something that will, calls this
+    itself (and requires `Mise`) instead of relying on another module having done it.
+    """
+    if not ctx.ex.which("node"):
+        mise.use_global(ctx, "node@lts")
 
 
 @register
@@ -90,8 +101,12 @@ class Mise(Module):
         """Point mise at `gh` for GitHub tokens, so tool installs are not rate-limited.
 
         Idempotent, and it never overwrites a credential command the user chose: a machine
-        with its own token source (a work PAT, an Enterprise host) keeps it.
+        with its own token source (a work PAT, an Enterprise host) keeps it. Skipped on
+        an account with no `gh`; a later `devboost install mise --force` adds it.
         """
+        if not ctx.ex.which("gh"):
+            log.info(f"mise: no gh on PATH — leaving {_GH_CREDENTIAL_KEY} unset")
+            return
         current = mise.setting_get(ctx, _GH_CREDENTIAL_KEY)
         if current == _GH_CREDENTIAL_CMD:
             return

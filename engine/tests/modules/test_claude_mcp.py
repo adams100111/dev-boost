@@ -44,3 +44,14 @@ def test_verify_true_when_both_present() -> None:
         scripts={"claude": Result(0, stdout="google-docs: connected\nfathom: connected\n")},
     )
     assert ClaudeMcp().verify(ctx) is True
+
+
+def test_mcp_modules_ensure_node() -> None:
+    """Both servers start with `npx`: the module makes sure Node is there for them."""
+    ctx = _ctx(present={"claude"})  # no node
+    ClaudeMcp().install(ctx)
+    assert ["mise", "use", "-g", "node@lts"] in ctx.ex.calls  # type: ignore[attr-defined]
+    have = _ctx(present={"claude", "node"})
+    ClaudeMcp().install(have)
+    assert not any(c[0] == "mise" for c in have.ex.calls)  # type: ignore[attr-defined]
+    assert [c.name for c in ClaudeMcp.requires] == ["claude-code", "dotfiles", "mise"]

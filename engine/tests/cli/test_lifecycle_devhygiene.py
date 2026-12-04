@@ -46,6 +46,7 @@ def test_write_lock_is_sorted_and_deterministic(tmp_path: Path) -> None:
         'brain-tools = ["herdr","herdr-plugins"]\n'
         'laravel = ["ddev"]\nclaude = ["claude-code"]\ncodex = ["codex-code"]\n'
         'pi = ["pi-harness"]\n'
+        'runner = ["agent-config"]\n'
         'omarchy = ["omarchy-update-hook"]\n'
         'orca = ["orca-ide"]\n'
         'orca-box = ["orca-ide","orca-serve"]\n',

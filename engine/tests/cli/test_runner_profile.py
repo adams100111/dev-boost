@@ -4,10 +4,14 @@ from pathlib import Path
 
 import pytest
 
+from devboost.core.graph import toposort
+from devboost.core.osinfo import OsInfo
+from devboost.core.plan import build_plan
 from devboost.core.profiles import expand, load_profiles
 from devboost.core.registry import load
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+LINUX = OsInfo("fedora", "fedora", "x86_64")
 
 
 def _profiles() -> dict[str, list[str]]:
@@ -34,3 +38,33 @@ def test_runner_not_in_aggregates(aggregate: str) -> None:
         stack.extend(profiles.get(tok, []))
     assert "runner" not in seen
     assert "agent-config" not in seen  # only `runner` names it
+
+
+def _plan(tokens: list[str], tmp_path: Path) -> list[str]:
+    """Module names *tokens* resolve to on Linux, requirements included, in run order."""
+    modules = load()
+    order = toposort(expand(tokens, _profiles(), modules), modules)
+    return [p.name for p in build_plan(order, modules, LINUX, gpu_marker=tmp_path / "none")]
+
+
+def test_runner_resolves_to_the_exact_lean_set(tmp_path: Path) -> None:
+    assert set(_plan(["runner"], tmp_path)) == {
+        "agent-config", "chezmoi", "claude-code", "claude-skills", "codex-code",
+        "codex-skills", "mise",
+    }
+
+
+def test_dotfiles_orders_before_skills_when_both_selected(tmp_path: Path) -> None:
+    order = _plan(["claude-skills", "codex-skills", "dotfiles"], tmp_path)
+    assert order.index("dotfiles") < order.index("claude-skills")
+    assert order.index("dotfiles") < order.index("codex-skills")
+
+
+@pytest.mark.parametrize("profile", ["claude", "codex"])
+def test_claude_and_codex_still_pull_dotfiles(profile: str, tmp_path: Path) -> None:
+    """A workstation that installs only `claude` or `codex` keeps the full dotfiles, by
+    name in the profile rather than through a skills requirement."""
+    assert "dotfiles" in _profiles()[profile]
+    order = _plan([profile], tmp_path)
+    assert {"dotfiles", "starship", "atuin", "zoxide", "direnv", "agent-config"} <= set(order)
+    assert order.index("dotfiles") < order.index(f"{profile}-skills")
