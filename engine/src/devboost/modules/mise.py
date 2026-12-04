@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from devboost.core import log
+from devboost.core.errors import InstallError
 from devboost.core.osinfo import OsMap
 from devboost.core.registry import register
 from devboost.exec.primitives import config, mise
@@ -36,6 +37,13 @@ _MISE_INSTALL = "curl https://mise.run | sh"
 #: unauthenticated requests, never an error. With no `gh` on PATH at all (an account that
 #: only runs agent jobs) the setting is not written: there is nothing for it to call.
 #: Docs: https://mise.jdx.dev/dev-tools/github-tokens.html
+#:
+#: A mise that answers "Unknown setting" for the key is one the step does not apply to,
+#: in every version. The setting came in 2026.3.15; until 2026.5.7 `settings get` said
+#: "Unknown setting" for an unset one too ("Previously both returned `Unknown setting`",
+#: release notes 2026.5.7), but the same release is the first to run the command "with
+#: `MISE_CREDENTIAL_HOST` … in the environment", which the command below needs. So the
+#: answer means either no such setting, or a mise the command cannot work on.
 _GH_CREDENTIAL_KEY = "github.credential_command"
 _GH_CREDENTIAL_CMD = 'gh auth token --hostname "$MISE_CREDENTIAL_HOST"'
 
@@ -79,9 +87,16 @@ class Mise(Module):
         # Not done while `gh` is there and the credential command is unset: mise may have
         # gone in before `gh` did (`install base`, then `cli`), and install() skipped the
         # step then. A command the user chose counts as set; install() keeps it.
-        return present and not (
-            ctx.ex.which("gh") and mise.setting_get(ctx, _GH_CREDENTIAL_KEY) is None
-        )
+        return present and not (ctx.ex.which("gh") and self._credential_command_missing(ctx))
+
+    def _credential_command_missing(self, ctx: Ctx) -> bool:
+        """True when install() still has the credential command to write."""
+        try:
+            return mise.setting_get(ctx, _GH_CREDENTIAL_KEY) is None
+        except mise.UnknownSetting:
+            return False  # nothing to write on this mise: see _GH_CREDENTIAL_KEY
+        except InstallError:
+            return True  # mise could not be asked; install() raises it
 
     def install(self, ctx: Ctx) -> None:
         if (s := self.os_strategy(ctx)) is not None:
@@ -104,11 +119,19 @@ class Mise(Module):
         Idempotent, and it never overwrites a credential command the user chose: a machine
         with its own token source (a work PAT, an Enterprise host) keeps it. Skipped on
         an account with no `gh`; once `gh` is there verify() fails and the next run adds it.
+        A mise too old for the setting gets one warning; a set that fails raises.
         """
         if not ctx.ex.which("gh"):
             log.info(f"mise: no gh on PATH — leaving {_GH_CREDENTIAL_KEY} unset")
             return
-        current = mise.setting_get(ctx, _GH_CREDENTIAL_KEY)
+        try:
+            current = mise.setting_get(ctx, _GH_CREDENTIAL_KEY)
+        except mise.UnknownSetting:
+            log.warn(
+                f"mise: this mise has no usable {_GH_CREDENTIAL_KEY} (it needs 2026.5.7 or "
+                "newer) — GitHub downloads stay unauthenticated until mise is updated"
+            )
+            return
         if current == _GH_CREDENTIAL_CMD:
             return
         if current is not None:

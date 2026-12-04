@@ -8,12 +8,16 @@ to install — which is what happened on a clean-VM rehearsal.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
+from devboost.core import log
+from devboost.core.errors import InstallError
 from devboost.core.osinfo import OsInfo
 from devboost.exec.executor import FakeExecutor, Result
+from devboost.exec.primitives import mise
 from devboost.model import Ctx
 from devboost.modules.mise import _GH_CREDENTIAL_CMD, _GH_CREDENTIAL_KEY, Mise
 
@@ -28,6 +32,39 @@ def _home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))  # no nvm/sdkman to migrate
 
 
+@dataclass
+class FakeMise(FakeExecutor):
+    """A mise whose `settings get`/`set` answer as the real one does (observed on
+    2026.9.11): unset is exit 0 with an empty line, a key it does not know is exit 1 with
+    "Unknown setting" for both commands, and a set is what the next get returns."""
+
+    value: str | None = None  #: the setting; None = unset
+    known: bool = True  #: False: this mise has no such setting
+    get_code: int = 0  #: non-zero: `settings get` fails for some other reason
+    set_code: int = 0  #: non-zero: `settings set` fails
+
+    def run(self, argv, **kw):  # type: ignore[no-untyped-def]
+        res = super().run(argv, **kw)
+        if list(argv[:2]) != ["mise", "settings"]:
+            return res
+        code = self.get_code if argv[2] == "get" else self.set_code
+        if not self.known:
+            return Result(1, stderr=f"mise ERROR Unknown setting: {argv[3]}\n")
+        if code:
+            return Result(code, stderr="mise ERROR cannot read the config file\n")
+        if argv[2] == "set":
+            self.value = argv[4]
+            return Result(0)
+        return Result(0, stdout=f"{self.value or ''}\n")
+
+
+@pytest.fixture
+def warned(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    seen: list[str] = []
+    monkeypatch.setattr(log, "warn", seen.append)
+    return seen
+
+
 def _sets(ex: FakeExecutor) -> list[list[str]]:
     return [c for c in ex.calls if c[:3] == ["mise", "settings", "set"]]
 
@@ -36,13 +73,13 @@ def test_install_points_mise_at_gh_for_github_tokens() -> None:
     """`gh` is already in the `cli` profile and authenticated per user, which lifts the
     limit to 5000/hour. mise runs the command on demand, so no token is written to disk
     or exported into the environment."""
-    ex = FakeExecutor(scripts={"mise": Result(1)}, present={"gh"})  # setting unset
+    ex = FakeMise(present={"gh"})  # setting unset
     Mise().install(Ctx(os=MAC, ex=ex))
     assert _sets(ex) == [["mise", "settings", "set", _GH_CREDENTIAL_KEY, _GH_CREDENTIAL_CMD]]
 
 
 def test_install_is_idempotent_once_the_command_is_set() -> None:
-    ex = FakeExecutor(scripts={"mise": Result(0, stdout=f"{_GH_CREDENTIAL_CMD}\n")})
+    ex = FakeMise(value=_GH_CREDENTIAL_CMD, present={"gh"})
     Mise().install(Ctx(os=MAC, ex=ex))
     assert _sets(ex) == []
 
@@ -50,14 +87,14 @@ def test_install_is_idempotent_once_the_command_is_set() -> None:
 def test_a_credential_command_the_user_chose_is_kept() -> None:
     """A work PAT or a GitHub Enterprise host is the user's call, not ours."""
     theirs = "cat /run/secrets/gh-token"
-    ex = FakeExecutor(scripts={"mise": Result(0, stdout=f"{theirs}\n")})
+    ex = FakeMise(value=theirs, present={"gh"})
     Mise().install(Ctx(os=MAC, ex=ex))
     assert _sets(ex) == []
 
 
 def test_linux_gets_the_same_treatment() -> None:
     """The rate limit is per IP, not per OS."""
-    ex = FakeExecutor(scripts={"mise": Result(1)}, present={"mise", "gh"})
+    ex = FakeMise(present={"mise", "gh"})
     Mise().install(Ctx(os=LINUX, ex=ex))
     assert _sets(ex) == [["mise", "settings", "set", _GH_CREDENTIAL_KEY, _GH_CREDENTIAL_CMD]]
 
@@ -82,32 +119,29 @@ def test_gh_arriving_after_mise_is_picked_up_by_the_next_run() -> None:
     """`devboost install base`, then `cli`: mise went in when there was no `gh`, so the
     credential command was skipped. Once `gh` is there verify says not done, and the
     install it triggers writes the setting."""
-    first = FakeExecutor(scripts={"mise": Result(1)}, present={"mise"})  # no gh yet
+    first = FakeMise(present={"mise"})  # no gh yet
     Mise().install(Ctx(os=LINUX, ex=first))
     assert _sets(first) == []
     assert Mise().verify(Ctx(os=LINUX, ex=first)) is True
 
-    later = FakeExecutor(scripts={"mise": Result(1)}, present={"mise", "gh"})
+    later = FakeMise(present={"mise", "gh"})
     assert Mise().verify(Ctx(os=LINUX, ex=later)) is False
     Mise().install(Ctx(os=LINUX, ex=later))
     assert _sets(later) == [["mise", "settings", "set", _GH_CREDENTIAL_KEY, _GH_CREDENTIAL_CMD]]
+    assert Mise().verify(Ctx(os=LINUX, ex=later)) is True
 
 
 @pytest.mark.parametrize("os_", [LINUX, MAC])
 def test_gh_before_mise_verifies_once_the_command_is_set(os_: OsInfo) -> None:
-    done = FakeExecutor(
-        scripts={"mise": Result(0, stdout=f"{_GH_CREDENTIAL_CMD}\n")}, present={"mise", "gh"}
-    )
+    done = FakeMise(value=_GH_CREDENTIAL_CMD, present={"mise", "gh"})
     assert Mise().verify(Ctx(os=os_, ex=done)) is True
-    unset = FakeExecutor(scripts={"mise": Result(1)}, present={"mise", "gh"})
+    unset = FakeMise(present={"mise", "gh"})
     assert Mise().verify(Ctx(os=os_, ex=unset)) is False
 
 
 def test_a_credential_command_the_user_chose_counts_as_applied() -> None:
     """install() keeps it, so verify must not ask for another install forever."""
-    ex = FakeExecutor(
-        scripts={"mise": Result(0, stdout="cat /run/secrets/gh-token\n")}, present={"mise", "gh"}
-    )
+    ex = FakeMise(value="cat /run/secrets/gh-token", present={"mise", "gh"})
     assert Mise().verify(Ctx(os=LINUX, ex=ex)) is True
 
 
@@ -115,3 +149,44 @@ def test_verify_without_mise_does_not_query_settings() -> None:
     ex = FakeExecutor(present={"gh"})
     assert Mise().verify(Ctx(os=LINUX, ex=ex)) is False
     assert GET not in ex.calls
+
+
+def test_a_mise_without_the_setting_warns_once_and_verifies(warned: list[str]) -> None:
+    """An older mise answers "Unknown setting". Nothing can be set there, so the step
+    does not apply: verify must not say "not done" forever and block every module that
+    requires mise."""
+    ex = FakeMise(known=False, present={"mise", "gh"})
+    ctx = Ctx(os=LINUX, ex=ex)
+    assert Mise().verify(ctx) is True
+    Mise().install(ctx)
+    assert Mise().verify(ctx) is True
+    assert _sets(ex) == []
+    assert len(warned) == 1 and _GH_CREDENTIAL_KEY in warned[0]
+
+
+def test_a_supported_setting_that_fails_to_set_is_an_error() -> None:
+    ex = FakeMise(set_code=1, present={"mise", "gh"})
+    with pytest.raises(InstallError, match="mise settings set"):
+        Mise().install(Ctx(os=LINUX, ex=ex))
+    assert Mise().verify(Ctx(os=LINUX, ex=ex)) is False
+
+
+def test_a_failing_settings_read_is_an_error_not_unset() -> None:
+    """Read as "unset" it would be answered with a set on a mise that cannot be read."""
+    ex = FakeMise(get_code=1, present={"mise", "gh"})
+    assert Mise().verify(Ctx(os=LINUX, ex=ex)) is False
+    with pytest.raises(InstallError, match="mise settings get"):
+        Mise().install(Ctx(os=LINUX, ex=ex))
+    assert _sets(ex) == []
+
+
+def test_setting_get_reads_both_forms_of_unset() -> None:
+    """Exit 0 with an empty line (this setting), and exit 1 "is not set" (an optional one,
+    mise 2026.5.7 and newer)."""
+    assert mise.setting_get(Ctx(os=LINUX, ex=FakeMise()), _GH_CREDENTIAL_KEY) is None
+    not_set = FakeExecutor(scripts={"mise": Result(
+        1, stderr=f"mise ERROR Setting [{_GH_CREDENTIAL_KEY}] is not set\n"
+    )})
+    assert mise.setting_get(Ctx(os=LINUX, ex=not_set), _GH_CREDENTIAL_KEY) is None
+    with pytest.raises(mise.UnknownSetting):
+        mise.setting_get(Ctx(os=LINUX, ex=FakeMise(known=False)), _GH_CREDENTIAL_KEY)
