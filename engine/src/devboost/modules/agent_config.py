@@ -73,14 +73,13 @@ class AgentConfig(Module):
         home = _home()
         src = settings.root / "dotfiles"
         targets = [home / t for t in AGENT_TARGETS]
-        for t in targets:
-            # chezmoi does not create a target's parents. 0700 because the source declares
-            # them private_, and naming only their children never applies that attribute.
-            t.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         # --force: never prompt on a changed target (see Dotfiles.install).
+        # --parent-dirs: chezmoi makes each target's parents itself, as whoever it runs as
+        # and with the source's private_ mode. Made here they would be this process's:
+        # root's in an account bootstrap, and the account's chezmoi could not write there.
         res = ctx.ex.run([
-            "chezmoi", "apply", "--force", "--source", str(src), "--destination", str(home),
-            *(str(t) for t in targets),
+            "chezmoi", "apply", "--force", "--parent-dirs",
+            "--source", str(src), "--destination", str(home), *(str(t) for t in targets),
         ])
         if not res.ok:
             raise InstallError(self.name, "chezmoi apply", res.code)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -10,7 +11,7 @@ import pytest
 from devboost.core.errors import InstallError
 from devboost.core.osinfo import OsInfo
 from devboost.core.settings import Settings, settings
-from devboost.exec.executor import FakeExecutor, Result
+from devboost.exec.executor import FakeExecutor, RealExecutor, Result
 from devboost.model import Ctx
 from devboost.modules.agent_config import AGENT_TARGETS, AgentConfig
 
@@ -44,6 +45,7 @@ class Chezmoi(FakeExecutor):
         res = super().run(argv, **kw)
         if res.ok and list(argv[:2]) == ["chezmoi", "apply"]:
             lock = Path(argv[argv.index("--destination") + 1]) / ".agents" / ".skill-lock.json"
+            lock.parent.mkdir(exist_ok=True)
             lock.write_text("{}", encoding="utf-8")
         return res
 
@@ -57,7 +59,8 @@ def test_install_applies_exactly_the_agent_targets(_hermetic: Path) -> None:
     AgentConfig().install(Ctx(FEDORA, ex))
     [call] = ex.calls
     assert call == [
-        "chezmoi", "apply", "--force", "--source", str(settings.root / "dotfiles"),
+        "chezmoi", "apply", "--force", "--parent-dirs",
+        "--source", str(settings.root / "dotfiles"),
         "--destination", str(_hermetic), *(str(_hermetic / t) for t in AGENT_TARGETS),
     ]
     assert AGENT_TARGETS == (
@@ -67,13 +70,34 @@ def test_install_applies_exactly_the_agent_targets(_hermetic: Path) -> None:
     assert not set(AGENT_TARGETS) & set(EXCLUDED)
 
 
-def test_install_creates_parent_dirs(_hermetic: Path) -> None:
-    AgentConfig().install(Ctx(FEDORA, Chezmoi()))
+def test_install_makes_no_target_directory_itself(_hermetic: Path) -> None:
+    """In an account bootstrap this process is root and chezmoi runs as the account: a
+    parent made here would be root's, mode 0700, and chezmoi could not write into it.
+    chezmoi makes them itself (`--parent-dirs`)."""
+    AgentConfig().install(Ctx(FEDORA, FakeExecutor()))
     for d in (".claude", ".agents", ".codex"):
-        assert (_hermetic / d).is_dir(), d
+        assert not (_hermetic / d).exists(), d
+
+
+@pytest.mark.skipif(shutil.which("chezmoi") is None, reason="chezmoi is not installed")
+def test_real_chezmoi_applies_the_six_targets_into_a_fresh_home(_hermetic: Path) -> None:
+    """The real chezmoi, a scratch source and a home with nothing in it."""
+    src = settings.root / "dotfiles"
+    for rel in ("private_dot_claude/executable_statusline.sh", "private_dot_codex/hooks/h.sh",
+                "private_dot_codex/hooks.json"):
+        (src / rel).parent.mkdir(parents=True, exist_ok=True)
+        (src / rel).write_text("{}", encoding="utf-8")
+    ctx = Ctx(FEDORA, RealExecutor())
+    AgentConfig().install(ctx)
+    for target in AGENT_TARGETS:
+        assert (_hermetic / target).exists() or (_hermetic / target).is_symlink(), target
+    for excluded in EXCLUDED:
+        assert not (_hermetic / excluded).exists(), excluded
+    assert not (_hermetic / ".bashrc").exists()
+    for d in (".claude", ".agents", ".codex"):
         # The source declares them private_: no full dotfiles apply fixes it later.
         assert (_hermetic / d).stat().st_mode & 0o777 == 0o700, d
-    assert (_hermetic / ".config" / "devboost").is_dir()
+    assert AgentConfig().verify(ctx) is True
 
 
 def test_verify_false_without_stamp_true_after_install(_hermetic: Path) -> None:
