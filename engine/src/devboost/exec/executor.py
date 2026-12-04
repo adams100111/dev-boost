@@ -377,6 +377,14 @@ class DemotingExecutor:
     the account's other identity variables are never carried: sudo sets them for the
     account.
 
+    sudo-rs (the default ``sudo`` of recent Ubuntu) takes the same three options. Its
+    sudo(8) documents ``-u user, --user=user`` and ``--preserve-env=list`` ("the
+    comma-separated list of environment variables to those preserved from the user's
+    environment"); only the bare ``-E`` is unsupported. ``-H`` is not in its man page:
+    its option parser accepts it and does nothing ("this option is ignored, since it is
+    the default for sudo-rs"), and its sudoers(5) says ``HOME`` is "initialized based on
+    the target user".
+
     Everything root starts here — a root-run (``sudo=True``) command, and the ``sudo`` that
     launches a demoted one — goes through the system-scoped form of the inner executor, so
     it is looked up on ``SYSTEM_PATH`` and never in a directory the account can write. The
