@@ -10,6 +10,7 @@ from devboost.model import Ctx
 
 FEDORA = OsInfo("fedora", "fedora", "x86_64")
 UBUNTU = OsInfo(distro="ubuntu", family="debian", arch="x86_64")
+ARCH = OsInfo(distro="arch", family="arch", arch="x86_64")
 
 
 def _ctx(os: OsInfo = FEDORA, **kw: object) -> Ctx:
@@ -182,6 +183,38 @@ def test_set_quota_ext4_enforces_when_active() -> None:
     status = usermgmt.set_quota(ctx, "dev", "/home/dev", "20G")
     assert status == "enforced"
     assert any(c[1] == "setquota" and "20G" in c for c in ctx.ex.calls)  # type: ignore[attr-defined]
+
+
+_EXT4_QUOTA_ON = {"findmnt": Result(0, stdout="ext4\n"), "quotaon": Result(0)}
+
+
+@pytest.mark.parametrize(
+    ("os_info", "package"),
+    [(FEDORA, "quota"), (UBUNTU, "quota")],
+    ids=["fedora", "debian"],
+)
+def test_quota_install_uses_quota_on_fedora_and_debian(os_info: OsInfo, package: str) -> None:
+    ctx = _ctx(os_info, scripts=dict(_EXT4_QUOTA_ON))  # no `setquota` on PATH
+    assert usermgmt.set_quota(ctx, "dev", "/home/dev", "20G") == "enforced"
+    installs = [c for c in ctx.ex.calls if "install" in c or "-S" in c]  # type: ignore[attr-defined]
+    assert len(installs) == 1 and installs[0][-1] == package
+
+
+def test_quota_install_uses_quota_tools_on_arch() -> None:
+    ctx = _ctx(ARCH, scripts=dict(_EXT4_QUOTA_ON))  # no `setquota` on PATH
+    assert usermgmt.set_quota(ctx, "dev", "/home/dev", "20G") == "enforced"
+    calls = ctx.ex.calls  # type: ignore[attr-defined]
+    installs = [c for c in calls if c[:2] == ["sudo", "pacman"]]
+    assert len(installs) == 1 and installs[0][-1] == "quota-tools"
+    assert not any("quota" in c for c in calls)  # never the Fedora/Debian name
+    assert any(c[1] == "setquota" and "20G" in c for c in calls)
+
+
+def test_quota_install_skipped_on_an_unsupported_os() -> None:
+    ctx = _ctx(OsInfo("void", "unknown", "x86_64"), scripts=dict(_EXT4_QUOTA_ON))
+    status = usermgmt.set_quota(ctx, "dev", "/home/dev", "20G")
+    assert status.startswith("skipped: cannot install quota tools")
+    assert not any("setquota" in c for c in ctx.ex.calls)  # type: ignore[attr-defined]
 
 
 def test_set_quota_unsupported_fs_skips() -> None:

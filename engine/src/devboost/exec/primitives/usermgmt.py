@@ -202,7 +202,11 @@ def clear_slice(ctx: Ctx, uid: int) -> None:
 # ---------------------------------------------------------------------------
 
 from devboost.core.errors import InstallError, UnsupportedOS  # noqa: E402
+from devboost.core.osinfo import OsMap  # noqa: E402
 from devboost.exec.primitives import pkg  # noqa: E402
+
+#: The package that ships ``setquota``. No default: an OS without an entry is "skipped".
+_QUOTA_PKG: OsMap[str] = OsMap(fedora="quota", debian="quota", arch="quota-tools")
 
 
 def fstype_of(ctx: Ctx, path: str) -> str:
@@ -231,7 +235,7 @@ def set_quota(ctx: Ctx, user: str, home: str, size: str) -> str:
             return f"skipped: quota not enabled on {mnt} (needs usrquota mount + reboot)"
         if not ctx.ex.which("setquota"):
             try:
-                pkg.install(ctx, "quota")
+                pkg.install(ctx, _QUOTA_PKG)
             except (InstallError, UnsupportedOS) as exc:
                 return f"skipped: cannot install quota tools — {exc}"
         ctx.ex.run(["setquota", "-u", user, "0", size, "0", "0", mnt], sudo=True)

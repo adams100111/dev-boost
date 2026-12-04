@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from devboost.accounts import reconcile
 from devboost.accounts.config import ManagedUser
 from devboost.core.osinfo import OsInfo
@@ -7,10 +9,11 @@ from devboost.exec.executor import FakeExecutor, Result
 from devboost.model import Ctx
 
 FEDORA = OsInfo("fedora", "fedora", "x86_64")
+ARCH = OsInfo(distro="arch", family="arch", arch="x86_64")
 
 
-def _ctx(**kw: object) -> Ctx:
-    return Ctx(os=FEDORA, ex=FakeExecutor(**kw))  # type: ignore[arg-type]
+def _ctx(os: OsInfo = FEDORA, **kw: object) -> Ctx:
+    return Ctx(os=os, ex=FakeExecutor(**kw))  # type: ignore[arg-type]
 
 
 def _user(**over: object) -> ManagedUser:
@@ -29,6 +32,20 @@ def test_apply_user_creates_and_caps() -> None:
     calls = ctx.ex.calls  # type: ignore[attr-defined]
     assert ["sudo", "useradd", "-m", "-s", "/bin/bash", "dev"] in calls
     assert any(c[1:4] == ["systemctl", "set-property", "user-1005.slice"] for c in calls)
+
+
+@pytest.mark.parametrize("os_info", [FEDORA, ARCH], ids=["fedora", "arch"])
+def test_create_user_and_caps_on_arch_family(os_info: OsInfo) -> None:
+    ctx = _ctx(os_info, scripts={"getent": Result(2), "id": Result(0, stdout="1005\n")})
+    reconcile.apply_user(ctx, _user())
+    calls = ctx.ex.calls  # type: ignore[attr-defined]
+    assert ["sudo", "useradd", "-m", "-s", "/bin/bash", "dev"] in calls
+    assert ["sudo", "tee", "/etc/systemd/system/user-1005.slice.d/50-devboost.conf"] in calls
+    props = [c for c in calls if c[1:4] == ["systemctl", "set-property", "user-1005.slice"]]
+    assert len(props) == 1
+    assert props[0][4:] == [
+        f"MemoryHigh={int(4 * 1024**3 * 0.9)}", "MemoryMax=4G", "CPUQuota=50%", "TasksMax=200",
+    ]
 
 
 def test_apply_user_nopasswd_writes_sudoers() -> None:
