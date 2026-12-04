@@ -193,8 +193,8 @@ def test_a_pending_kill_is_tried_again_when_no_right_is_lost_this_time(
         _index(ex, "sudo", "usermod", "-L"),
         _index(ex, "sudo", "systemctl", "set-property"),
         _index(ex, "sudo", "pkill", "-KILL"),
-        _index(ex, "sudo", "rm", "-f", str(marker)),
-        _index(ex, "sudo", "usermod", "-U", "dev"),
+        _index(ex, "sudo", "usermod", "-e", "", "dev"),
+        _index(ex, "sudo", "rm", "-f", str(marker)),  # last: a failed unlock is retried
         _index(ex, "sudo", "--user=dev"),
     ]
     assert order == sorted(order)
@@ -292,3 +292,73 @@ def test_enable_without_a_pending_kill_unlocks_and_kills_nothing() -> None:
     ex = _ex(["dev"])
     reconcile.enable_user(Ctx(os=FEDORA, ex=ex), _user())
     assert _has(ex, "sudo", "usermod", "-U", "dev") and not _killed(ex)
+
+
+# --- the marker covers the whole sequence: written before a right goes, removed last ------
+
+STAGE_FILE = "/etc/sudoers.d/.devboost-stage"
+
+
+def test_the_marker_is_written_and_the_account_locked_before_a_group_is_removed() -> None:
+    """Caps fail after the group went: without the marker the next apply would see
+    nothing lost, and the processes that hold the group would live on."""
+    ex = _ex(["dev docker", "dev docker", "dev"], **{"systemctl set-property": [Result(1)]})
+    with pytest.raises(AccountsError, match="resource caps"):
+        reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(), drop_groups=("docker",))
+    marker = str(reconcile.kill_marker("dev"))
+    removed = _index(ex, "sudo", "gpasswd", "-d", "dev", "docker")
+    assert _index(ex, "sudo", "touch", marker) < _index(ex, "sudo", "usermod", "-L") < removed
+    assert not _has(ex, "sudo", "rm", "-f", marker) and not _has(ex, "sudo", "usermod", "-U")
+
+
+def test_the_marker_is_written_before_a_sudo_rule_is_narrowed() -> None:
+    had = [Result(0, stdout="#1005 ALL=(ALL) NOPASSWD: /usr/bin/a, /usr/bin/b\n")]
+    ex = _ex(["dev"], visudo=[Result(1)], **{"cat /etc/sudoers.d/devboost-dev": had})
+    user = _user(privilege="allowlist", sudo_commands=("/usr/bin/a",))
+    with pytest.raises(AccountsError, match="visudo"):
+        reconcile.apply_user(Ctx(os=FEDORA, ex=ex), user)
+    marker = str(reconcile.kill_marker("dev"))
+    assert _index(ex, "sudo", "touch", marker) < _index(ex, "sudo", "tee", STAGE_FILE)
+    assert not _has(ex, "sudo", "rm", "-f", marker)
+
+
+def test_the_marker_outlives_an_unlock_that_fails() -> None:
+    ex = _ex(["dev wheel", "dev"], **{"usermod -e": [Result(1)]})
+    with pytest.raises(AccountsError, match="unlock"):
+        reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert _killed(ex)
+    assert not _has(ex, "sudo", "rm", "-f", str(reconcile.kill_marker("dev")))
+
+
+@pytest.mark.parametrize(
+    ("fails", "error"),
+    [({"systemctl set-property": [Result(1)]}, "resource caps"),
+     ({"id -nG dev": [Result(1)]}, "groups")],
+)
+def test_a_disabled_account_is_locked_and_killed_even_when_tightening_fails(
+    fails: dict[str, list[Result]], error: str
+) -> None:
+    ex = _ex(["dev"], **fails)
+    with pytest.raises(AccountsError, match=error):
+        reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(enabled=False))
+    assert _index(ex, "sudo", "usermod", "-L") < _index(ex, "sudo", "pkill", "-KILL")
+    assert not _has(ex, "sudo", "usermod", "-U")
+
+
+def test_a_disabled_account_has_lost_its_rights_and_is_capped_before_a_kill_that_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stuck(monkeypatch)
+    ex = _ex(["dev wheel", "dev"], pgrep=[Result(0)])
+    with pytest.raises(AccountsError, match="still has processes"):
+        reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(enabled=False))
+    marker = str(reconcile.kill_marker("dev"))
+    order = [
+        _index(ex, "sudo", "touch", marker),
+        _index(ex, "sudo", "usermod", "-L"),
+        _index(ex, "sudo", "gpasswd", "-d", "dev", "wheel"),
+        _index(ex, "sudo", "systemctl", "set-property", "user-1005.slice"),
+        _index(ex, "sudo", "pkill", "-KILL"),
+    ]
+    assert order == sorted(order)
+    assert not _has(ex, "sudo", "rm", "-f", marker)

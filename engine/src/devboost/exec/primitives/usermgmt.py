@@ -347,15 +347,20 @@ def in_admin_group(ctx: Ctx, user: str) -> bool:
     return bool(groups_of(ctx, user) & set(ADMIN_GROUPS))
 
 
-def remove_from_groups(ctx: Ctx, user: str, groups: Iterable[str]) -> list[str]:
+def remove_from_groups(
+    ctx: Ctx, user: str, groups: Iterable[str], *, hold: Callable[[], None] | None = None
+) -> list[str]:
     """Take *user* out of each of *groups* it is in; return the ones it was taken out of.
 
     The membership is read before and after. A group the account is still in afterwards
-    raises ``AccountsError``; nothing is reported for a group it was never in.
+    raises ``AccountsError``; nothing is reported for a group it was never in. *hold* is
+    called once there is a group to take away, before the first one goes.
     """
     wanted = list(groups)
     before = groups_of(ctx, user)
     removed = [g for g in wanted if g in before]
+    if removed and hold is not None:
+        hold()
     for group in removed:
         ctx.ex.run(["gpasswd", "-d", user, group], sudo=True)
     if removed:
@@ -371,9 +376,11 @@ def add_admin_group(ctx: Ctx, user: str) -> None:
         raise AccountsError(f"failed adding {user!r} to admin group (exit {res.code})")
 
 
-def remove_admin_group(ctx: Ctx, user: str) -> list[str]:
+def remove_admin_group(
+    ctx: Ctx, user: str, *, hold: Callable[[], None] | None = None
+) -> list[str]:
     """Out of every admin group this host has; the groups it was really taken out of."""
-    return remove_from_groups(ctx, user, ADMIN_GROUPS)
+    return remove_from_groups(ctx, user, ADMIN_GROUPS, hold=hold)
 
 
 _NOT_ALLOWED = "is not allowed to run sudo"

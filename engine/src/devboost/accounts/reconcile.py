@@ -24,22 +24,29 @@ def _sudo_commands(content: str | None) -> set[str]:
     return {c.strip() for c in content.split("NOPASSWD:", 1)[1].split(",") if c.strip()}
 
 
-def _apply_privilege(ctx: Ctx, user: ManagedUser, uid: int) -> list[str]:
+def _apply_privilege(
+    ctx: Ctx, user: ManagedUser, uid: int, hold: Callable[[], None]
+) -> list[str]:
     """Set the account's sudo tier; return the rights it had and lost (for the caller
-    to act on: they are still held by whatever the account is running)."""
+    to act on: they are still held by whatever the account is running). *hold* is
+    called before the first of them goes."""
     lost: list[str] = []
     if user.privilege in ("full", "nopasswd"):
         um.add_admin_group(ctx, user.name)
     else:
-        lost += [f"the {group} group" for group in um.remove_admin_group(ctx, user.name)]
+        groups = um.remove_admin_group(ctx, user.name, hold=hold)
+        lost += [f"the {group} group" for group in groups]
     content = um.sudoers_content(f"#{uid}", user.privilege, user.sudo_commands)
     had, has = _sudo_commands(um.read_sudoers(ctx, user.name)), _sudo_commands(content)
+    gone = set() if "ALL" in has else had - has
+    if gone:
+        hold()
     if content is None:
         um.remove_sudoers(ctx, user.name)
     else:
         um.write_sudoers(ctx, user.name, content)
-    if "ALL" not in has and had - has:
-        lost.append("sudo without a password for " + ", ".join(sorted(had - has)))
+    if gone:
+        lost.append("sudo without a password for " + ", ".join(sorted(gone)))
     return lost
 
 
@@ -76,16 +83,23 @@ def kill_marker(name: str) -> Path:
 
 
 def _tighten(
-    ctx: Ctx, user: ManagedUser, uid: int, drop_groups: tuple[str, ...], check_sudo: bool
+    ctx: Ctx,
+    user: ManagedUser,
+    uid: int,
+    drop_groups: tuple[str, ...],
+    check_sudo: bool,
+    hold: Callable[[], None] = lambda: None,
 ) -> list[str]:
     """Take from an account that exists what it must not have; return what it lost.
 
-    The sudo tier and the groups. When the account should have no sudo, and either
-    something was removed or the caller asks (*check_sudo*), sudo itself is asked what
-    the account may still run, before anything that can fail.
+    The sudo tier and the groups. *hold* is called before the first right goes (an
+    account that is already held passes none). When the account should have no sudo,
+    and either something was removed or the caller asks (*check_sudo*), sudo itself is
+    asked what the account may still run, before anything that can fail.
     """
-    lost = _apply_privilege(ctx, user, uid)
-    lost += [f"the {group} group" for group in um.remove_from_groups(ctx, user.name, drop_groups)]
+    lost = _apply_privilege(ctx, user, uid, hold)
+    dropped = um.remove_from_groups(ctx, user.name, drop_groups, hold=hold)
+    lost += [f"the {group} group" for group in dropped]
     if user.privilege == "none" and (lost or check_sudo):
         report_other_sudo(ctx, user)
     return lost
@@ -97,15 +111,25 @@ def _root(ctx: Ctx, *argv: str) -> None:
         raise AccountsError(f"{' '.join(argv)} failed (exit {res.code})")
 
 
-def _kill(ctx: Ctx, user: ManagedUser, uid: int) -> None:
-    """End what the account runs; the caller has locked it.
+def _hold(ctx: Ctx, user: ManagedUser) -> None:
+    """Write the marker, then lock the account: the start of every sequence that ends
+    its processes.
 
-    The marker is written before the kill and removed only after its proof, so a kill
-    that does not finish (or a run that is interrupted) is tried again by the next
-    apply or enable, whatever that one removes.
+    The marker is there before the first right is removed and goes only when the whole
+    sequence is over (``_release``). A run that fails or is interrupted anywhere in
+    between leaves it, and the next apply or enable does the sequence again, whatever
+    that one removes.
     """
-    marker = str(kill_marker(user.name))
-    _root(ctx, "touch", marker)
+    _root(ctx, "touch", str(kill_marker(user.name)))
+    um.lock(ctx, user.name)
+
+
+def _release(ctx: Ctx, user: ManagedUser) -> None:
+    _root(ctx, "rm", "-f", str(kill_marker(user.name)))
+
+
+def _kill(ctx: Ctx, user: ManagedUser, uid: int) -> None:
+    """End what the account runs; the caller holds it (``_hold``)."""
     try:
         um.end_processes(ctx, user.name, uid)
     except AccountsError as exc:
@@ -113,7 +137,6 @@ def _kill(ctx: Ctx, user: ManagedUser, uid: int) -> None:
             f"{exc}. {user.name} stays locked and without the rights that were removed; "
             "the next `devboost accounts apply` (or re-run) tries again"
         ) from exc
-    _root(ctx, "rm", "-f", marker)
 
 
 def _end_processes(ctx: Ctx, user: ManagedUser, uid: int, lost: list[str]) -> None:
@@ -121,10 +144,11 @@ def _end_processes(ctx: Ctx, user: ManagedUser, uid: int, lost: list[str]) -> No
 
     A group or a sudo rule that is removed stays in every process the account already
     runs (credentials are read when a process starts). The account is unlocked only
-    after a clean kill (``_kill``).
+    after a clean kill, and the marker goes last: an unlock that fails is tried again.
     """
     _kill(ctx, user, uid)
     um.unlock(ctx, user.name)
+    _release(ctx, user)
     why = f"lost {', '.join(lost)}" if lost else "an earlier run could not end its processes"
     log.warn(
         f"{user.name}: {why}; its sessions and processes were ended, because a running "
@@ -147,21 +171,23 @@ def apply_user(
     linger) is applied before the first such command, and a re-apply can always tighten
     the account. The key write raises ``AccountsError`` when the account blocks it.
 
-    When a right was removed, or an earlier kill is still pending (``kill_marker``),
-    the account's processes are ended. Before that kill the account is locked, without
+    When a right is about to be removed, or an earlier sequence did not finish
+    (``kill_marker``), the account is held (``_hold``: marker, lock) before anything is
+    taken from it, and its processes are ended. Before that kill it is locked, without
     the rights and capped, so a kill that fails leaves it that way (``_end_processes``).
 
     *drop_groups* are groups the account must not be in (a runner without container
-    access: ``docker``). A disabled account is tightened the same way, then locked.
+    access: ``docker``). A disabled account is locked first, then tightened the same
+    way, and its processes are ended whatever the tightening did (``disable_user``).
     *check_sudo* has the account's remaining sudo rights checked and reported even when
     nothing was removed (a create, an adoption, every `runner` run).
     """
     if not user.enabled:
-        if um.exists(ctx, user.name):
-            uid = um.uid_of(ctx, user.name)
+        def tighten(uid: int) -> None:
             _tighten(ctx, user, uid, drop_groups, check_sudo)
             um.set_slice(ctx, uid, ram=user.ram, cpu=user.cpu, tasks=user.tasks)
-        disable_user(ctx, user)
+
+        disable_user(ctx, user, tighten=tighten)
         return
     home = home_of(user)
     shell = "/usr/sbin/nologin" if user.lock_shell else user.shell
@@ -171,12 +197,19 @@ def apply_user(
     else:
         um.ensure_user(ctx, user.name, shell=shell)
     uid = um.uid_of(ctx, user.name)
-    lost = _tighten(ctx, user, uid, drop_groups, check_sudo)
-    kill = bool(lost) or kill_marker(user.name).exists()
-    if kill:
-        um.lock(ctx, user.name)
+    held = False
+
+    def hold() -> None:
+        nonlocal held
+        if not held:
+            _hold(ctx, user)
+            held = True
+
+    if kill_marker(user.name).exists():
+        hold()
+    lost = _tighten(ctx, user, uid, drop_groups, check_sudo, hold)
     um.set_slice(ctx, uid, ram=user.ram, cpu=user.cpu, tasks=user.tasks)
-    if kill:
+    if held:
         _end_processes(ctx, user, uid, lost)
     if user.disk is not None:
         status = um.set_quota(ctx, user.name, home, user.disk)
@@ -188,19 +221,30 @@ def apply_user(
         bootstrap(ctx, user)
 
 
-def disable_user(ctx: Ctx, user: ManagedUser) -> None:
+def disable_user(
+    ctx: Ctx, user: ManagedUser, *, tighten: Callable[[int], None] | None = None
+) -> None:
     """Lock the account and leave none of its processes running.
 
-    Locked first, so nothing new can log in while the rest is ended. Linger is turned
-    off: a lingering user's manager is started again at boot, with the account's own
-    units. ``enable`` re-applies the account, which turns linger back on.
+    Held first (``_hold``), so nothing new can log in while the rest is ended. Linger
+    is turned off: a lingering user's manager is started again at boot, with the
+    account's own units. ``enable`` re-applies the account, which turns linger back on.
+
+    *tighten* (``apply_user``: the rights and the caps) runs on the locked account,
+    before the kill, so a kill that fails leaves it without them. The kill is tried even
+    when *tighten* fails; its error is raised afterwards.
     """
     if not um.exists(ctx, user.name):
         return
-    uid = um.uid_of(ctx, user.name)
-    um.lock(ctx, user.name)
+    _hold(ctx, user)
     um.disable_linger(ctx, user.name)
-    _kill(ctx, user, uid)
+    uid = um.uid_of(ctx, user.name)
+    try:
+        if tighten is not None:
+            tighten(uid)
+    finally:
+        _kill(ctx, user, uid)
+    _release(ctx, user)
 
 
 def enable_user(ctx: Ctx, user: ManagedUser) -> None:

@@ -531,5 +531,6 @@ def test_a_rerun_ends_processes_an_earlier_run_could_not_end(
     calls = spies.ex.calls
     kill = calls.index(["sudo", "pkill", "-KILL", "-u", "1005"])
     assert calls.index(["sudo", "usermod", "-L", "--expiredate", "1", "runner"]) < kill
-    assert kill < calls.index(["sudo", "rm", "-f", str(marker)]) \
-        < calls.index(["sudo", "usermod", "-U", "runner"])
+    # The marker goes last: an unlock that fails is tried again by the next run.
+    assert kill < calls.index(["sudo", "usermod", "-U", "runner"]) \
+        < calls.index(["sudo", "rm", "-f", str(marker)])
