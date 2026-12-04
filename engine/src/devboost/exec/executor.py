@@ -291,8 +291,18 @@ def account_name_problem(name: str) -> str | None:
     return None
 
 
+#: The shell of everything root starts as an account: the system's, by absolute path. It
+#: is never looked up on a PATH, so it is never the account's own ``~/.local/bin/sh``.
+_SYSTEM_SH = "/bin/sh"
+#: The account's ``~/.local/bin`` and mise shims, then the PATH sudo gave. ``$HOME`` is
+#: expanded by the shell that runs as the account (``sudo -H`` set it), never by root.
+_ACCOUNT_PATH = 'PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH"'
 #: How a demoted ``which`` asks its question; the name looked up follows as one argument.
-_WHICH_PROBE = ("sh", "-c", 'command -v "$1" >/dev/null', "sh")
+#: ``command -v`` is a builtin of that one shell: the probe starts no other program.
+_WHICH_PROBE = f'{_ACCOUNT_PATH}; command -v "$1" >/dev/null'
+#: Seconds a probe may take. An account controls its own PATH directories (a FIFO or a
+#: dead network mount there can block a lookup); root's run must not wait on it for ever.
+_PROBE_TIMEOUT = 15.0
 
 
 @dataclass
@@ -320,7 +330,7 @@ class AccountFakeExecutor(FakeExecutor):
             argv, sudo=sudo, stdin=stdin, env=env, cwd=cwd, interactive=interactive,
             timeout=timeout,
         )
-        if tuple(argv[-5:-1]) == _WHICH_PROBE:
+        if list(argv[-3:-1]) == [_WHICH_PROBE, "sh"]:
             return Result(0 if argv[-1] in self.present else 1)
         return result
 
@@ -335,13 +345,19 @@ class DemotingExecutor:
     as an option of its own, and it is checked first (``account_name_problem``): sudo(8)
     reads a name that starts with ``#`` as a uid in either form.
 
-    A demoted command runs through the system's ``sh`` (which ``sudo`` finds on its own
-    PATH), running as the account, with the account's user-level tool dirs put first on
-    PATH. ``sudo`` looks a command up in — and hands it — sudoers'
+    A demoted command runs through the system's ``/bin/sh``, running as the account,
+    with the account's user-level tool dirs put first on PATH. ``sudo`` looks a command
+    up in — and hands it — sudoers'
     ``secure_path`` where one is set (the stock Fedora and Debian/Ubuntu sudoers), which
     holds no home directory, so a tool the bootstrap just installed for the account would
-    otherwise be "command not found". ``which`` asks the same question the same way: it is
-    true only when the account can run the command, whatever root has.
+    otherwise be "command not found". ``which`` asks the same question on the same PATH,
+    inside that one system shell: it is true only when the account can run the command,
+    whatever root has.
+
+    That PATH is for the account's own tools only. A script root wrote for its own
+    purposes (writing the account's ``authorized_keys``) goes through ``run_script``:
+    the same system shell, with ``SYSTEM_PATH`` and nothing else, so its ``cat``,
+    ``mkdir`` or ``chmod`` is never a program the account put in ``~/.local/bin``.
 
     Nothing from the caller reaches the shell text: ``$HOME`` is expanded by that shell,
     as the account (``sudo -H`` sets it from the passwd entry), and the command is passed as
@@ -364,8 +380,7 @@ class DemotingExecutor:
     account's dirs exist only inside the shell that runs as the account.
     """
 
-    #: The account's ``~/.local/bin`` and mise shims, then the PATH sudo gave.
-    _AS_ACCOUNT = 'PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH" exec "$@"'
+    _AS_ACCOUNT = f'{_ACCOUNT_PATH} exec "$@"'
     _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
     #: What sudo sets for the account from its passwd entry (and the wrapper, for PATH).
     #: A caller's value for one of these is root's view and is never carried.
@@ -394,13 +409,29 @@ class DemotingExecutor:
                 argv, sudo=False, stdin=stdin, env=env, cwd=cwd, interactive=interactive,
                 timeout=timeout,
             )
-        wrapped = [
-            "sudo", f"--user={self._user}", "-H", *self._carry(env),
-            "sh", "-c", self._AS_ACCOUNT, "sh", *argv,
-        ]
+        wrapped = [*self._sudo(env), _SYSTEM_SH, "-c", self._AS_ACCOUNT, "sh", *argv]
         return self._inner.run(
             wrapped, sudo=False, stdin=stdin, env=env, cwd=cwd, interactive=interactive,
             timeout=timeout,
+        )
+
+    def _sudo(self, env: Mapping[str, str] | None = None) -> list[str]:
+        return ["sudo", f"--user={self._user}", "-H", *self._carry(env)]
+
+    def run_script(
+        self, script: str, *args: str, stdin: str | None = None, timeout: float
+    ) -> Result:
+        """Run *script*, written by root for root's purposes, as the account.
+
+        The system shell with ``SYSTEM_PATH`` only: no tool the script names is looked
+        up in a directory the account can write. *script* is constant text; anything
+        that varies goes in *args* (``$1`` …) or on *stdin*. The timeout is required:
+        the script works in the account's own directories, where the account decides
+        what a name is.
+        """
+        text = f"PATH={SYSTEM_PATH}; export PATH; {script}"
+        return self._inner.run(
+            [*self._sudo(), _SYSTEM_SH, "-c", text, "sh", *args], stdin=stdin, timeout=timeout
         )
 
     def _carry(self, env: Mapping[str, str] | None) -> list[str]:
@@ -412,7 +443,8 @@ class DemotingExecutor:
         return [f"--preserve-env={','.join(names)}"] if names else []
 
     def which(self, cmd: str) -> bool:
-        return self.run([*_WHICH_PROBE, cmd]).ok
+        probe = [*self._sudo(), _SYSTEM_SH, "-c", _WHICH_PROBE, "sh", cmd]
+        return self._inner.run(probe, timeout=_PROBE_TIMEOUT).ok
 
 
 class NoPromptSudoExecutor:

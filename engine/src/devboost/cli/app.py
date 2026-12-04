@@ -324,7 +324,7 @@ def brain(
     """Provision the sandboxed brain: install brain-host tools + the capped devbrain account."""
     from devboost.accounts import bootstrap as bs
     from devboost.accounts import reconcile
-    from devboost.cli.accounts import load_registry
+    from devboost.cli.accounts import apply_one, load_registry
     from devboost.cli.brain import default_ssh_keys, devbrain_user
 
     # 1) host-level brain tools (sudo): mosh, caddy, crossarch-build.
@@ -343,10 +343,10 @@ def brain(
     users["devbrain"] = user
     if not dry_run:
         reconcile.save(ctx, users)
-        if apply_:
-            reconcile.apply_user(
-                ctx, user, bootstrap=lambda c, u: bs.bootstrap_user(c, u, root=root)
-            )
+        if apply_ and not apply_one(
+            ctx, user, bootstrap=lambda c, u: bs.bootstrap_user(c, u, root=root)
+        ):
+            raise typer.Exit(1)
     log.info(
         "review devbrain caps for this box (ram/cpu/disk/tasks) — production headroom "
         "matters: devboost accounts edit devbrain"

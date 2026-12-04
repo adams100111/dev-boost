@@ -11,7 +11,7 @@ from devboost.exec.executor import AccountFakeExecutor, FakeExecutor
 from devboost.model import Ctx
 
 _WRAP = [
-    "sudo", "--user=dev", "-H", "sh", "-c",
+    "sudo", "--user=dev", "-H", "/bin/sh", "-c",
     'PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH" exec "$@"', "sh",
 ]
 

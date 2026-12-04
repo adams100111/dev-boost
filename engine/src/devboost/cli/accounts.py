@@ -111,13 +111,13 @@ def create(
     _refuse_system_account(ctx, user.name, "adopt")
     users[user.name] = user
     _save_local(users)
-    if apply_:
-        reconcile.apply_user(
-            ctx,
-            user,
-            bootstrap=(lambda c, u: bs.bootstrap_user(c, u, root=settings.root))
-            if user.bootstrap_profiles else None,
-        )
+    if apply_ and not apply_one(
+        ctx,
+        user,
+        bootstrap=(lambda c, u: bs.bootstrap_user(c, u, root=settings.root))
+        if user.bootstrap_profiles else None,
+    ):
+        raise typer.Exit(1)
     log.ok(f"{user.name}: created")
     hint = provisioning_hint(user.bootstrap_profiles)
     if hint:
@@ -144,7 +144,8 @@ def edit(name: str) -> None:
     updated = run_form(default=_require(users, name))
     users[name] = updated
     _save_local(users)
-    reconcile.apply_user(_ctx(), updated)
+    if not apply_one(_ctx(), updated):
+        raise typer.Exit(1)
     log.ok(f"{name}: updated")
 
 
@@ -166,7 +167,11 @@ def enable(name: str) -> None:
     user = _with_enabled(_require(users, name), True)
     users[name] = user
     _save_local(users)
-    reconcile.enable_user(_ctx(), user)
+    try:
+        reconcile.enable_user(_ctx(), user)
+    except AccountsError as exc:
+        log.error(f"{name}: {exc}")
+        raise typer.Exit(1) from exc
     log.ok(f"{name}: enabled")
 
 
@@ -230,9 +235,27 @@ def apply(name: Annotated[str, typer.Argument(help="user (blank = all)")] = "") 
     users = load_registry()
     ctx = _ctx()
     targets = [_require(users, name)] if name else list(users.values())
-    for u in targets:
-        reconcile.apply_user(ctx, u)
+    # Every user is applied, whatever happened to the one before; failures are reported
+    # per user and make the exit code non-zero at the end.
+    failed = [u.name for u in targets if not apply_one(ctx, u)]
+    if not name:
+        failed += [repr(bad) for bad in users.invalid]  # reported by load_registry
+    if failed:
+        log.error(f"{len(failed)} user(s) not applied: {', '.join(failed)}")
+        raise typer.Exit(1)
     log.ok(f"applied {len(targets)} user(s)")
+
+
+def apply_one(
+    ctx: Ctx, user: ManagedUser, *, bootstrap: reconcile.Bootstrap | None = None
+) -> bool:
+    """Apply one user; a failed step is reported for that user, never raised."""
+    try:
+        reconcile.apply_user(ctx, user, bootstrap=bootstrap)
+    except AccountsError as exc:
+        log.error(f"{user.name}: {exc}")
+        return False
+    return True
 
 
 def _privilege(value: str) -> Privilege:

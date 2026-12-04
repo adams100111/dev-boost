@@ -183,3 +183,67 @@ def test_deleting_a_system_account_is_refused(  # type: ignore[no-untyped-def]
     assert result.exit_code == 2 and "system account" in result.output
     assert not [c for c in box.calls if c[:2] == ["sudo", "userdel"] or "pkill" in c]
     assert "dev" in _stored(tmp_path)
+
+
+# --- apply: one account that blocks its key write does not stop the others -----------
+
+
+def _two_users_with_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocked: str):  # type: ignore[no-untyped-def]
+    from collections.abc import Sequence
+    from typing import Any
+
+    from devboost.accounts.config import dump_users_toml
+    from devboost.accounts.form import merge_flags
+    from devboost.core.osinfo import OsInfo
+    from devboost.exec.executor import FakeExecutor, Result
+    from devboost.model import Ctx
+
+    class _Blocked(FakeExecutor):
+        def run(self, argv: Sequence[str], **kw: Any) -> Result:
+            result = super().run(argv, **kw)
+            if list(argv[:2]) == ["sudo", f"--user={blocked}"]:
+                return Result(1, stderr="mkdir: cannot create directory: File exists")
+            return result
+
+    def user(name: str):  # type: ignore[no-untyped-def]
+        return merge_flags(
+            name, ram="2G", cpu=None, disk=None, tasks=None, privilege="none",
+            sudo_commands=(), shell="/bin/bash", lock_shell=False, linger=False,
+            ssh_keys=("ssh-ed25519 AAAA faisal@laptop",), bootstrap_profiles=(),
+        )
+
+    users = tmp_path / "users.toml"
+    users.write_text(
+        dump_users_toml({"dev": user("dev"), "ops": user("ops")}), encoding="utf-8"
+    )
+    monkeypatch.setenv("DEVBOOST_USERS_PATH", str(users))
+    ex = _Blocked(scripts={"id": Result(0, stdout="1005\n")})
+    ctx = Ctx(os=OsInfo("fedora", "fedora", "x86_64"), ex=ex)
+    monkeypatch.setattr("devboost.cli.accounts._ctx", lambda: ctx)
+    return ex
+
+
+def test_apply_reports_a_blocked_account_and_still_applies_the_others(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ex = _two_users_with_keys(tmp_path, monkeypatch, blocked="dev")
+    result = runner.invoke(app, ["accounts", "apply"])
+    assert result.exit_code == 1 and "Traceback" not in result.output
+    assert "dev" in result.output and "authorized_keys" in result.output
+    caps = [c for c in ex.calls if c[1:3] == ["systemctl", "set-property"]]
+    assert len(caps) == 2  # both accounts got their caps, the blocked one included
+    assert [c for c in ex.calls if c[:2] == ["sudo", "--user=ops"]]  # ops got its keys
+
+
+def test_apply_exits_zero_when_every_account_applied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _two_users_with_keys(tmp_path, monkeypatch, blocked="nobody-is")
+    result = runner.invoke(app, ["accounts", "apply"])
+    assert result.exit_code == 0 and "applied 2 user(s)" in result.output
+
+
+def test_apply_all_counts_an_unusable_entry_as_a_failure(box, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+    result = runner.invoke(app, ["accounts", "apply"])
+    assert result.exit_code == 1
+    assert any(c[1:3] == ["systemctl", "set-property"] for c in box.calls)  # dev was applied

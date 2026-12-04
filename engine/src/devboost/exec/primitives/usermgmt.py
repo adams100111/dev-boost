@@ -61,28 +61,41 @@ def ensure_user(ctx: Ctx, user: str, *, shell: str, home: str | None = None) -> 
             raise AccountsError(f"could not hand {home} to {user!r} (exit {own.code})")
 
 
-#: Runs as the account; `$1` is its ~/.ssh and the keys arrive on stdin.
+#: Runs as the account (``DemotingExecutor.run_script``); the keys arrive on stdin.
+#: ``$HOME`` is the passwd home (``sudo -H``), wherever that is. The keys go to a new
+#: file that is then renamed over ``authorized_keys``: a FIFO or a link the account put
+#: under that name is replaced, never opened or followed. A directory there is refused
+#: (``mv`` would move the file into it).
 _WRITE_KEYS = (
-    'umask 077 && mkdir -p "$1" && chmod 700 "$1" && cat > "$1/authorized_keys" '
-    '&& chmod 600 "$1/authorized_keys"'
+    'umask 077; d="$HOME/.ssh"; mkdir -p "$d" && chmod 700 "$d" || exit 1; '
+    'if [ -d "$d/authorized_keys" ]; then '
+    'echo "$d/authorized_keys is a directory" >&2; exit 1; fi; '
+    'tmp=$(mktemp "$d/authorized_keys.XXXXXX") || exit 1; '
+    'cat > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$d/authorized_keys" && exit 0; '
+    'rm -f "$tmp"; exit 1'
 )
+#: Seconds the key write may take. It works in a directory the account owns.
+_KEYS_TIMEOUT = 30.0
 
 
-def set_authorized_keys(ctx: Ctx, user: str, home: str, keys: tuple[str, ...]) -> None:
+def set_authorized_keys(ctx: Ctx, user: str, keys: tuple[str, ...]) -> None:
     """Write *keys* to the account's ``~/.ssh/authorized_keys``, as the account.
 
     The account owns ``~/.ssh`` and can put any link there. Root writing or chowning by
     path would follow it (`authorized_keys -> /etc/shadow`); the account's own write is
     held to the account's rights by the kernel. Keys go on stdin, never in argv.
+
+    Raises ``AccountsError`` when the write fails or does not finish in time. The
+    account can make it fail, so callers run it after everything root enforces.
     """
     if not keys:
         return
-    res = DemotingExecutor(ctx.ex, user).run(
-        ["sh", "-c", _WRITE_KEYS, "sh", f"{home}/.ssh"], stdin="\n".join(keys) + "\n"
+    res = DemotingExecutor(ctx.ex, user).run_script(
+        _WRITE_KEYS, stdin="\n".join(keys) + "\n", timeout=_KEYS_TIMEOUT
     )
     if not res.ok:
         detail = res.stderr.strip() or f"exit {res.code}"
-        raise AccountsError(f"could not write {home}/.ssh/authorized_keys as {user!r}: {detail}")
+        raise AccountsError(f"could not write ~/.ssh/authorized_keys as {user!r}: {detail}")
 
 
 def set_password(ctx: Ctx, user: str, password: str) -> None:

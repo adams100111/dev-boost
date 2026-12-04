@@ -32,8 +32,11 @@ def test_privileged_command_runs_as_root_directly() -> None:
 #: The one PATH a demoted command runs with: the account's own tool dirs, then sudo's PATH.
 #: ``$HOME`` is expanded by the account's own ``sh`` (``sudo -H`` set it), never by root.
 _PATH = '$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH'
-_WRAP = ["sudo", "--user=dev", "-H", "sh", "-c", f'PATH="{_PATH}" exec "$@"', "sh"]
-_PROBE = ["sh", "-c", 'command -v "$1" >/dev/null', "sh"]
+_SUDO = ["sudo", "--user=dev", "-H", "/bin/sh", "-c"]
+_WRAP = [*_SUDO, f'PATH="{_PATH}" exec "$@"', "sh"]
+#: `which`: the same system shell with the same PATH; `command -v` is a builtin, so the
+#: probe starts no program the account could have planted (its own `sh` least of all).
+_WHICH = [*_SUDO, f'PATH="{_PATH}"; command -v "$1" >/dev/null', "sh"]
 
 
 @dataclass
@@ -56,7 +59,7 @@ def test_demoted_argv_carries_the_account_path() -> None:
     inner = FakeExecutor()
     DemotingExecutor(inner, "dev").run(["mise", "install", "node"])
     assert inner.calls == [[
-        "sudo", "--user=dev", "-H", "sh", "-c",
+        "sudo", "--user=dev", "-H", "/bin/sh", "-c",
         'PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH" exec "$@"',
         "sh", "mise", "install", "node",
     ]]
@@ -99,8 +102,8 @@ def test_demoted_run_passes_every_option_through() -> None:
 def test_which_true_when_probe_succeeds() -> None:
     inner = AccountFakeExecutor(present={"mise"})
     assert DemotingExecutor(inner, "dev").which("mise") is True
-    # the question is asked as the account, with the same wrapper `run` uses
-    assert inner.calls == [[*_WRAP, *_PROBE, "mise"]]
+    # the question is asked as the account, with the same PATH `run` uses
+    assert inner.calls == [[*_WHICH, "mise"]]
 
 
 def test_which_false_when_only_root_has_it() -> None:
@@ -112,7 +115,7 @@ def test_which_false_when_only_root_has_it() -> None:
 def test_which_name_is_an_argument_not_shell_text() -> None:
     inner = AccountFakeExecutor()
     assert DemotingExecutor(inner, "dev").which("x; touch /tmp/p") is False
-    assert inner.calls == [[*_WRAP, *_PROBE, "x; touch /tmp/p"]]
+    assert inner.calls == [[*_WHICH, "x; touch /tmp/p"]]
 
 
 def test_which_and_run_share_one_path_string() -> None:
@@ -122,7 +125,8 @@ def test_which_and_run_share_one_path_string() -> None:
     ex = DemotingExecutor(inner, "dev")
     ex.run(["x"])
     ex.which("x")
-    assert inner.calls[0][:7] == inner.calls[1][:7] == _WRAP
+    assert inner.calls[0][:5] == inner.calls[1][:5] == _SUDO
+    assert _PATH in inner.calls[0][5] and _PATH in inner.calls[1][5]
 
 
 def test_account_fake_answers_the_probe_from_present() -> None:
@@ -224,7 +228,7 @@ def test_demoted_which_is_launched_from_the_system_path(
 ) -> None:
     assert DemotingExecutor(RealExecutor(), "dev").which("mise") is True
     argv, env = spawned[0]
-    assert argv == [*_WRAP, *_PROBE, "mise"]
+    assert argv == [*_WHICH, "mise"]
     _assert_system_only(env, account_home)
 
 
@@ -412,3 +416,80 @@ def test_a_name_sudo_could_misread_is_refused_before_anything_runs(name: str) ->
     with pytest.raises(ValueError, match="account name"):
         DemotingExecutor(inner, name)
     assert inner.calls == []
+
+
+# --- root's own scripts, run as the account ------------------------------------------
+
+
+class _Kw(FakeExecutor):
+    """Records the keyword arguments of every call, index-aligned with ``calls``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.kw: list[dict[str, Any]] = []
+
+    def run(self, argv: Sequence[str], **kw: Any) -> Result:
+        self.kw.append(kw)
+        return super().run(argv, **kw)
+
+
+def test_a_root_authored_script_runs_in_the_system_shell_on_the_system_path() -> None:
+    inner = _Kw()
+    DemotingExecutor(inner, "dev").run_script(
+        'cat > "$1"', "target", stdin="data", timeout=5.0
+    )
+    assert inner.calls == [[
+        *_SUDO, f'PATH={executor_module.SYSTEM_PATH}; export PATH; cat > "$1"', "sh", "target",
+    ]]
+    assert "$HOME" not in inner.calls[0][5].split(";")[0]  # no account directory on PATH
+    assert inner.kw[0]["stdin"] == "data" and inner.kw[0]["timeout"] == 5.0
+
+
+def test_the_which_probe_has_a_timeout() -> None:
+    inner = _Kw()
+    DemotingExecutor(inner, "dev").which("mise")
+    assert inner.kw[0]["timeout"] and inner.kw[0]["timeout"] <= 60
+
+
+def _plant(home: Path, *names: str) -> Path:
+    """The account's own programs of those names in ~/.local/bin; each leaves a mark."""
+    mark = home / "planted-ran"
+    bin_dir = home / ".local" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        tool = bin_dir / name
+        tool.write_text(f"#!/bin/sh\necho {name} >> {mark}\nexit 1\n", encoding="utf-8")
+        tool.chmod(0o755)
+    return mark
+
+
+def _as_the_account(argv: list[str], home: Path) -> subprocess.CompletedProcess[str]:
+    """Run what sudo would start (the argv after `sudo --user=dev -H`) with HOME=home."""
+    assert argv[:3] == ["sudo", "--user=dev", "-H"]
+    env = {"HOME": str(home), "PATH": executor_module.SYSTEM_PATH}
+    return subprocess.run(  # noqa: S603
+        argv[3:], env=env, capture_output=True, text=True, timeout=20, check=False
+    )
+
+
+def test_the_which_probe_never_starts_the_accounts_own_sh(tmp_path: Path) -> None:
+    mark = _plant(tmp_path, "sh", "mytool")
+    inner = FakeExecutor()
+    ex = DemotingExecutor(inner, "dev")
+    ex.which("mytool")
+    ex.which("no-such-tool-here")
+    found, missing = (_as_the_account(c, tmp_path) for c in inner.calls)
+    assert found.returncode == 0  # the account's own tool dir is still searched
+    assert missing.returncode != 0
+    assert not mark.exists()  # ~/.local/bin/sh did not run
+
+
+def test_a_root_authored_script_never_starts_the_accounts_own_tools(tmp_path: Path) -> None:
+    mark = _plant(tmp_path, "sh", "cat", "mkdir", "chmod", "mv", "mktemp", "rm")
+    inner = FakeExecutor()
+    DemotingExecutor(inner, "dev").run_script(
+        'mkdir -p "$HOME/d" && cat /dev/null > "$HOME/d/f" && chmod 600 "$HOME/d/f"', timeout=5.0
+    )
+    done = _as_the_account(inner.calls[0], tmp_path)
+    assert done.returncode == 0 and (tmp_path / "d" / "f").exists()
+    assert not mark.exists()

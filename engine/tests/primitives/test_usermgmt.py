@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import os
+import stat
+import subprocess
+from pathlib import Path
+
 import pytest
 
 from devboost.accounts.config import AccountsError
@@ -244,40 +249,61 @@ def test_set_slice_raises_on_set_property_failure() -> None:
 
 
 class _Stdin(FakeExecutor):
-    """Records the stdin of every call, index-aligned with ``calls``."""
+    """Records the stdin and timeout of every call, index-aligned with ``calls``."""
 
     def __init__(self, **kw: object) -> None:
         super().__init__(**kw)  # type: ignore[arg-type]
         self.stdins: list[str | None] = []
+        self.timeouts: list[float | None] = []
 
     def run(self, argv, **kw):  # type: ignore[no-untyped-def]
         self.stdins.append(kw.get("stdin"))
+        self.timeouts.append(kw.get("timeout"))
         return super().run(argv, **kw)
 
 
 KEYS = ("ssh-ed25519 AAAAC3Nza faisal@laptop", "ssh-ed25519 AAAAC3Nzb noura@desk")
 
 
-def test_authorized_keys_are_written_as_the_account_with_keys_on_stdin() -> None:
+def _key_write(user: str = "dev") -> _Stdin:
     ex = _Stdin()
-    usermgmt.set_authorized_keys(Ctx(os=FEDORA, ex=ex), "dev", "/home/dev", KEYS)
+    usermgmt.set_authorized_keys(Ctx(os=FEDORA, ex=ex), user, KEYS)
+    return ex
+
+
+def test_authorized_keys_are_written_as_the_account_with_keys_on_stdin() -> None:
+    ex = _key_write()
     # One command, and root is not its user: a planted `~/.ssh/authorized_keys ->
     # /etc/shadow` is then refused by the kernel instead of followed by root.
     assert len(ex.calls) == 1
     call = ex.calls[0]
-    assert call[:3] == ["sudo", "--user=dev", "-H"]
-    assert call[-2:] == ["sh", "/home/dev/.ssh"]  # the directory is an argument…
-    script = call[-3]
-    assert "/home/dev" not in script and "dev" not in script  # …never shell text
-    assert 'mkdir -p "$1"' in script  # first run: ~/.ssh does not exist yet
-    assert 'chmod 700 "$1"' in script and 'chmod 600 "$1/authorized_keys"' in script
+    assert call[:5] == ["sudo", "--user=dev", "-H", "/bin/sh", "-c"]
+    assert call[6:] == ["sh"]  # nothing of the caller's is an argument or shell text
     assert ex.stdins == ["\n".join(KEYS) + "\n"]
     assert not [arg for arg in call if "AAAAC3Nz" in arg]  # no key in argv
 
 
+def test_the_keys_go_to_the_passwd_home_not_a_path_built_from_the_name() -> None:
+    # `sudo -H` sets HOME from the passwd entry, so an adopted account whose home is
+    # not /home/<name> gets its keys where sshd looks for them.
+    call = _key_write("ops").calls[0]
+    assert '"$HOME/.ssh"' in call[5]
+    assert not [arg for arg in call if "/home" in arg]
+
+
+def test_the_key_script_looks_its_tools_up_on_the_system_path_only() -> None:
+    script = _key_write().calls[0][5]
+    assert script.startswith("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin;")
+    assert ".local/bin" not in script
+
+
+def test_the_key_write_has_a_timeout() -> None:
+    ex = _key_write()
+    assert ex.timeouts[0] and ex.timeouts[0] <= 120
+
+
 def test_root_runs_nothing_by_path_inside_the_accounts_ssh_dir() -> None:
-    ex = _Stdin()
-    usermgmt.set_authorized_keys(Ctx(os=FEDORA, ex=ex), "dev", "/home/dev", KEYS)
+    ex = _key_write()
     as_root = [c for c in ex.calls if c[:2] != ["sudo", "--user=dev"]]
     assert as_root == []
     assert not [c for c in ex.calls if {"tee", "chown", "install"} & set(c)]
@@ -287,13 +313,94 @@ def test_a_refused_write_is_reported_not_ignored() -> None:
     # e.g. the kernel refusing a link that points at a file the account cannot write
     ex = _Stdin(scripts={"sudo": Result(1, stderr="sh: cannot create: Permission denied")})
     with pytest.raises(AccountsError, match="authorized_keys"):
-        usermgmt.set_authorized_keys(Ctx(os=FEDORA, ex=ex), "dev", "/home/dev", KEYS)
+        usermgmt.set_authorized_keys(Ctx(os=FEDORA, ex=ex), "dev", KEYS)
+
+
+def test_a_key_write_that_hangs_is_reported_as_timed_out() -> None:
+    ex = _Stdin(scripts={"sudo": Result(124, stderr="sudo: timed out after 30s")})
+    with pytest.raises(AccountsError, match="timed out"):
+        usermgmt.set_authorized_keys(Ctx(os=FEDORA, ex=ex), "dev", KEYS)
 
 
 def test_no_keys_runs_nothing() -> None:
     ex = _Stdin()
-    usermgmt.set_authorized_keys(Ctx(os=FEDORA, ex=ex), "dev", "/home/dev", ())
+    usermgmt.set_authorized_keys(Ctx(os=FEDORA, ex=ex), "dev", ())
     assert ex.calls == []
+
+
+# The script itself, run for real as this test's user with HOME in tmp_path: what the
+# account planted in ~/.ssh must neither hang the write nor be followed.
+
+
+def _write_for_real(home: Path) -> subprocess.CompletedProcess[str]:
+    argv = _key_write().calls[0]
+    env = {"HOME": str(home), "PATH": "/nonexistent"}
+    return subprocess.run(  # noqa: S603
+        argv[3:], input="\n".join(KEYS) + "\n", env=env, capture_output=True, text=True,
+        timeout=20, check=False,
+    )
+
+
+def _written(home: Path) -> Path:
+    target = home / ".ssh" / "authorized_keys"
+    assert target.is_file() and not target.is_symlink()
+    assert target.read_text(encoding="utf-8") == "\n".join(KEYS) + "\n"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert stat.S_IMODE((home / ".ssh").stat().st_mode) == 0o700
+    assert [p.name for p in (home / ".ssh").iterdir()] == ["authorized_keys"]  # no temp left
+    return target
+
+
+def test_first_run_creates_the_directory_and_the_file(tmp_path: Path) -> None:
+    assert _write_for_real(tmp_path).returncode == 0
+    _written(tmp_path)
+
+
+def test_a_fifo_named_authorized_keys_is_replaced_not_opened(tmp_path: Path) -> None:
+    (tmp_path / ".ssh").mkdir()
+    os.mkfifo(tmp_path / ".ssh" / "authorized_keys")  # opening it for writing blocks forever
+    assert _write_for_real(tmp_path).returncode == 0
+    _written(tmp_path)
+
+
+def test_a_link_named_authorized_keys_is_replaced_not_followed(tmp_path: Path) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.write_text("untouched\n", encoding="utf-8")
+    (tmp_path / ".ssh").mkdir()
+    (tmp_path / ".ssh" / "authorized_keys").symlink_to(elsewhere)
+    assert _write_for_real(tmp_path).returncode == 0
+    _written(tmp_path)
+    assert elsewhere.read_text(encoding="utf-8") == "untouched\n"
+
+
+def test_an_existing_file_is_replaced(tmp_path: Path) -> None:
+    (tmp_path / ".ssh").mkdir()
+    (tmp_path / ".ssh" / "authorized_keys").write_text("ssh-ed25519 OLD\n", encoding="utf-8")
+    assert _write_for_real(tmp_path).returncode == 0
+    _written(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "planted", ["ssh-is-a-file", "keys-is-a-directory", "keys-links-a-directory"]
+)
+def test_what_cannot_be_written_fails_and_leaves_no_temp_file(
+    tmp_path: Path, planted: str
+) -> None:
+    ssh = tmp_path / ".ssh"
+    if planted == "ssh-is-a-file":
+        ssh.write_text("not a directory\n", encoding="utf-8")
+    else:
+        ssh.mkdir()
+        (tmp_path / "real").mkdir()
+        if planted == "keys-is-a-directory":
+            (ssh / "authorized_keys").mkdir()
+        else:
+            (ssh / "authorized_keys").symlink_to(tmp_path / "real")
+    done = _write_for_real(tmp_path)
+    assert done.returncode != 0
+    assert not list(tmp_path.rglob("authorized_keys.*"))
+    if planted != "ssh-is-a-file":
+        assert list((tmp_path / "real").iterdir()) == []  # nothing was moved into it
 
 
 def test_a_home_made_before_the_user_is_handed_to_the_user() -> None:
