@@ -427,6 +427,28 @@ def installed(ctx: Ctx, pkg: str) -> bool:
     return manager_for(ctx.os).installed(ctx, pkg)
 
 
+def apt_candidates(ctx: Ctx, *names: str) -> set[str]:
+    """Those of *names* this release's archive can install: apt's own answer.
+
+    `apt-cache policy` prints a stanza per name it knows; a real package has a version
+    as its `Candidate:`, a virtual one (a name another package provides) has `(none)`,
+    and an unknown name prints nothing. Root asks (on the system PATH under an accounts
+    bootstrap), in the C locale: the answer decides what root installs.
+    """
+    res = ctx.ex.run(["apt-cache", "policy", *names], sudo=True, env={"LC_ALL": "C"})
+    if not res.ok:
+        raise InstallError("apt", f"apt-cache policy {' '.join(names)}", res.code)
+    found: set[str] = set()
+    current = ""
+    for line in res.stdout.splitlines():
+        if line and not line[0].isspace() and line.endswith(":"):
+            current = line.split(":", 1)[0]  # `name:` or, for another arch, `name:arch:`
+        elif line.strip().startswith("Candidate:"):
+            if current in names and line.split(":", 1)[1].strip() not in ("", "(none)"):
+                found.add(current)
+    return found
+
+
 def install_deb_from_url(ctx: Ctx, url: str) -> None:
     """Install the ``.deb`` at *url* (HTTPS): root downloads it, root installs it.
 

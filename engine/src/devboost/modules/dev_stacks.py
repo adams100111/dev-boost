@@ -132,6 +132,40 @@ _CHROMIUM_DEBS = frozenset({
     "fonts-wqy-zenhei", "fonts-tlwg-loma-otf", "fonts-freefont-ttf",
 })
 
+#: The libraries of the table that have two names: before the rename -> after it. A
+#: release's archive has one of the two as a real package, never both.
+_T64_RENAMES = {name[:-3]: name for name in _CHROMIUM_DEBS if name.endswith("t64")}
+
+
+def _named_for_this_release(ctx: Ctx, names: list[str]) -> list[str]:
+    """*names* with each renamed library once, under the name this release's apt has.
+
+    The dry-run may print either name of a library, or both; asking apt for a name the
+    release does not have fails the whole install. Which one exists is apt's answer,
+    asked by root (`pkg.apt_candidates`), not what the account's program printed. A
+    library apt has under neither name fails the step: that is an empty or broken
+    package index, not a release.
+    """
+    def base(name: str) -> str:
+        return name[:-3] if name.endswith("t64") and name[:-3] in _T64_RENAMES else name
+
+    renamed = sorted({base(n) for n in names} & _T64_RENAMES.keys())
+    if not renamed:
+        return names
+    has = pkg.apt_candidates(ctx, *(n for b in renamed for n in (b, _T64_RENAMES[b])))
+    chosen: dict[str, str] = {}
+    for b in renamed:
+        if _T64_RENAMES[b] in has:
+            chosen[b] = _T64_RENAMES[b]
+        elif b in has:
+            chosen[b] = b
+        else:
+            raise InstallError(
+                "playwright", f"apt-cache policy {b} {_T64_RENAMES[b]} (apt has neither)", 1
+            )
+    return list(dict.fromkeys(chosen.get(base(n), n) for n in names))
+
+
 #: Asks Playwright which of Chromium's system packages are missing. It simulates the
 #: install (`apt-get install -s`), so it needs no root and changes nothing.
 _PLAYWRIGHT_DEPS_DRY_RUN = ("npx", "--yes", "playwright", "install-deps", "--dry-run", "chromium")
@@ -199,7 +233,7 @@ def _missing_chromium_debs(ctx: Ctx) -> list[str]:
             f"{f' and {more} more' if more > 0 else ''}) — not in Playwright's list of "
             "Chromium's system packages (apt installs real dependencies itself)"
         )
-    return [n for n in names if n in _CHROMIUM_DEBS]
+    return _named_for_this_release(ctx, [n for n in names if n in _CHROMIUM_DEBS])
 
 
 @register

@@ -28,17 +28,46 @@ NONE_MISSING = Result(0, stdout="All system dependencies are installed.\n")
 TWO_MISSING = Result(1, stdout="Missing system dependencies (2):\n  libgbm1\n  libnss3\n")
 
 
+#: The libraries the 64-bit time_t transition renamed (Ubuntu 24.04+, Debian 13).
+_RENAMED = ("libasound2", "libatk-bridge2.0-0", "libatk1.0-0", "libatspi2.0-0", "libcups2",
+            "libglib2.0-0")
+
+
+def _policy(release: str, asked: Sequence[str]) -> str:
+    """What `apt-cache policy <asked>` prints on a release of that style.
+
+    A real package has a version as its candidate; on a renamed release the old name is
+    a virtual package (`Candidate: (none)`); a name apt does not know prints nothing.
+    """
+    out = []
+    for name in asked:
+        renamed = name.endswith("t64")
+        if release == "old" and renamed:
+            continue  # unknown here: "N: Unable to locate package", on stderr
+        real = renamed if release == "t64" else True
+        candidate = "1.2.3-4" if real else "(none)"
+        out.append(f"{name}:\n  Installed: (none)\n  Candidate: {candidate}\n  Version table:\n")
+    return "".join(out)
+
+
 @dataclass
 class _Box(AccountFakeExecutor):
-    """A machine whose dry-run answers ``dry_run`` and whose apt exits ``apt_code``."""
+    """A machine whose dry-run answers ``dry_run`` and whose apt exits ``apt_code``.
+
+    ``release`` is how its archive names the renamed libraries: "t64" or "old".
+    """
 
     dry_run: Result = NONE_MISSING
     apt_code: int = 0
+    release: str = "t64"
+    policy: Result | None = None
 
     def run(self, argv: Sequence[str], **kw: Any) -> Result:
         result = super().run(argv, **kw)
         if "--dry-run" in argv:
             return self.dry_run
+        if list(argv[:2]) == ["apt-cache", "policy"]:
+            return self.policy or Result(0, stdout=_policy(self.release, argv[2:]))
         if "apt-get" in argv and "install" in argv:
             return Result(self.apt_code)
         return result
@@ -172,18 +201,65 @@ def test_a_dependency_apt_would_pull_in_is_left_to_apt(warnings: list[str]) -> N
 @pytest.mark.parametrize(
     "name",
     [
-        "libasound2", "libasound2t64", "libatk-bridge2.0-0", "libatk-bridge2.0-0t64",
-        "libatk1.0-0t64", "libatspi2.0-0t64", "libcups2", "libcups2t64", "libglib2.0-0",
-        "libglib2.0-0t64", "libwayland-client0", "libxkbcommon0", "libxrandr2",
+        "libcairo2", "libgbm1", "libwayland-client0", "libxkbcommon0", "libxrandr2",
         # the `tools` group `install-deps chromium` always adds
         "xvfb", "fonts-liberation", "fonts-noto-color-emoji", "libfontconfig1", "xfonts-cyrillic",
     ],
 )
-def test_every_name_of_playwrights_table_is_installable(name: str, warnings: list[str]) -> None:
+@pytest.mark.parametrize("release", ["t64", "old"])
+def test_every_name_of_playwrights_table_is_installable(
+    name: str, release: str, warnings: list[str]
+) -> None:
     answer = Result(1, stdout=f"Missing system dependencies (1):\n  {name}\n")
-    calls = _install(_Box(dry_run=answer))
+    calls = _install(_Box(dry_run=answer, release=release))
     assert _apt_installs(calls) == [["sudo", "apt-get", "install", "-y", name]]
     assert warnings == []
+    assert not [c for c in calls if "apt-cache" in c]  # no renamed name: nothing to ask
+
+
+# --- a renamed library: one name, the one this release has ---------------------------
+
+
+def _missing(*names: str) -> Result:
+    listed = "".join(f"  {n}\n" for n in names)
+    return Result(1, stdout=f"Missing system dependencies ({len(names)}):\n{listed}")
+
+
+@pytest.mark.parametrize("base", _RENAMED)
+@pytest.mark.parametrize("printed", ["old name", "t64 name", "both"])
+@pytest.mark.parametrize("release", ["t64", "old"])
+def test_a_renamed_library_is_installed_once_under_this_releases_name(
+    base: str, printed: str, release: str, warnings: list[str]
+) -> None:
+    names = {"old name": [base], "t64 name": [f"{base}t64"], "both": [base, f"{base}t64"]}
+    calls = _install(_Box(dry_run=_missing(*names[printed], "libnss3"), release=release))
+    wanted = f"{base}t64" if release == "t64" else base
+    assert _apt_installs(calls) == [["sudo", "apt-get", "install", "-y", wanted, "libnss3"]]
+    assert warnings == []
+
+
+def test_the_release_is_asked_of_apt_by_root_not_taken_from_the_account() -> None:
+    inner = _Box(dry_run=_missing("libasound2", "libasound2t64", "libcups2"), release="old")
+    Playwright().install(Ctx(os=UBUNTU, ex=DemotingExecutor(inner, "dev")))
+    asked = [c for c in inner.calls if "apt-cache" in c]
+    assert len(asked) == 1 and asked[0][:2] == ["apt-cache", "policy"]  # root-run: no sudo -u
+    assert set(asked[0][2:]) == {"libasound2", "libasound2t64", "libcups2", "libcups2t64"}
+    assert ["apt-get", "install", "-y", "libasound2", "libcups2"] in inner.calls
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        Result(0, stdout=""),  # apt knows neither name: an empty index, not an old release
+        Result(100, stderr="E: could not open lock file"),
+        Result(0, stdout="libasound2:\n  Installed: (none)\n  Candidate: (none)\n"),
+    ],
+)
+def test_a_library_apt_has_under_neither_name_fails_the_step(policy: Result) -> None:
+    box = _Box(dry_run=_missing("libasound2"), policy=policy)
+    with pytest.raises(InstallError, match="libasound2"):
+        _install(box)
+    assert _apt_installs(box.calls) == []
 
 
 def test_arch_installs_chromiums_libraries_with_pacman() -> None:

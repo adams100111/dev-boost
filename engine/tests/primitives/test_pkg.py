@@ -368,3 +368,30 @@ def test_refresh_index_once_refreshes_the_first_time_only() -> None:
     pkg.refresh_index_once(Ctx(os=UBUNTU, ex=second))  # e.g. the account bootstrap, later
     assert ["sudo", "apt-get", "update"] in first.calls
     assert second.calls == []
+
+
+# --- which names this release's archive really has ----------------------------------
+
+_POLICY = (
+    "libasound2t64:\n  Installed: 1.2.11-1\n  Candidate: 1.2.11-1build2\n  Version table:\n"
+    " *** 1.2.11-1 500\n        500 http://archive.example/ubuntu noble/main amd64 Packages\n"
+    "libasound2:\n  Installed: (none)\n  Candidate: (none)\n  Version table:\n"
+    "libcups2:amd64:\n  Installed: (none)\n  Candidate: 2.4.7-1\n"
+)
+
+
+def test_apt_candidates_are_the_names_with_a_real_candidate_version() -> None:
+    ex = FakeExecutor(scripts={"apt-cache": Result(0, stdout=_POLICY)})
+    ctx = Ctx(os=UBUNTU, ex=ex)
+    found = pkg.apt_candidates(ctx, "libasound2t64", "libasound2", "libcups2", "libgone")
+    assert found == {"libasound2t64", "libcups2"}  # virtual and unknown names are not
+    # asked by root (the system PATH under a demoting executor), never of an account
+    assert ex.calls == [
+        ["sudo", "apt-cache", "policy", "libasound2t64", "libasound2", "libcups2", "libgone"]
+    ]
+
+
+def test_apt_candidates_reports_a_failed_query() -> None:
+    ex = FakeExecutor(scripts={"apt-cache": Result(100)})
+    with pytest.raises(InstallError, match="apt-cache policy"):
+        pkg.apt_candidates(Ctx(os=UBUNTU, ex=ex), "libasound2")
