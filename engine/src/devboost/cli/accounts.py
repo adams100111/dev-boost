@@ -312,7 +312,8 @@ def apply_one(
             ctx, user, bootstrap=bootstrap, drop_groups=drop_groups, adopted=adopted
         )
     except (DevbootError, OSError) as exc:
-        log.error(f"{user.name}: {exc}")
+        # An OSError names a path, which in an account's home is the account's to choose.
+        log.error(f"{user.name}: {log.printable(str(exc), one_line=True)}")
         return False
     return True
 

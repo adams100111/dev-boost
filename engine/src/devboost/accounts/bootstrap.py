@@ -85,7 +85,7 @@ def _run_profiles(
     return run_plan(plan, modules, ctx)
 
 
-def _hand_to_root(ctx: Ctx, user: ManagedUser, root: Path, declared: frozenset[str]) -> None:
+def _hand_to_root(ctx: Ctx, user: ManagedUser, root: Path) -> None:
     """Run this account's isolated bootstrap in a root process that can do it.
 
     Two cases end here: this process is not root (`devboost brain` runs as the admin
@@ -94,8 +94,10 @@ def _hand_to_root(ctx: Ctx, user: ManagedUser, root: Path, declared: frozenset[s
     in the foreground with the terminal: `accounts bootstrap <name>`, from the staged
     root-owned copy when frozen. Its exit status is all that comes back.
 
-    Under sudo the variables the account's process may take travel by name
-    (``--preserve-env``), their values in sudo's environment and never in an argument.
+    Under sudo this run's own ``DEVBOOST_*`` settings travel by name
+    (``--preserve-env``), their values in sudo's environment and never in an argument:
+    the root process reads the same registry, timeout and module settings as this one.
+    What reaches the account is still chosen there, by ``account_env``.
     """
     am_root = os.geteuid() == 0
     ex = RootExecutor(ctx.ex) if am_root else system_scoped(ctx.ex)
@@ -107,7 +109,7 @@ def _hand_to_root(ctx: Ctx, user: ManagedUser, root: Path, declared: frozenset[s
     argv += ["--force"] if ctx.force else []
     argv += ["--dry-run"] if ctx.dry_run else []
     if not am_root:
-        names = sorted(n for n in (*declared, "DEVBOOST_BOOTSTRAP_TIMEOUT") if n in os.environ)
+        names = sorted(n for n in os.environ if n.startswith("DEVBOOST_"))
         argv = ["sudo", *([f"--preserve-env={','.join(names)}"] if names else []), "--", *argv]
     res = ex.run(argv, interactive=True)
     if not res.ok:
@@ -298,7 +300,8 @@ def reclaim_home(
     try:
         top = stat_at(str(root), None)
     except OSError as exc:
-        log.warn(f"accounts: cannot stat {root} — skipping the reclaim pass ({exc})")
+        said = log.printable(str(exc), one_line=True)  # the path is the account's to name
+        log.warn(f"accounts: cannot stat {root} — skipping the reclaim pass ({said})")
         return []
     if not stat.S_ISDIR(top.st_mode):
         kind = "a symlink" if stat.S_ISLNK(top.st_mode) else "not a directory"
@@ -385,7 +388,7 @@ def _bootstrap_isolated(
                 f"{user.name}: its bootstrap must run as root"
                 + (f", from the copy in {iso.STAGE_DIR}" if frozen else "")
             )
-        _hand_to_root(ctx, user, root, declared)
+        _hand_to_root(ctx, user, root)
         return
     if frozen:
         iso.require_rooted(Path(sys.executable).resolve())
@@ -500,7 +503,8 @@ def bootstrap_user(
                 if done:
                     log.info(f"accounts: reclaimed {len(done)} root-owned path(s) in {home}")
             except Exception as exc:  # never mask the run's own error
-                log.warn(f"accounts: could not reclaim root-owned files in {home} — {exc}")
+                why = log.printable(str(exc), one_line=True)
+                log.warn(f"accounts: could not reclaim root-owned files in {home} — {why}")
         if old_home is None:
             os.environ.pop("HOME", None)
         else:

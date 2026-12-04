@@ -132,7 +132,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(iso, "become_account", _soft_drop)
     monkeypatch.setattr(iso, "_single_threaded", lambda: True)
     monkeypatch.setattr(iso, "chain_problem", lambda path: None)  # tmp_path is not root's
-    monkeypatch.setattr(iso, "_SYSTEMD_RUNNING", tmp_path / "no-systemd")
+    monkeypatch.setattr(iso, "slice_scope", lambda ex, acct: None)  # has its own tests
     monkeypatch.setattr(iso, "bundle_paths", lambda root: [root / "profiles.toml"])
     monkeypatch.setattr(
         bootstrap, "load",
@@ -236,11 +236,18 @@ def test_a_process_that_is_not_root_hands_the_step_to_root(
 ) -> None:
     """`devboost brain` runs as the admin: one root command does the account's part."""
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
-    monkeypatch.setenv("DEVBOOST_SECRETS_KEY", "/root/age.key")  # declared by no module here
+    for name in [n for n in os.environ if n.startswith("DEVBOOST_")]:
+        monkeypatch.delenv(name)
+    # The root process reads the same settings as this one; what the account gets is
+    # chosen there. Names only: a value is never an argument.
+    monkeypatch.setenv("DEVBOOST_BOOTSTRAP_TIMEOUT", "5400")
+    monkeypatch.setenv("DEVBOOST_USERS_PATH", "/srv/admin/users.toml")
+    monkeypatch.setenv("TERM", "xterm")
     ex = Interactive()
     _go(tmp_path, ex)
     assert ex.calls == [[
-        "sudo", "--", sys.executable, "-m", "devboost.cli.app",
+        "sudo", "--preserve-env=DEVBOOST_BOOTSTRAP_TIMEOUT,DEVBOOST_USERS_PATH", "--",
+        sys.executable, "-m", "devboost.cli.app",
         "accounts", "bootstrap", "dev", "--root", str(tmp_path),
     ]]
     assert ex.interactive == [True]  # in the foreground: sudo may ask for the password
@@ -385,5 +392,5 @@ def test_the_isolated_path_does_not_warn(
     warned: list[str] = []
     monkeypatch.setattr(log, "warn", warned.append)
     _go(tmp_path)
-    assert not [w for w in warned if "trusted" in w]  # (no systemd here: that is said)
+    assert warned == []
 
