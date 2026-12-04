@@ -165,7 +165,7 @@ enrollment on NVIDIA when Secure Boot is on.
 | `caddy` | brain-host | Caddy — locally-trusted reverse proxy (tls internal) for brain dev UIs. |
 | `chezmoi` | base | Install the chezmoi dotfiles manager. |
 | `chezmoi-repo` | base | Clone + apply the managed dotfiles repo via the credential store. |
-| `claude-code` | cli | Claude Code CLI (npm; node via mise). |
+| `claude-code` | cli | Claude Code CLI (native installer). |
 | `claude-mcp` | cli | Register user-global MCP servers (google-docs, fathom). |
 | `claude-notify` | shell | Notify on Claude task-done / needs-input: macOS notification + ntfy (phone). |
 | `claude-plugins` | cli | Register Claude marketplaces + install enabled plugins; resolve CLICKUP token. |
