@@ -106,7 +106,12 @@ def _settings_with_autoupdate_off() -> tuple[Any, dict[str, Any]]:
 
 
 def _installed_version(ctx: Ctx, cli: str) -> str | None:
-    res = ctx.ex.run([cli, "--version"])
+    """The version of the copy both installers write, `~/.local/bin/<cli>`.
+
+    By path, not by name: mise's shims come first on the executor's PATH, so an older npm
+    copy would answer for the name and the pin could never be seen to hold.
+    """
+    res = ctx.ex.run([str(_home() / ".local" / "bin" / cli), "--version"])
     found = _VERSION.search(res.stdout) if res.ok else None
     return found.group(0) if found else None
 

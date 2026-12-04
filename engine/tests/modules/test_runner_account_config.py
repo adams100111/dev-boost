@@ -7,6 +7,7 @@ under a temporary HOME.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -41,12 +42,18 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
+def _bin(cli: str) -> str:
+    return str(Path(os.environ["HOME"]) / ".local" / "bin" / cli)
+
+
 def _ex(claude: str | None = None, codex: str | None = None) -> FakeExecutor:
-    """A fake whose CLIs report the given versions (default: the pinned ones)."""
+    """A fake whose natively installed CLIs report the given versions (default: the
+    pinned ones). Keyed on the ~/.local/bin paths: a bare `claude` or `codex` answers
+    nothing, as a copy elsewhere on PATH must never be the one that is asked."""
     return FakeExecutor(scripts={
         "mktemp": Result(0, stdout=f"{TMP}\n"),
-        "claude": Result(0, stdout=f"{claude or PINS['claude-code']} (Claude Code)\n"),
-        "codex": Result(0, stdout=f"codex-cli {codex or PINS['codex']}\n"),
+        _bin("claude"): Result(0, stdout=f"{claude or PINS['claude-code']} (Claude Code)\n"),
+        _bin("codex"): Result(0, stdout=f"codex-cli {codex or PINS['codex']}\n"),
     })
 
 
@@ -166,6 +173,16 @@ def test_pin_installs_only_when_version_differs(home: Path, cli: str, runs: list
     url = {"claude": "https://claude.ai/install.sh",
            "codex": "https://chatgpt.com/codex/install.sh"}[cli]
     assert [c[-1] for c in other.calls if c[0] == "curl"] == [url]
+
+
+def test_the_version_asked_is_the_native_copys(home: Path) -> None:
+    """mise's shims come before ~/.local/bin on the executor's PATH, so an old npm copy
+    would answer a bare `claude --version` and the pin would never verify."""
+    ex = _ex()
+    assert RunnerAccountConfig().verify(_ctx(ex)) is False  # files not yet replaced
+    RunnerAccountConfig().install(_ctx(ex))
+    asked = {tuple(c) for c in ex.calls if c[-1] == "--version"}
+    assert asked == {(_bin("claude"), "--version"), (_bin("codex"), "--version")}
 
 
 def test_a_longer_version_is_not_a_match(home: Path) -> None:
