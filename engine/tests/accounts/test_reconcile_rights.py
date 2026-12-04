@@ -457,15 +457,85 @@ def test_an_enabled_account_keeps_its_rights_when_the_marker_cannot_be_written()
     assert not _has(ex, "sudo", "gpasswd")
 
 
-def test_a_userdel_that_fails_does_not_leave_a_marker_on_the_live_account() -> None:
-    """The uid is in the marker for the clean-up only. Left on an account that still
-    exists, it would make the next apply unlock what a delete had locked."""
-    ex = _ex(["dev"], userdel=[Result(8)])
-    with pytest.raises(AccountsError, match="userdel"):
-        reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
+class _CtrlCInUserdel(Sequenced):
+    def run(self, argv, **kw):  # type: ignore[no-untyped-def]
+        res = super().run(argv, **kw)
+        if argv[0] == "userdel":
+            raise KeyboardInterrupt
+        return res
+
+
+@pytest.mark.parametrize("how", ["fails", "interrupted"])
+def test_a_delete_that_did_not_remove_the_account_is_resolved_by_the_next_apply(
+    how: str,
+) -> None:
+    """The account is still there, locked, its row enabled. The marker stays, so the
+    next apply does the usual sequence: kill, then unlock. Never an unlock without the
+    kill, and never a lock that no apply takes off."""
+    if how == "fails":
+        ex = _ex(["dev"], userdel=[Result(8)])
+        with pytest.raises(AccountsError, match="userdel"):
+            reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
+    else:
+        ex = _CtrlCInUserdel(seq=_ex(["dev"]).seq)
+        with pytest.raises(KeyboardInterrupt):
+            reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
     marker = str(reconcile.kill_marker("dev"))
-    assert _index(ex, "sudo", "tee", marker) < _index(ex, "sudo", "userdel") \
-        < _index(ex, "sudo", "rm", "-f", marker)
+    assert _has(ex, "sudo", "tee", marker) and not _has(ex, "sudo", "rm", "-f", marker)
+
+    _left_marker("1005\n")  # what `tee` left
+    again = _ex(["dev"], **{f"cat {marker}": [UID]})
+    reconcile.apply_user(Ctx(os=FEDORA, ex=again), _user())
+    order = [
+        _index(again, "sudo", "pkill", "-KILL"),
+        _index(again, "sudo", "usermod", "-e", "", "dev"),
+        _index(again, "sudo", "rm", "-f", marker),
+    ]
+    assert order == sorted(order)
+    assert not _has(again, "sudo", "systemctl", "revert")  # the uid is the account's own
+
+
+def test_a_uid_a_delete_left_is_cleaned_up_before_the_name_is_made_again() -> None:
+    """`userdel` worked, the clean-up did not, the row stayed. An apply (or `runner`) of
+    that row must not make the account again and forget the old uid."""
+    marker = _left_marker("1005\n")
+    ex = _ex(
+        ["dev"],
+        **{"getent passwd dev": [Result(2), Result(2), Result(0)],
+           "getent passwd 1005": [Result(2)],
+           "id -u": [Result(0, stdout="1009\n")], f"cat {marker}": [UID]},
+    )
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(disk="10G"))
+    order = [
+        _index(ex, *REVERT),
+        _index(ex, "sudo", "rm", "-f", marker),
+        _index(ex, "sudo", "useradd"),
+    ]
+    assert order == sorted(order)
+    assert not _has(ex, "sudo", "find")  # an apply never sweeps files
+    assert not _killed(ex) and not _has(ex, "sudo", "usermod", "-L")  # a new account
+
+
+def test_the_name_is_not_made_again_while_the_old_uid_cannot_be_cleaned_up() -> None:
+    marker = _left_marker("1005\n")
+    ex = _ex(["dev"], systemctl=[Result(1)], **{**GONE, f"cat {marker}": [UID]})
+    with pytest.raises(AccountsError, match="uid 1005"):
+        reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert not _has(ex, "sudo", "useradd") and not _has(ex, "sudo", "rm", "-f", marker)
+
+
+def test_an_apply_leaves_a_uid_that_now_belongs_to_another_account_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    said: list[str] = []
+    monkeypatch.setattr(log, "warn", said.append)
+    marker = _left_marker("1005\n")
+    gone_then_made = [Result(2), Result(2), Result(0)]
+    ex = _ex(["dev"], **{"getent passwd dev": gone_then_made, f"cat {marker}": [UID]})
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert not _has(ex, *REVERT)
+    assert _index(ex, "sudo", "rm", "-f", marker) < _index(ex, "sudo", "useradd")
+    assert any("user-1005.slice" in m for m in said)
 
 
 # --- an enabled account that is held is killed even when a later step fails ---------------

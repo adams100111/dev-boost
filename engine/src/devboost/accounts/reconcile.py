@@ -198,6 +198,12 @@ def apply_user(
         return
     home = home_of(user)
     shell = "/usr/sbin/nologin" if user.lock_shell else user.shell
+    pending = kill_marker(user.name).exists()
+    if pending and not um.exists(ctx, user.name):
+        # A delete removed the account and not all that was set for its uid: that is
+        # finished before the name is made again, or the uid's record would be lost.
+        _finish_delete(ctx, user)
+        pending = False
     if user.disk is not None and um.fstype_of(ctx, "/home") == "btrfs":
         um.ensure_subvolume(ctx, home)
         um.ensure_user(ctx, user.name, shell=shell, home=home)
@@ -212,7 +218,7 @@ def apply_user(
             _hold(ctx, user)
             held = True
 
-    if kill_marker(user.name).exists():
+    if pending:
         hold()
     tightened = False
     try:
@@ -299,40 +305,35 @@ def delete_user(ctx: Ctx, user: ManagedUser, *, purge: bool = False) -> None:
     groups it started with until it is killed, whenever the membership is removed.
 
     The marker holds the uid: after ``userdel`` no name leads to it, and a clean-up
-    that failed could not be run again. Everything of the clean-up
-    is tried; the marker goes last, and only when nothing failed.
+    that failed could not be run again. Everything of the clean-up is tried; the marker
+    goes last, and only when nothing failed. Left on an account ``userdel`` did not
+    remove (it failed, or the run was interrupted), it is an ordinary pending kill: the
+    next apply ends the processes and unlocks an enabled account. Left for a uid whose
+    name is gone, it is finished by the next delete, or by ``apply_user`` before it
+    makes the name again (``_finish_delete``).
     """
     marker = str(kill_marker(user.name))
-    if um.exists(ctx, user.name):
-        uid = um.uid_of(ctx, user.name)
-        if not ctx.ex.run(["tee", marker], sudo=True, stdin=f"{uid}\n").ok:
-            raise AccountsError(f"could not write {marker}; {user.name} was not removed")
-        um.lock(ctx, user.name)
+    if not um.exists(ctx, user.name):
         um.remove_sudoers(ctx, user.name)
-        um.remove_admin_group(ctx, user.name)
-        um.disable_linger(ctx, user.name)
-        um.end_processes(ctx, user.name, uid)
-        try:
-            um.delete(ctx, user.name)
-        except AccountsError:
-            # The uid is there for the clean-up only, and its processes are ended: on
-            # an account that still exists the marker would have the next apply unlock
-            # what this delete locked.
-            ctx.ex.run(["rm", "-f", marker], sudo=True)
-            raise
-    else:
-        um.remove_sudoers(ctx, user.name)
-        left = _left_uid(user.name)
-        if left is not None and ctx.ex.run(["getent", "passwd", str(left)]).ok:
-            log.warn(
-                f"{user.name}: its uid {left} now belongs to another account, so nothing "
-                f"set for that uid was removed — check `systemctl cat user-{left}.slice`"
-            )
-            left = None
-        if left is None:
-            _root(ctx, "rm", "-f", marker)
-            return
-        uid = left
+        _finish_delete(ctx, user, purge=purge)
+        return
+    uid = um.uid_of(ctx, user.name)
+    if not ctx.ex.run(["tee", marker], sudo=True, stdin=f"{uid}\n").ok:
+        raise AccountsError(f"could not write {marker}; {user.name} was not removed")
+    um.lock(ctx, user.name)
+    um.remove_sudoers(ctx, user.name)
+    um.remove_admin_group(ctx, user.name)
+    um.disable_linger(ctx, user.name)
+    um.end_processes(ctx, user.name, uid)
+    um.delete(ctx, user.name)
+    _clear_uid(ctx, user, uid, purge=purge)
+    _release(ctx, user)
+
+
+def _clear_uid(ctx: Ctx, user: ManagedUser, uid: int, *, purge: bool) -> None:
+    """Remove what was set for *uid*, which *user* had and no account has now: the caps,
+    the quota and, with *purge*, its files. Everything is tried; a revert that failed
+    raises afterwards."""
     failed: AccountsError | None = None
     um.clear_slice(ctx, uid)
     try:
@@ -349,7 +350,20 @@ def delete_user(ctx: Ctx, user: ManagedUser, *, purge: bool = False) -> None:
             f"{user.name} is gone, but what was set for its uid {uid} is not all removed "
             f"({failed}); run `devboost accounts delete {user.name}` again"
         )
-    _root(ctx, "rm", "-f", marker)
+
+
+def _finish_delete(ctx: Ctx, user: ManagedUser, *, purge: bool = False) -> None:
+    """With the name gone: finish the clean-up for the uid an earlier delete left in the
+    marker, then remove the marker. Raises, and keeps the marker, when it cannot."""
+    left = _left_uid(user.name)
+    if left is not None and ctx.ex.run(["getent", "passwd", str(left)]).ok:
+        log.warn(
+            f"{user.name}: its uid {left} now belongs to another account, so nothing "
+            f"set for that uid was removed — check `systemctl cat user-{left}.slice`"
+        )
+    elif left is not None:
+        _clear_uid(ctx, user, left, purge=purge)
+    _release(ctx, user)
 
 
 def save(ctx: Ctx, users: Mapping[str, ManagedUser]) -> None:
