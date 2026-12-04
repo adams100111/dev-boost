@@ -193,7 +193,22 @@ class DemotingExecutor:
     execute directly, while sudo=False commands (user-scoped writes to the user's HOME)
     are wrapped in ``sudo -u <user> -H`` so they run as — and create files owned by — the
     target user.
+
+    A demoted command runs through the account's own ``sh`` with the account's user-level
+    tool dirs put first on PATH. ``sudo`` looks a command up in — and hands it — sudoers'
+    ``secure_path`` where one is set (the stock Fedora and Debian/Ubuntu sudoers), which
+    holds no home directory, so a tool the bootstrap just installed for the account would
+    otherwise be "command not found". ``which`` asks the same question the same way: it is
+    true only when the account can run the command, whatever root has.
+
+    Nothing from the caller reaches the shell text: ``$HOME`` is expanded by the account's
+    shell (``sudo -H`` sets it from the passwd entry), and the command is passed as
+    separate arguments that ``exec "$@"`` hands on untouched. Root-run (``sudo=True``)
+    commands never see the account's dirs.
     """
+
+    #: The account's ``~/.local/bin`` and mise shims, then the PATH sudo gave.
+    _AS_ACCOUNT = 'PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$PATH" exec "$@"'
 
     def __init__(self, inner: Executor, target_user: str) -> None:
         self._inner = inner
@@ -215,14 +230,14 @@ class DemotingExecutor:
                 argv, sudo=False, stdin=stdin, env=env, cwd=cwd, interactive=interactive,
                 timeout=timeout,
             )
-        wrapped = ["sudo", "-u", self._user, "-H", *argv]
+        wrapped = ["sudo", "-u", self._user, "-H", "sh", "-c", self._AS_ACCOUNT, "sh", *argv]
         return self._inner.run(
             wrapped, sudo=False, stdin=stdin, env=env, cwd=cwd, interactive=interactive,
             timeout=timeout,
         )
 
     def which(self, cmd: str) -> bool:
-        return self._inner.which(cmd)
+        return self.run(["sh", "-c", 'command -v "$1" >/dev/null', "sh", cmd]).ok
 
 
 class NoPromptSudoExecutor:
