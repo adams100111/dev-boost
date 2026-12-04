@@ -216,6 +216,13 @@ def _run(
     apps: list[str] | None = None,
     update: bool = False,
 ) -> list[RunResult]:
+    try:
+        # Modules act for the user of the run (the docker group, code-server@<user>):
+        # with nobody behind SUDO_UID there is no such user, and root is not a stand-in.
+        invoker.sudo_invoker()
+    except invoker.UnknownInvoker as exc:
+        log.error(str(exc))
+        raise typer.Exit(1) from exc
     modules, expanded = _resolve(tokens, root)
     selected = select_modules(expanded, modules, all_=all_, apps=apps or [])
     order = toposort(selected, modules)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from devboost import __version__
@@ -54,3 +55,23 @@ def test_offline_filter_marks_network_modules_not_package_modules() -> None:
     # PackageModule-based modules must NOT be marked
     assert by_name.get("bat") is None
     assert by_name.get("git") is None
+
+
+def test_install_under_sudo_for_a_uid_nobody_has_stops_in_one_line(
+    profiles_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its modules act for the user of the run (the docker group, code-server@<user>):
+    with nobody behind SUDO_UID they must not act for root, nor end in a traceback."""
+    import pwd
+
+    def nobody(uid: int) -> None:
+        raise KeyError(uid)
+
+    monkeypatch.setattr(pwd, "getpwuid", nobody)
+    monkeypatch.setattr("os.geteuid", lambda: 0)
+    monkeypatch.setenv("SUDO_UID", "4242")
+    result = runner.invoke(
+        app, ["install", "cli", "--root", str(profiles_file.parent), "--dry-run"]
+    )
+    assert result.exit_code == 1 and "4242" in result.output
+    assert "Traceback" not in result.output and result.exception.__class__ is SystemExit
