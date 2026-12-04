@@ -49,6 +49,7 @@ def build_plan(
     os_info: OsInfo,
     *,
     gpu_marker: Path | None = None,
+    gpu_inject: bool = True,
 ) -> list[PlannedModule]:
     """Build a plan from a topologically-sorted module list.
 
@@ -58,6 +59,10 @@ def build_plan(
     overridable via ``gpu_marker`` for tests) contains the token ``nvidia``, all modules
     in the ``hardware-nvidia`` category are automatically appended to the plan (if not
     already present) and the combined set is re-sorted topologically.
+
+    ``gpu_inject=False`` turns this off and reads no marker: an isolated account bootstrap
+    (``accounts/bootstrap.py``) plans that way. The marker lives in a home the account
+    owns, the modules it adds need root, and hardware drivers are the host's business.
 
     Platform-provided modules
     -------------------------
@@ -76,7 +81,7 @@ def build_plan(
     effective_order = list(order)
 
     # GPU auto-inject: add hardware-nvidia modules when the marker indicates NVIDIA hardware.
-    vendor = _read_gpu_vendor(gpu_marker)
+    vendor = _read_gpu_vendor(gpu_marker) if gpu_inject else ""
     if "nvidia" in vendor:
         nvidia_names = _nvidia_module_names(modules)
         missing = [n for n in nvidia_names if n not in effective_order and n in modules]
