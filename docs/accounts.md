@@ -336,7 +336,8 @@ into the user's home in one step.
   `apply` converges the remainder. This matches the engine's best-effort install semantics.
 - **Fatal on structural failures** (user creation, privilege application, slice write): the
   reconcile aborts and reports the failing command. Disk quota failures are non-fatal (warn and
-  continue).
+  continue) when the quota is set. On `delete` a quota that cannot be cleared is an error: the
+  account is gone, its uid is kept, and running `delete` again finishes.
 
 ---
 

@@ -364,23 +364,26 @@ def delete_user(ctx: Ctx, user: ManagedUser, *, purge: bool = False) -> None:
 
 def _clear_uid(ctx: Ctx, user: ManagedUser, uid: int, *, purge: bool) -> None:
     """Remove what was set for *uid*, which *user* had and no account has now: the caps,
-    the quota and, with *purge*, its files. Everything is tried; a revert that failed
-    raises afterwards."""
-    failed: AccountsError | None = None
+    the quota and, with *purge*, its files. Everything is tried; a revert or a quota
+    clear that failed raises afterwards."""
+    failed: list[AccountsError] = []
     um.clear_slice(ctx, uid)
     try:
         um.revert_slice(ctx, uid)
     except AccountsError as exc:
-        failed = exc
+        failed.append(exc)
     if user.disk is not None:
-        # By uid: the name is gone, and the uid may be handed to the next account.
-        um.clear_quota(ctx, str(uid), home_of(user))
+        try:
+            # By uid: the name is gone, and the uid may be handed to the next account.
+            um.clear_quota(ctx, str(uid), home_of(user))
+        except AccountsError as exc:
+            failed.append(exc)
     if purge:
         ctx.ex.run(["find", "/", "-xdev", "-uid", str(uid), "-delete"], sudo=True)
-    if failed is not None:
+    if failed:
         raise AccountsError(
             f"{user.name} is gone, but what was set for its uid {uid} is not all removed "
-            f"({failed}); run `devboost accounts delete {user.name}` again"
+            f"({'; '.join(map(str, failed))}); run `devboost accounts delete {user.name}` again"
         )
 
 

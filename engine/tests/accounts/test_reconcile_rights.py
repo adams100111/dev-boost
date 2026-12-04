@@ -32,6 +32,9 @@ def _ex(groups: list[str], **seq: list[Result]) -> Sequenced:
         ("id", "-u"): [UID],
         ("id", "-nG", "dev"): [Result(0, stdout=g + "\n") for g in groups],
         ("cat", "/etc/sudoers.d/devboost-dev"): [Result(1)],
+        # An ext4 /home on which the user quota is not in use.
+        ("findmnt",): [Result(0, stdout="ext4\n")],
+        ("quotaon",): [Result(1)],
         **QUIET,
     }
     answers.update({tuple(k.split()): v for k, v in seq.items()})
@@ -522,6 +525,52 @@ def test_the_name_is_not_made_again_while_the_old_uid_cannot_be_cleaned_up() -> 
     ex = _ex(["dev"], systemctl=[Result(1)], **{**GONE, f"cat {marker}": [UID]})
     with pytest.raises(AccountsError, match="uid 1005 .* dev is not made again until"):
         reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert not _has(ex, "sudo", "useradd") and not _has(ex, "sudo", "rm", "-f", marker)
+
+
+def _quota_on(ex: Sequenced) -> Sequenced:
+    """An ext4 /home where the user quota is in use and `setquota` is installed."""
+    ex.seq[("quotaon",)] = [Result(0)]
+    ex.present.add("setquota")
+    return ex
+
+
+def _clears_quota(ex: Sequenced) -> bool:
+    return _has(ex, "sudo", "setquota", "-u", "1005", "0", "0", "0", "0")
+
+
+def test_a_delete_whose_quota_clear_failed_keeps_the_uid_and_is_finished_when_run_again() -> None:
+    """The old uid's quota would meet the next account given that uid."""
+    gone = {"getent passwd dev": [Result(0), Result(2)]}
+    ex = _quota_on(_ex(["dev"], setquota=[Result(1)], **gone))
+    user = _user(disk="10G")
+    with pytest.raises(AccountsError, match="dev is gone, but .*disk quota.*run .*delete.* again"):
+        reconcile.delete_user(Ctx(os=FEDORA, ex=ex), user, purge=True)
+    marker = str(reconcile.kill_marker("dev"))
+    assert not _has(ex, "sudo", "rm", "-f", marker)
+    # Everything else was still tried.
+    assert _index(ex, *REVERT) < _index(ex, "sudo", "find", "/", "-xdev", "-uid", "1005")
+
+    marker = _left_marker("1005\n")
+    ex = _quota_on(_ex(["dev"], **{**GONE, f"cat {marker}": [UID]}))
+    reconcile.delete_user(Ctx(os=FEDORA, ex=ex), user)
+    assert _clears_quota(ex) and _has(ex, "sudo", "rm", "-f", marker)
+
+
+def test_a_revert_and_a_quota_clear_that_both_fail_are_both_named() -> None:
+    gone = {"getent passwd dev": [Result(0), Result(2)]}
+    ex = _quota_on(_ex(["dev"], systemctl=[Result(1)], setquota=[Result(1)], **gone))
+    with pytest.raises(AccountsError, match="systemctl revert .*disk quota") as err:
+        reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user(disk="10G"))
+    assert "run `devboost accounts delete dev` again" in str(err.value)
+    assert not _has(ex, "sudo", "rm", "-f", str(reconcile.kill_marker("dev")))
+
+
+def test_the_name_is_not_made_again_while_the_old_uids_quota_cannot_be_cleared() -> None:
+    marker = _left_marker("1005\n")
+    ex = _quota_on(_ex(["dev"], setquota=[Result(1)], **{**GONE, f"cat {marker}": [UID]}))
+    with pytest.raises(AccountsError, match="disk quota.* dev is not made again until"):
+        reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(disk="10G"))
     assert not _has(ex, "sudo", "useradd") and not _has(ex, "sudo", "rm", "-f", marker)
 
 
