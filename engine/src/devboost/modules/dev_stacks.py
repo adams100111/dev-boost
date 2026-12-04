@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
@@ -101,6 +102,49 @@ _CHROMIUM_FEDORA_LIBS = (
 )
 
 
+#: Asks Playwright which of Chromium's system packages are missing. It simulates the
+#: install (`apt-get install -s`), so it needs no root and changes nothing.
+_PLAYWRIGHT_DEPS_DRY_RUN = ("npx", "--yes", "playwright", "install-deps", "--dry-run", "chromium")
+# The two answers `install-deps --dry-run` gives (playwright-core, registry/dependencies.ts):
+# exit 0 and this line, or exit 1 and a counted header followed by one indented name a line.
+_DEPS_NONE_MISSING = "All system dependencies are installed."
+_DEPS_MISSING_HEADER = re.compile(r"Missing system dependencies \((\d+)\):")
+#: A Debian package name (Policy §5.6.1): lower-case letters, digits, `+`, `-`, `.`; at
+#: least two characters; starts with a letter or digit — so never an option or a path.
+_DEB_PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]+")
+
+
+def _missing_chromium_debs(ctx: Ctx) -> list[str]:
+    """The Debian packages Chromium still needs, as Playwright reports them.
+
+    Runs unprivileged, as whoever the module runs for. What it prints is turned into
+    arguments of a root-run package install, so it is read strictly: anything that is not
+    exactly one of the two documented answers, or any name that is not a package name,
+    fails the step and nothing reaches the package manager.
+    """
+    res = ctx.ex.run(list(_PLAYWRIGHT_DEPS_DRY_RUN))
+    command = " ".join(_PLAYWRIGHT_DEPS_DRY_RUN)
+
+    def refuse(why: str) -> InstallError:
+        return InstallError("playwright", f"{command} ({why})", res.code)
+
+    lines = [ln.rstrip() for ln in res.stdout.splitlines() if ln.strip()]
+    if res.code == 0 and _DEPS_NONE_MISSING in lines:
+        return []
+    start = next((i for i, ln in enumerate(lines) if _DEPS_MISSING_HEADER.fullmatch(ln)), None)
+    if res.code != 1 or start is None:
+        raise refuse("it did not print a list of missing packages")
+    listed = lines[start + 1:]
+    names = [ln[2:] for ln in listed if ln.startswith("  ")]
+    bad = [ln for ln in listed if not (ln.startswith("  ") and _DEB_PACKAGE.fullmatch(ln[2:]))]
+    if bad:
+        raise refuse(f"not a package name: {bad[0]!r}")
+    counted = _DEPS_MISSING_HEADER.fullmatch(lines[start])
+    if not names or counted is None or int(counted.group(1)) != len(names):
+        raise refuse("the list does not match its own count")
+    return names
+
+
 @register
 class Playwright(Module):
     name = "playwright"
@@ -121,15 +165,14 @@ class Playwright(Module):
         # Native aarch64 Chromium ships with Playwright (Puppeteer has none) — so this
         # works unchanged on the Ampere VPS.
         ctx.ex.run(["npm", "install", "-g", "playwright", PLAYWRIGHT_MCP_PKG])
-        # Browser OS libs: Playwright's dep installer is apt-only. On Debian/Ubuntu it
-        # just works; on Fedora install libs via dnf (or run tests in a container).
+        # Browser OS libs: Playwright's dep installer is apt-only. On Debian/Ubuntu ask it
+        # what is missing and install that; on Fedora install libs via dnf (or run tests in
+        # a container).
         if ctx.os.family == "debian":
-            # install-deps shells out to apt internally → same needrestart-prompt hang risk.
-            ctx.ex.run(
-                ["npx", "--yes", "playwright", "install-deps", "chromium"],
-                sudo=True,
-                env={"NEEDRESTART_MODE": "a"},
-            )
+            # Root never runs `npx`: it is a user-level program (mise's, or a managed
+            # account's own), and `install-deps` without --dry-run would run it as root.
+            # The unprivileged dry-run names the packages; root installs them with apt.
+            pkg.install(ctx, *_missing_chromium_debs(ctx))
         # macOS: Chromium bundles its own frameworks — no system libraries to add.
         elif ctx.os.family != "macos":
             # Fedora: Playwright's install-deps is apt-only, so install Chromium's system libs
