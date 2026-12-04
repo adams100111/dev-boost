@@ -67,11 +67,31 @@ runs as the account. A process that was started with the old right would otherwi
 it. The command says which rights went and that the processes were ended. This applies to
 a re-run, to `--adopt`, and to `devboost accounts edit` and `apply`.
 
+The order is fixed. The rights are removed, the account is locked (no login of any
+kind) and its caps are set, and only then are its processes killed:
+
+- its whole systemd slice (`user-<uid>.slice`), which also holds anything it started
+  through sudo and that still runs as root in its session;
+- every process with its uid, effective or real;
+- every process under one of its subordinate uids (`/etc/subuid`), which is what its
+  rootless containers run as.
+
+Root then lists the processes itself and goes on only when none of these is left. The
+account is unlocked after that, and only if it is enabled. If a process survives for 30
+seconds the command fails: the account stays locked, capped and without the rights, it
+stays in `users.toml`, and a marker next to `users.toml` (`kill-pending-<name>`, root's)
+makes the next `devboost runner` or `devboost accounts apply` kill again, even when that
+run removes nothing.
+
 The account is removed from every admin group the machine has (`wheel` and `sudo`), and
-its groups are read again afterwards: if it is still in one, the command fails. Then,
-when the account should have no sudo, root asks sudo itself (`sudo -l -U <name>`) and
-warns with what it answers if a rule from somewhere else (another sudoers file, a group,
-LDAP) still gives the account sudo. dev-boost does not remove such a rule; you do.
+its groups are read again afterwards: if it is still in one, the command fails.
+
+On every `devboost runner` run, when the account should have no sudo, root asks sudo
+itself (`sudo -l -U <name>`) and warns with what it answers if a rule from somewhere
+else (another sudoers file, a group, LDAP) still gives the account sudo. dev-boost does
+not remove such a rule; you do. Before the account is applied, the command also removes
+any `devboost-<name>` sudoers file whose uid no longer belongs to that name (see
+[accounts.md](accounts.md), `accounts apply`): a new account can be given such a uid.
 
 ## An account that already exists
 

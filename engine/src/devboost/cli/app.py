@@ -329,7 +329,7 @@ def brain(
     """Provision the sandboxed brain: install brain-host tools + the capped devbrain account."""
     from devboost.accounts import bootstrap as bs
     from devboost.accounts import reconcile
-    from devboost.cli.accounts import apply_one, load_registry
+    from devboost.cli.accounts import apply_one, load_registry, prune_stale_sudoers
     from devboost.cli.brain import default_ssh_keys, devbrain_user
 
     invoker = sudo_invoker()
@@ -380,9 +380,12 @@ def brain(
     users["devbrain"] = user
     if not dry_run:
         reconcile.save(ctx, users)
+        if apply_:
+            prune_stale_sudoers(ctx)  # before devbrain can be given a recycled uid
         if apply_ and not apply_one(
             # devbrain runs agents: its modules run as the account, never in this process.
-            ctx, user, bootstrap=lambda c, u: bs.bootstrap_user(c, u, root=root, isolated=True)
+            ctx, user, bootstrap=lambda c, u: bs.bootstrap_user(c, u, root=root, isolated=True),
+            check_sudo=True,
         ):
             raise typer.Exit(1)
     log.info(

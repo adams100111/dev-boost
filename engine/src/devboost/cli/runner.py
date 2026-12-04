@@ -20,7 +20,12 @@ from devboost.accounts import bootstrap as bs
 from devboost.accounts import reconcile
 from devboost.accounts.config import ManagedUser, Privilege, UserRow
 from devboost.accounts.form import merge_flags
-from devboost.cli.accounts import apply_one, load_registry, refuse_system_account
+from devboost.cli.accounts import (
+    apply_one,
+    load_registry,
+    prune_stale_sudoers,
+    refuse_system_account,
+)
 from devboost.cli.brain import default_ssh_keys
 from devboost.core import log, osinfo
 from devboost.exec.executor import RealExecutor, account_name_problem
@@ -276,11 +281,13 @@ def provision(
             "--no-apply to create it."
         )
         return
+    prune_stale_sudoers(ctx)  # before this account can be given a recycled uid
     # What the account loses (sudo, the admin groups, the docker group) it loses in
-    # apply_user, before anything runs as it; apply_user says what it really removed.
+    # apply_user, before anything runs as it; apply_user says what it really removed,
+    # and on every run what sudo rights the account has from elsewhere.
     if not apply_one(
         ctx, user, bootstrap=lambda c, u: bootstrap(c, u, root=root),
-        drop_groups=("docker",) if containers == "none" else (), adopted=adopting,
+        drop_groups=("docker",) if containers == "none" else (), check_sudo=True,
     ):
         raise typer.Exit(1)
     if not user.enabled:

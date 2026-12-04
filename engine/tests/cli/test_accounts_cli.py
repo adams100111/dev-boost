@@ -388,3 +388,18 @@ def test_create_refuses_a_sudo_command_that_is_more_than_one_command(  # type: i
     )
     assert result.exit_code == 2 and "sudo command" in result.output
     assert "ci" not in _stored(tmp_path) and box.calls == []
+
+
+def test_create_prunes_stale_sudoers_files_and_asks_sudo_what_the_account_may_run(  # type: ignore[no-untyped-def]
+    box, tmp_path: Path
+) -> None:
+    from devboost.exec.executor import Result
+
+    box.seq[("getent", "passwd", "ci")] = [Result(2), Result(2), Result(0)]  # then created
+    result = runner.invoke(app, ["accounts", "create", "ci"])
+    assert result.exit_code == 0, result.output
+    find = ["sudo", "find", "/etc/sudoers.d", "-maxdepth", "1", "-type", "f", "-name",
+            "devboost-*"]
+    first_of_apply = next(i for i, c in enumerate(box.calls) if c[:2] == ["sudo", "usermod"])
+    assert box.calls.index(find) < first_of_apply
+    assert ["sudo", "sudo", "-n", "-l", "-U", "ci"] in box.calls  # not only on --adopt

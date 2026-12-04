@@ -188,7 +188,8 @@ devboost accounts edit dev
 ### `accounts disable NAME`
 
 **Reversible lock.** Runs `usermod -L --expiredate 1` to prevent login, ends the account's
-sessions, kills its processes and waits until none is left (the command fails if one
+sessions, kills its processes (its slice, its uid and its subordinate uids, as described
+under `accounts apply`) and waits until none is left (the command fails if one
 survives), and flips `enabled: false` in `users.toml`. All limits and privilege config are
 retained so `enable` can restore the account exactly.
 
@@ -243,13 +244,25 @@ command exits non-zero.
 
 `apply` also removes a `devboost-<name>` sudoers drop-in whose `#uid` no longer belongs to
 that managed name (the account was deleted outside dev-boost and the uid may be reused),
-and says so.
+and says so. `accounts create`, `devboost runner` and `devboost brain` do the same before
+they apply their account.
 
 When `apply`, `edit` or a re-run takes a right away (an admin group, the sudo rule), the
-account's sessions and processes are ended first, and the command says so. The account
-is removed from every admin group the host has (`wheel` and `sudo`); if it is still in
-one afterwards the command fails. For `privilege = "none"`, sudo is then asked what the
-account may still run (`sudo -l -U <name>`), and anything it lists is reported.
+account's sessions and processes are ended before anything runs as it, and the command
+says so. The account is removed from every admin group the host has (`wheel` and
+`sudo`); if it is still in one afterwards the command fails. For `privilege = "none"`,
+sudo is then asked what the account may still run (`sudo -l -U <name>`), and anything it
+lists is reported; `accounts create` (with or without `--adopt`), `devboost runner` and
+`devboost brain` ask on every run, whether a right was removed or not.
+
+Before the kill the account is locked and its caps are set. The kill covers its systemd
+slice (`user-<uid>.slice`, which holds what it started through sudo), every process with
+its uid, and every process under its subordinate uids (`/etc/subuid`); root lists the
+processes itself and goes on only when none is left. The account is unlocked after a
+clean kill, and only if it is enabled. If the kill does not finish, the command fails
+and the account stays locked, capped, without the rights and in `users.toml`; the file
+`kill-pending-<name>` next to `users.toml` makes the next `apply` or re-run kill again
+even when it removes nothing.
 
 ```
 devboost accounts apply        # all users

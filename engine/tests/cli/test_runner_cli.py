@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
+from devboost.accounts import reconcile
 from devboost.accounts.config import ManagedUser, dump_users_toml, load_users
 from devboost.cli.app import app
 from devboost.cli.runner import runner_user
@@ -17,6 +18,7 @@ from devboost.exec.executor import FakeExecutor, Result
 from devboost.model import Ctx
 
 cli = CliRunner()
+REAL_APPLY = reconcile.apply_user  # the spies fixture swaps it out
 KEY = "ssh-ed25519 AAAAC3Nz owner"
 GROUP_TOOLS = {"usermod", "gpasswd", "id"}
 
@@ -130,7 +132,7 @@ def test_adopt_takes_over_an_existing_account(spies: Spies) -> None:
     assert "its sudo and docker rights will be set to what you ask for here" in result.output
     # The removal itself (groups, sudo, ending its processes, the report of sudo rights
     # from elsewhere) is apply_user's: it is told what to drop and that this is a take-over.
-    assert spies.apply_kw == [{"drop_groups": ("docker",), "adopted": True}]
+    assert spies.apply_kw == [{"drop_groups": ("docker",), "check_sudo": True}]
 
 
 def test_adopt_refuses_a_system_account(spies: Spies) -> None:
@@ -171,7 +173,7 @@ def test_default_saves_applies_and_prints_next_steps(spies: Spies, tmp_path: Pat
     saved = spies.save[0]["runner"]
     assert saved == _runner()  # caps from the machine: 24 GB, 4 CPUs
     assert spies.apply == [saved]
-    assert spies.order[:2] == ["save", "apply"]
+    assert [step for step in spies.order if isinstance(step, str)] == ["save", "apply"]
     # The profile is bootstrapped as that user, through the one call the merge flips.
     assert spies.bootstrap == [("runner", tmp_path, {"isolated": True})]
     assert (
@@ -257,7 +259,7 @@ def test_root_daemon_adds_group_and_warns(spies: Spies) -> None:
     assert (
         "runner: runner is in the docker group. That is root on this machine in practice."
     ) in result.output
-    assert spies.apply_kw == [{"drop_groups": (), "adopted": False}]  # docker is kept
+    assert spies.apply_kw == [{"drop_groups": (), "check_sudo": True}]  # docker is kept
 
 
 def test_root_daemon_group_add_failure_exits_1(spies: Spies) -> None:
@@ -272,7 +274,7 @@ def test_none_has_apply_drop_the_docker_group(spies: Spies) -> None:
     _seed(spies, _runner())
     result = cli.invoke(app, ["runner", "--ssh-key", KEY])
     assert result.exit_code == 0, result.output
-    assert spies.apply_kw == [{"drop_groups": ("docker",), "adopted": False}]
+    assert spies.apply_kw == [{"drop_groups": ("docker",), "check_sudo": True}]
     # Nothing is announced here for a step that may not happen: apply_user reports
     # what it really removed.
     assert "removed from it" not in result.output
@@ -476,3 +478,58 @@ def test_the_preview_is_the_bootstraps_own_plan(
     assert result.exit_code == 0, result.output
     assert asked == [["runner"]]
     assert "  alpha" in result.output and "beta" not in result.output
+
+
+# --- the last review: stale sudoers files, sudo from elsewhere, a kill still pending ------
+
+PRUNE = ["sudo", "find", "/etc/sudoers.d", "-maxdepth", "1", "-type", "f", "-name", "devboost-*"]
+
+
+def test_stale_sudoers_files_are_pruned_before_the_account_is_applied(spies: Spies) -> None:
+    """A drop-in left by an account deleted outside dev-boost names a uid the new
+    account may get: it goes before anything is written for this one."""
+    result = cli.invoke(app, ["runner", "--ssh-key", KEY])
+    assert result.exit_code == 0, result.output
+    assert spies.order.index(PRUNE) < spies.order.index("apply")
+    spies.order.clear()
+    cli.invoke(app, ["runner", "--ssh-key", KEY, "--no-apply"])
+    assert PRUNE not in spies.order  # nothing is changed without an apply
+
+
+def _real_apply(spies: Spies, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.scripted import PS_QUIET
+
+    monkeypatch.setattr("devboost.accounts.reconcile.apply_user", REAL_APPLY)
+    spies.ex.scripts.update({
+        "id": Result(0, stdout="1005\n"), "pgrep": Result(1), "ps": PS_QUIET,
+        "cat": Result(1), "test": Result(1),
+        "sudo": Result(0, stdout="User runner is not allowed to run sudo on host.\n"),
+    })
+
+
+def test_every_run_asks_sudo_what_the_account_may_still_run(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _real_apply(spies, monkeypatch)
+    _seed(spies, _runner())
+    result = cli.invoke(app, ["runner"])  # a plain re-run: nothing is removed
+    assert result.exit_code == 0, result.output
+    assert ["sudo", "sudo", "-n", "-l", "-U", "runner"] in spies.ex.calls
+
+
+def test_a_rerun_ends_processes_an_earlier_run_could_not_end(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The row is built again from the flags on every run; the pending kill is not in
+    the row, so it is still known, and it is done although no right is lost now."""
+    _real_apply(spies, monkeypatch)
+    _seed(spies, _runner())
+    marker = reconcile.kill_marker("runner")
+    marker.touch()
+    result = cli.invoke(app, ["runner"])
+    assert result.exit_code == 0, result.output
+    calls = spies.ex.calls
+    kill = calls.index(["sudo", "pkill", "-KILL", "-u", "1005"])
+    assert calls.index(["sudo", "usermod", "-L", "--expiredate", "1", "runner"]) < kill
+    assert kill < calls.index(["sudo", "rm", "-f", str(marker)]) \
+        < calls.index(["sudo", "usermod", "-U", "runner"])

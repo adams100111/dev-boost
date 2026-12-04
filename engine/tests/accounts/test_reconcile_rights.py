@@ -138,3 +138,129 @@ def test_an_account_that_is_already_gone_only_loses_its_sudoers_file() -> None:
     reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
     assert ex.calls[0] == ["sudo", "rm", "-f", "/etc/sudoers.d/devboost-dev"]
     assert not any("userdel" in c for c in ex.calls)
+
+
+# --- a kill that does not finish leaves the account held down, and is tried again ---------
+
+
+def _stuck(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The account's processes never go away; the clock runs out at once."""
+    import devboost.exec.primitives.usermgmt as um
+
+    ticks = iter(range(1000))
+    monkeypatch.setattr(um, "_END_TIMEOUT", 2.0)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    monkeypatch.setattr("time.monotonic", lambda: float(next(ticks)))
+
+
+def _has(ex: Sequenced, *prefix: str) -> bool:
+    return any(c[: len(prefix)] == list(prefix) for c in ex.calls)
+
+
+def test_the_account_is_locked_capped_and_sudo_less_before_the_kill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stuck(monkeypatch)
+    ex = _ex(["dev wheel", "dev"], pgrep=[Result(0)])
+    with pytest.raises(AccountsError, match="stays locked"):
+        reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    marker = str(reconcile.kill_marker("dev"))
+    kill = _index(ex, "sudo", "pkill", "-KILL")
+    for before in (
+        ("sudo", "gpasswd", "-d", "dev", "wheel"),
+        ("sudo", "rm", "-f", "/etc/sudoers.d/devboost-dev"),
+        ("sudo", "usermod", "-L", "--expiredate", "1", "dev"),
+        ("sudo", "systemctl", "set-property", "user-1005.slice"),
+        ("sudo", "touch", marker),
+    ):
+        assert _index(ex, *before) < kill, before
+    assert not _has(ex, "sudo", "usermod", "-U")  # still locked
+    assert not _has(ex, "sudo", "rm", "-f", marker)  # the next apply tries again
+    assert not _has(ex, "sudo", "--user=dev")  # nothing ran as the account
+
+
+def test_a_pending_kill_is_tried_again_when_no_right_is_lost_this_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    said: list[str] = []
+    monkeypatch.setattr(log, "warn", said.append)
+    marker = reconcile.kill_marker("dev")
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+    ex = _ex(["dev"])
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    order = [
+        _index(ex, "sudo", "usermod", "-L"),
+        _index(ex, "sudo", "systemctl", "set-property"),
+        _index(ex, "sudo", "pkill", "-KILL"),
+        _index(ex, "sudo", "rm", "-f", str(marker)),
+        _index(ex, "sudo", "usermod", "-U", "dev"),
+        _index(ex, "sudo", "--user=dev"),
+    ]
+    assert order == sorted(order)
+    assert any("an earlier run could not end" in m for m in said)
+
+
+def test_a_clean_kill_unlocks_an_enabled_account_only_afterwards() -> None:
+    ex = _ex(["dev docker", "dev docker", "dev"])
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(), drop_groups=("docker",))
+    assert _index(ex, "sudo", "usermod", "-L") < _index(ex, "sudo", "pkill", "-KILL") \
+        < _index(ex, "sudo", "usermod", "-U", "dev") < _index(ex, "sudo", "--user=dev")
+
+
+def test_a_disabled_account_is_never_unlocked_by_a_clean_kill() -> None:
+    ex = _ex(["dev wheel", "dev"])
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(enabled=False))
+    assert _killed(ex) and not _has(ex, "sudo", "usermod", "-U")
+    assert _has(ex, "sudo", "systemctl", "set-property", "user-1005.slice")  # and capped
+
+
+def test_an_account_that_cannot_be_locked_is_an_error() -> None:
+    ex = _ex(["dev wheel", "dev"], **{"usermod -L": [Result(6)]})
+    with pytest.raises(AccountsError, match="lock"):
+        reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert not _has(ex, "sudo", "--user=dev")
+
+
+def test_disable_and_delete_clear_a_pending_kill() -> None:
+    marker = str(reconcile.kill_marker("dev"))
+    ex = _ex(["dev"])
+    reconcile.disable_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert _index(ex, "sudo", "pkill", "-KILL") < _index(ex, "sudo", "rm", "-f", marker)
+    ex = _ex(["dev"], **{"getent passwd dev": [Result(0), Result(2)]})
+    reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert _index(ex, "sudo", "userdel", "-r", "dev") < _index(ex, "sudo", "rm", "-f", marker)
+
+
+# --- sudo rights from elsewhere are reported whenever the caller asks ---------------------
+
+NO_SUDO = [Result(0, stdout="User dev is not allowed to run sudo on host.\n")]
+OTHER_SUDO = [Result(0, stdout="User dev may run the following commands on host:\n"
+                               "    (ALL) NOPASSWD: /usr/bin/apt\n")]
+
+
+def test_other_sudo_rights_are_reported_even_when_nothing_was_removed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    said: list[str] = []
+    monkeypatch.setattr(log, "warn", said.append)
+    ex = _ex(["dev"], **{"sudo -n -l -U dev": OTHER_SUDO})
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(), check_sudo=True)
+    assert any("/usr/bin/apt" in m and "did not give it" in m for m in said)
+    assert not _killed(ex)
+    said.clear()
+    reconcile.apply_user(Ctx(os=FEDORA, ex=_ex(["dev"], **{"sudo -n -l -U dev": OTHER_SUDO})),
+                         _user())
+    assert said == []  # a plain apply that removed nothing does not ask
+
+
+def test_other_sudo_rights_are_reported_before_a_kill_that_may_fail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stuck(monkeypatch)
+    said: list[str] = []
+    monkeypatch.setattr(log, "warn", said.append)
+    ex = _ex(["dev wheel", "dev"], pgrep=[Result(0)], **{"sudo -n -l -U dev": OTHER_SUDO})
+    with pytest.raises(AccountsError):
+        reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert any("/usr/bin/apt" in m for m in said)

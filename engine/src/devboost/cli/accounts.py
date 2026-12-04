@@ -114,6 +114,8 @@ def create(
     refuse_system_account(ctx, user.name, "adopt")
     users[user.name] = user
     _save_local(users)
+    if apply_:
+        prune_stale_sudoers(ctx)  # before this account can be given a recycled uid
     if apply_ and not apply_one(
         ctx,
         user,
@@ -121,7 +123,7 @@ def create(
         # installed by a process that has become it. A fresh one keeps the older path.
         bootstrap=(lambda c, u: bs.bootstrap_user(c, u, root=settings.root, isolated=present))
         if user.bootstrap_profiles else None,
-        adopted=present,
+        check_sudo=True,  # a new account too: a rule elsewhere may name its uid or groups
     ):
         raise typer.Exit(1)
     log.ok(f"{user.name}: created")
@@ -274,13 +276,7 @@ def apply(name: Annotated[str, typer.Argument(help="user (blank = all)")] = "") 
     """Reconcile all managed users, or one."""
     users = load_registry()
     ctx = _ctx()
-    from devboost.exec.primitives import usermgmt as um
-
-    for stale in um.prune_stale_sudoers(ctx):
-        log.warn(
-            f"{stale}: removed its sudoers file — the uid in it is no longer {stale}'s, "
-            "so it would have given sudo to whoever has that uid now"
-        )
+    prune_stale_sudoers(ctx)
     targets = [_require(users, name)] if name else list(users.values())
     # Every user is applied, whatever happened to the one before; failures are reported
     # per user and make the exit code non-zero at the end.
@@ -293,13 +289,26 @@ def apply(name: Annotated[str, typer.Argument(help="user (blank = all)")] = "") 
     log.ok(f"applied {len(targets)} user(s)")
 
 
+def prune_stale_sudoers(ctx: Ctx) -> None:
+    """Remove, and name, every dev-boost sudoers file whose uid is no longer its
+    account's. Run before any account is created or applied: a new account can be
+    given the uid such a file still grants sudo to."""
+    from devboost.exec.primitives import usermgmt as um
+
+    for stale in um.prune_stale_sudoers(ctx):
+        log.warn(
+            f"{stale}: removed its sudoers file — the uid in it is no longer {stale}'s, "
+            "so it would have given sudo to whoever has that uid now"
+        )
+
+
 def apply_one(
     ctx: Ctx,
     user: ManagedUser,
     *,
     bootstrap: reconcile.Bootstrap | None = None,
     drop_groups: tuple[str, ...] = (),
-    adopted: bool = False,
+    check_sudo: bool = False,
 ) -> bool:
     """Apply one user; a failed step is reported for that user, never raised.
 
@@ -309,7 +318,7 @@ def apply_one(
     """
     try:
         reconcile.apply_user(
-            ctx, user, bootstrap=bootstrap, drop_groups=drop_groups, adopted=adopted
+            ctx, user, bootstrap=bootstrap, drop_groups=drop_groups, check_sudo=check_sudo
         )
     except (DevbootError, OSError) as exc:
         log.error(f"{user.name}: {_said(exc)}")

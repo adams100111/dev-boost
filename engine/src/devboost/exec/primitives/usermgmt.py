@@ -127,12 +127,21 @@ def set_password(ctx: Ctx, user: str, password: str) -> None:
 
 
 def lock(ctx: Ctx, user: str) -> None:
-    ctx.ex.run(["usermod", "-L", "--expiredate", "1", user], sudo=True)
+    """No login of any kind: the password is locked and the account has expired.
+    Raises when usermod fails: "locked" is what callers go on to rely on."""
+    res = ctx.ex.run(["usermod", "-L", "--expiredate", "1", user], sudo=True)
+    if not res.ok:
+        raise AccountsError(f"could not lock {user!r} (usermod exit {res.code})")
 
 
 def unlock(ctx: Ctx, user: str) -> None:
+    """Undo ``lock``. ``usermod -U`` can refuse an account that would be left with no
+    password at all (a key-only account that was never locked), so only the expiry,
+    which is what stops every kind of login, is checked."""
     ctx.ex.run(["usermod", "-U", user], sudo=True)
-    ctx.ex.run(["usermod", "-e", "", user], sudo=True)
+    res = ctx.ex.run(["usermod", "-e", "", user], sudo=True)
+    if not res.ok:
+        raise AccountsError(f"could not unlock {user!r} (usermod exit {res.code})")
 
 
 #: Seconds ``end_processes`` keeps killing before it gives up and raises.

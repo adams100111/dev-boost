@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from pathlib import Path
 
-from devboost.accounts.config import ManagedUser, dump_users_toml, users_path
+from devboost.accounts.config import AccountsError, ManagedUser, dump_users_toml, users_path
 from devboost.core import log
 from devboost.exec.primitives import usermgmt as um
 from devboost.model import Ctx
@@ -64,26 +65,64 @@ def report_other_sudo(ctx: Ctx, user: ManagedUser) -> None:
         )
 
 
-def _take_away(
-    ctx: Ctx, user: ManagedUser, uid: int, drop_groups: tuple[str, ...], adopted: bool = False
-) -> None:
-    """Root's tightening of an account that exists, and its consequence.
+def kill_marker(name: str) -> Path:
+    """The file that says *name*'s processes still have to be ended.
 
-    A group or a sudo rule that is removed stays in every process the account already
-    runs (credentials are read when a process starts). So when anything was really
-    removed, the account's sessions and processes are ended, before anything runs as
-    the account, and the output says which rights and why.
+    It sits next to users.toml, in the registry's root-owned directory: a managed
+    account cannot make or remove it. It is not a field of the user's row, because
+    `runner`, `brain` and `accounts edit` build the row again from their flags.
+    """
+    return users_path().parent / f"kill-pending-{name}"
+
+
+def _tighten(
+    ctx: Ctx, user: ManagedUser, uid: int, drop_groups: tuple[str, ...], check_sudo: bool
+) -> list[str]:
+    """Take from an account that exists what it must not have; return what it lost.
+
+    The sudo tier and the groups. When the account should have no sudo, and either
+    something was removed or the caller asks (*check_sudo*), sudo itself is asked what
+    the account may still run, before anything that can fail.
     """
     lost = _apply_privilege(ctx, user, uid)
     lost += [f"the {group} group" for group in um.remove_from_groups(ctx, user.name, drop_groups)]
-    if lost:
-        um.end_processes(ctx, user.name, uid)
-        log.warn(
-            f"{user.name}: lost {', '.join(lost)}; its sessions and processes were ended, "
-            "because a running process keeps the rights it started with"
-        )
-    if user.privilege == "none" and (lost or adopted):
+    if user.privilege == "none" and (lost or check_sudo):
         report_other_sudo(ctx, user)
+    return lost
+
+
+def _root(ctx: Ctx, *argv: str) -> None:
+    res = ctx.ex.run(list(argv), sudo=True)
+    if not res.ok:
+        raise AccountsError(f"{' '.join(argv)} failed (exit {res.code})")
+
+
+def _end_processes(ctx: Ctx, user: ManagedUser, uid: int, lost: list[str]) -> None:
+    """End what the account runs, with the account already locked and capped.
+
+    A group or a sudo rule that is removed stays in every process the account already
+    runs (credentials are read when a process starts). The marker is written before the
+    kill and removed only after its proof, so a kill that does not finish (or a run
+    that is interrupted) is tried again by the next apply, whatever that one removes.
+    The account is unlocked only after a clean kill, and only when it is enabled.
+    """
+    marker = str(kill_marker(user.name))
+    _root(ctx, "touch", marker)
+    try:
+        um.end_processes(ctx, user.name, uid)
+    except AccountsError as exc:
+        raise AccountsError(
+            f"{exc}. {user.name} stays locked, capped and without the rights that were "
+            "removed; the next `devboost accounts apply` (or re-run) tries again"
+        ) from exc
+    _root(ctx, "rm", "-f", marker)
+    if user.enabled:
+        um.unlock(ctx, user.name)
+    why = f"lost {', '.join(lost)}" if lost else "an earlier run could not end its processes"
+    log.warn(
+        f"{user.name}: {why}; its sessions and processes were ended, because a running "
+        "process keeps the rights it started with"
+    )
 
 
 def apply_user(
@@ -92,7 +131,7 @@ def apply_user(
     *,
     bootstrap: Bootstrap | None = None,
     drop_groups: tuple[str, ...] = (),
-    adopted: bool = False,
+    check_sudo: bool = False,
 ) -> None:
     """Converge *user*. Root's part first, then what runs as the account.
 
@@ -101,14 +140,20 @@ def apply_user(
     linger) is applied before the first such command, and a re-apply can always tighten
     the account. The key write raises ``AccountsError`` when the account blocks it.
 
+    When a right was removed, or an earlier kill is still pending (``kill_marker``),
+    the account's processes are ended. Before that kill the account is locked, without
+    the rights and capped, so a kill that fails leaves it that way (``_end_processes``).
+
     *drop_groups* are groups the account must not be in (a runner without container
     access: ``docker``). A disabled account is tightened the same way, then locked.
-    *adopted* says the account existed before dev-boost managed it: its remaining sudo
-    rights are then checked and reported even when nothing was removed.
+    *check_sudo* has the account's remaining sudo rights checked and reported even when
+    nothing was removed (a create, an adoption, every `runner` run).
     """
     if not user.enabled:
         if um.exists(ctx, user.name):
-            _take_away(ctx, user, um.uid_of(ctx, user.name), drop_groups, adopted)
+            uid = um.uid_of(ctx, user.name)
+            _tighten(ctx, user, uid, drop_groups, check_sudo)
+            um.set_slice(ctx, uid, ram=user.ram, cpu=user.cpu, tasks=user.tasks)
         disable_user(ctx, user)
         return
     home = home_of(user)
@@ -119,8 +164,13 @@ def apply_user(
     else:
         um.ensure_user(ctx, user.name, shell=shell)
     uid = um.uid_of(ctx, user.name)
-    _take_away(ctx, user, uid, drop_groups, adopted)
+    lost = _tighten(ctx, user, uid, drop_groups, check_sudo)
+    kill = bool(lost) or kill_marker(user.name).exists()
+    if kill:
+        um.lock(ctx, user.name)
     um.set_slice(ctx, uid, ram=user.ram, cpu=user.cpu, tasks=user.tasks)
+    if kill:
+        _end_processes(ctx, user, uid, lost)
     if user.disk is not None:
         status = um.set_quota(ctx, user.name, home, user.disk)
         (log.ok if status == "enforced" else log.warn)(f"{user.name}: disk quota {status}")
@@ -144,6 +194,7 @@ def disable_user(ctx: Ctx, user: ManagedUser) -> None:
     um.lock(ctx, user.name)
     um.disable_linger(ctx, user.name)
     um.end_processes(ctx, user.name, uid)
+    _root(ctx, "rm", "-f", str(kill_marker(user.name)))
 
 
 def enable_user(ctx: Ctx, user: ManagedUser) -> None:
@@ -169,6 +220,7 @@ def delete_user(ctx: Ctx, user: ManagedUser, *, purge: bool = False) -> None:
     um.disable_linger(ctx, user.name)
     um.end_processes(ctx, user.name, uid)
     um.delete(ctx, user.name)
+    _root(ctx, "rm", "-f", str(kill_marker(user.name)))
     um.clear_slice(ctx, uid)
     if user.disk is not None:
         # By uid: the name is gone, and the uid may be handed to the next account.
