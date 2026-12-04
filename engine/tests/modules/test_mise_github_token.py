@@ -19,6 +19,7 @@ from devboost.core.osinfo import OsInfo
 from devboost.exec.executor import FakeExecutor, Result
 from devboost.exec.primitives import mise
 from devboost.model import Ctx
+from devboost.modules import mise as mise_module
 from devboost.modules.mise import _GH_CREDENTIAL_CMD, _GH_CREDENTIAL_KEY, Mise
 
 MAC = OsInfo("macos", "macos", "aarch64")
@@ -60,6 +61,7 @@ class FakeMise(FakeExecutor):
 
 @pytest.fixture
 def warned(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    monkeypatch.setattr(mise_module, "_warned", set())  # each test is a fresh process
     seen: list[str] = []
     monkeypatch.setattr(log, "warn", seen.append)
     return seen
@@ -158,10 +160,13 @@ def test_a_mise_without_the_setting_warns_once_and_verifies(warned: list[str]) -
     ex = FakeMise(known=False, present={"mise", "gh"})
     ctx = Ctx(os=LINUX, ex=ex)
     assert Mise().verify(ctx) is True
-    Mise().install(ctx)
+    # verify is true, so a run never reaches install: the warning comes from verify.
+    assert len(warned) == 1 and _GH_CREDENTIAL_KEY in warned[0]
+    assert Mise().verify(ctx) is True
+    Mise().install(ctx)  # as --force does
     assert Mise().verify(ctx) is True
     assert _sets(ex) == []
-    assert len(warned) == 1 and _GH_CREDENTIAL_KEY in warned[0]
+    assert len(warned) == 1  # once per process, however often it is asked
 
 
 def test_a_supported_setting_that_fails_to_set_is_an_error() -> None:

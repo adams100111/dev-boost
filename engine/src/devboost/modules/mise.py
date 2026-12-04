@@ -56,6 +56,20 @@ _RC_FILES: dict[str, tuple[str, ...]] = {
 }
 _RC_FILES_DEFAULT: tuple[str, ...] = (".bashrc",)
 
+#: Warnings already given in this process: verify runs several times in one run.
+_warned: set[str] = set()
+
+
+def _warn_no_credential_setting() -> None:
+    """Once per process. From verify too: it is true on such a mise, so a run never
+    reaches install, and the owner would otherwise never be told."""
+    if _GH_CREDENTIAL_KEY not in _warned:
+        _warned.add(_GH_CREDENTIAL_KEY)
+        log.warn(
+            f"mise: this mise has no usable {_GH_CREDENTIAL_KEY} (it needs 2026.5.7 or "
+            "newer) — GitHub downloads stay unauthenticated until mise is updated"
+        )
+
 
 def _home() -> Path:
     return Path(os.environ["HOME"])
@@ -94,6 +108,7 @@ class Mise(Module):
         try:
             return mise.setting_get(ctx, _GH_CREDENTIAL_KEY) is None
         except mise.UnknownSetting:
+            _warn_no_credential_setting()
             return False  # nothing to write on this mise: see _GH_CREDENTIAL_KEY
         except InstallError:
             return True  # mise could not be asked; install() raises it
@@ -127,10 +142,7 @@ class Mise(Module):
         try:
             current = mise.setting_get(ctx, _GH_CREDENTIAL_KEY)
         except mise.UnknownSetting:
-            log.warn(
-                f"mise: this mise has no usable {_GH_CREDENTIAL_KEY} (it needs 2026.5.7 or "
-                "newer) — GitHub downloads stay unauthenticated until mise is updated"
-            )
+            _warn_no_credential_setting()
             return
         if current == _GH_CREDENTIAL_CMD:
             return
