@@ -37,8 +37,13 @@ you already use dev-boost.
     push, report, never merge.
   - No plugins, MCP servers, language servers, editors or terminal multiplexer.
 
-Nothing is installed at host level. The command never signs in to an agent CLI, never
-copies a login, and never installs or registers `runners`.
+One package is installed at host level, by root, when it is missing: the library Node
+needs to start (`libatomic1` on Debian and Ubuntu, `libatomic` on Fedora; Arch has it in
+its base system). Without it Node cannot be installed on a minimal Ubuntu arm64. If Node
+still cannot be installed, the command now fails at that step and says so, instead of
+going on and failing later with "npx not found". Nothing else is installed at host level.
+The command never signs in to an agent CLI, never copies a login, and never installs or
+registers `runners`.
 
 Root's part (the account, its caps, its sudo and group rights, linger) is done first.
 Then the profile's modules are installed **as the account**: that phase runs in a
@@ -83,6 +88,10 @@ seconds the command fails: the account stays locked, capped and without the righ
 stays in `users.toml`, and a marker next to `users.toml` (`kill-pending-<name>`, root's)
 makes the next `devboost runner` or `devboost accounts apply` kill again, even when that
 run removes nothing.
+
+The marker is written before the first right is removed and is removed last, after the
+unlock. So a run that fails or is interrupted at any point in between (the caps cannot
+be set, the unlock fails, Ctrl-C) is finished by the next run: lock, caps, kill, unlock.
 
 The account is removed from every admin group the machine has (`wheel` and `sudo`), and
 its groups are read again afterwards: if it is still in one, the command fails.
@@ -199,11 +208,22 @@ sudo devboost accounts delete runner --purge # also remove its files outside its
 `accounts edit` and `accounts enable` re-apply the account's settings. They do not
 reinstall the profile; `devboost runner` does.
 
-`disable` leaves no process of the account running. `delete` first takes away its sudo
-rule and admin groups, then kills its processes and removes the account, and only when
-the account is really gone removes its caps and its registry entry. If a step fails
+`disable` locks the account first and leaves no process of it running, also when a
+later step (its rights, its caps) fails. `delete` first takes away its sudo rule and
+admin groups, then kills its processes and removes the account, and only when the
+account is really gone removes its caps and its registry entry. If a step fails
 (a process that will not die, `userdel` refusing), the command fails and says so: the
-account is still listed, still capped and has no sudo, so you can run `delete` again.
+account is still listed, locked, under the caps it had and without the sudo dev-boost
+gave it, so you can run `delete` again.
+
+After the account is gone, `delete` runs `systemctl revert user-<uid>.slice`. That
+removes everything set for that uid's slice, also a drop-in you put there yourself, so
+the next account that gets the uid does not start with the old caps. If this clean-up
+fails, the command says the account is gone and what is left; run `delete` again and it
+finishes (the uid is kept in the marker next to `users.toml` until then).
+
+A cap you take out of `users.toml` (`accounts edit`) is now taken off the account by
+the next apply, and stays off after a reboot.
 
 ## How it differs from `devbrain`
 
