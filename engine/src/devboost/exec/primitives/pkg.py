@@ -16,6 +16,7 @@ from devboost.core import log
 from devboost.core.errors import InstallError, NeedsUser, PresentUnmanaged, UnsupportedOS
 from devboost.core.osinfo import OsInfo, OsMap
 from devboost.exec.executor import Result
+from devboost.exec.primitives.remote_script import DOWNLOAD
 from devboost.model import AptRepo, BrewTap, Ctx, DnfRepo
 
 # A package name: a plain string, or per-OS names resolved distro->family->default.
@@ -426,6 +427,52 @@ def installed(ctx: Ctx, pkg: str) -> bool:
     return manager_for(ctx.os).installed(ctx, pkg)
 
 
+def apt_candidates(ctx: Ctx, *names: str) -> set[str]:
+    """Those of *names* this release's archive can install: apt's own answer.
+
+    `apt-cache policy` prints a stanza per name it knows; a real package has a version
+    as its `Candidate:`, a virtual one (a name another package provides) has `(none)`,
+    and an unknown name prints nothing. Root asks (on the system PATH under an accounts
+    bootstrap), in the C locale: the answer decides what root installs.
+    """
+    res = ctx.ex.run(["apt-cache", "policy", *names], sudo=True, env={"LC_ALL": "C"})
+    if not res.ok:
+        raise InstallError("apt", f"apt-cache policy {' '.join(names)}", res.code)
+    found: set[str] = set()
+    current = ""
+    for line in res.stdout.splitlines():
+        if line and not line[0].isspace() and line.endswith(":"):
+            current = line.split(":", 1)[0]  # `name:` or, for another arch, `name:arch:`
+        elif line.strip().startswith("Candidate:"):
+            if current in names and line.split(":", 1)[1].strip() not in ("", "(none)"):
+                found.add(current)
+    return found
+
+
+def install_deb_from_url(ctx: Ctx, url: str) -> None:
+    """Install the ``.deb`` at *url* (HTTPS): root downloads it, root installs it.
+
+    Every step is root-run, in a directory root's own ``mktemp -d`` just made (0700), so
+    no other user — the account of an accounts bootstrap included — can write or swap
+    the file root installs. A download that fails or comes back empty stops before
+    ``dpkg``; the directory is removed either way.
+    """
+    if not url.startswith("https://"):
+        raise ValueError(f"not an https URL: {url!r}")
+    mk = ctx.ex.run(["mktemp", "-d"], sudo=True)
+    tmp = mk.stdout.strip()
+    if not mk.ok or not tmp.startswith("/") or tmp == "/" or "\n" in tmp:
+        raise InstallError("apt", "mktemp -d", mk.code or 1)
+    deb = f"{tmp}/package.deb"
+    try:
+        for argv in ([*DOWNLOAD, deb, url], ["test", "-s", deb], ["dpkg", "-i", deb]):
+            res = ctx.ex.run(argv, sudo=True)
+            if not res.ok:
+                raise InstallError("apt", " ".join(argv), res.code)
+    finally:
+        ctx.ex.run(["rm", "-rf", "--", tmp], sudo=True)
+
+
 def install_aur(ctx: Ctx, *pkgs: str) -> None:
     """Install AUR packages. Arch family only — raises UnsupportedOS elsewhere.
 
@@ -567,3 +614,19 @@ def refresh_index(ctx: Ctx) -> None:
     )
     if not result.ok:
         log.warn(f"apt-get update failed (code {result.code}); using the existing index")
+
+
+#: Set by the first ``refresh_index_once`` of this process (one process is one run).
+_index_refreshed = False
+
+
+def refresh_index_once(ctx: Ctx) -> None:
+    """``refresh_index``, unless this run already did it.
+
+    The install command refreshes before its plan and an accounts bootstrap before the
+    account's modules; `brain` does both in one run, and one refresh serves both.
+    """
+    global _index_refreshed
+    if not _index_refreshed:
+        _index_refreshed = True
+        refresh_index(ctx)

@@ -9,6 +9,7 @@ from typing import Literal
 from devboost.core import log
 from devboost.core.errors import NeedsUser, PresentUnmanaged
 from devboost.core.plan import PlannedModule
+from devboost.exec.executor import ModuleScoped
 from devboost.exec.primitives import tcc
 from devboost.model import Ctx, Module
 
@@ -32,6 +33,9 @@ def module_ctx(ctx: Ctx, name: str, forced: Collection[str] | None) -> Ctx:
     plan). ``devboost install --force ripgrep`` forces ripgrep, not the dependencies the
     plan added for it (xcode-clt, homebrew): reinstalling those was never asked for.
     """
+    if isinstance(ctx.ex, ModuleScoped):
+        # An executor that reports per module (the isolated account's) learns the name.
+        ctx = replace(ctx, ex=ctx.ex.for_module(name))
     if not ctx.force or forced is None or name in forced:
         return ctx
     return replace(ctx, force=False)
@@ -118,8 +122,10 @@ def _run_one(pm: PlannedModule, mod: Module, ctx: Ctx, failed: set[str]) -> RunR
         log.skip(f"{pm.name} ({exc.item} already installed outside dev-boost — left untouched)")
         return RunResult(pm.name, "skip", "present-unmanaged")
     except Exception as exc:  # noqa: BLE001 — surface any module failure as a fail result
-        log.error(f"{pm.name}: {exc}")
-        return RunResult(pm.name, "fail", str(exc))
+        # The text can quote a command's output (in an account bootstrap, the account's).
+        said = log.printable(str(exc), one_line=True)
+        log.error(f"{pm.name}: {said}")
+        return RunResult(pm.name, "fail", said)
     if mod.verify(ctx):
         log.ok(f"installed {pm.name}")
         return _tcc_gate(pm, mod, ctx, RunResult(pm.name, "ok"))

@@ -116,3 +116,12 @@ sha256 = "b5e31a85aaa952d1a78c12b8a16ba5cbdcd92eb31adc7d1a908f3c9d06edd4f1"
 [voxtype.assets.bin-macos-universal]
 url = "https://github.com/peteonrails/voxtype/releases/download/v1.0.1/voxtype-1.0.1-macos-universal"
 sha256 = "275df56b1e9463d8c8888d208bcfae4ed2ab4cb5aa0177dbfc6044d4b8d3ae78"
+
+# Agent CLI versions for a runner account (module `runner-account-config`); a workstation
+# keeps updating itself. Read 2026-12-04: claude-code = the `stable` dist-tag of
+# @anthropic-ai/claude-code on the npm registry; codex = the latest release of
+# github.com/openai/codex (tag rust-v0.174.0). A claude-code pin below 2.1.259 is refused
+# at load (agent workers need it).
+[runner-agents]
+claude-code = "2.1.332"
+codex = "0.174.0"

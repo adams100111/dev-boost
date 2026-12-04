@@ -6,10 +6,11 @@ import os
 from pathlib import Path
 
 from devboost.core import log
+from devboost.core.errors import InstallError
 from devboost.core.osinfo import OsMap
 from devboost.core.registry import register
-from devboost.exec.primitives import config, mise
-from devboost.exec.primitives.config import _atomic_write
+from devboost.exec.primitives import config, mise, pkg
+from devboost.exec.primitives.config import atomic_write
 from devboost.model import Ctx, Module
 from devboost.modules._brew import BrewFormula
 from devboost.modules.macos import Homebrew
@@ -32,9 +33,17 @@ _MISE_INSTALL = "curl https://mise.run | sh"
 #: mise's own mechanism for this is a credential command, which it runs on demand, so the
 #: token is never written to disk and never appears in the environment. `gh` is already
 #: part of dev-boost's `cli` profile and authenticated per user, which raises the limit to
-#: 5000/hour. When `gh` is missing or logged out the command simply fails and mise falls
-#: back to unauthenticated requests — exactly today's behaviour, never an error.
+#: 5000/hour. When `gh` is logged out the command simply fails and mise falls back to
+#: unauthenticated requests, never an error. With no `gh` on PATH at all (an account that
+#: only runs agent jobs) the setting is not written: there is nothing for it to call.
 #: Docs: https://mise.jdx.dev/dev-tools/github-tokens.html
+#:
+#: A mise that answers "Unknown setting" for the key is one the step does not apply to,
+#: in every version. The setting came in 2026.3.15; until 2026.5.7 `settings get` said
+#: "Unknown setting" for an unset one too ("Previously both returned `Unknown setting`",
+#: release notes 2026.5.7), but the same release is the first to run the command "with
+#: `MISE_CREDENTIAL_HOST` … in the environment", which the command below needs. So the
+#: answer means either no such setting, or a mise the command cannot work on.
 _GH_CREDENTIAL_KEY = "github.credential_command"
 _GH_CREDENTIAL_CMD = 'gh auth token --hostname "$MISE_CREDENTIAL_HOST"'
 
@@ -47,9 +56,60 @@ _RC_FILES: dict[str, tuple[str, ...]] = {
 }
 _RC_FILES_DEFAULT: tuple[str, ...] = (".bashrc",)
 
+#: The malformed mise apt source dev-boost ≤0.1.5 wrote (root-owned paths under /etc).
+_LEGACY_APT_FILES: tuple[str, ...] = (
+    "/etc/apt/sources.list.d/mise-jdx-dev.list",
+    "/etc/apt/keyrings/mise-jdx-dev.gpg",
+)
+
+#: Warnings already given in this process: verify runs several times in one run.
+_warned: set[str] = set()
+
+
+def _warn_no_credential_setting() -> None:
+    """Once per process. From verify too: it is true on such a mise, so a run never
+    reaches install, and the owner would otherwise never be told."""
+    if _GH_CREDENTIAL_KEY not in _warned:
+        _warned.add(_GH_CREDENTIAL_KEY)
+        log.warn(
+            f"mise: this mise has no usable {_GH_CREDENTIAL_KEY} (it needs 2026.5.7 or "
+            "newer) — GitHub downloads stay unauthenticated until mise is updated"
+        )
+
+
+#: The shared library Node's own binaries load, and a minimal install does not have:
+#: on Ubuntu 24.04 arm64 `mise use -g node@lts` ends in "node: error while loading shared
+#: libraries: libatomic.so.1". A host package, so root's to install. Arch has it in
+#: `gcc-libs`, part of its base system; macOS needs none.
+_NODE_LIB: OsMap[str] = OsMap(debian="libatomic1", fedora="libatomic")
+
+
+def _node_lib_missing(ctx: Ctx) -> str | None:
+    """The package of Node's library when this OS has one and it is not installed."""
+    name = _NODE_LIB.get(ctx.os)
+    return name if name is not None and not pkg.installed(ctx, name) else None
+
+
+def _ensure_node_lib(ctx: Ctx) -> None:
+    """Root is asked only when the package is missing: an account that became itself
+    (an isolated bootstrap) has none to ask, and host_setup already installed it."""
+    name = _node_lib_missing(ctx)
+    if name is not None:
+        pkg.install(ctx, name)
+
 
 def _home() -> Path:
     return Path(os.environ["HOME"])
+
+
+def ensure_node(ctx: Ctx) -> None:
+    """Install `node@lts` globally through mise, only when `node` is missing.
+
+    Every module that runs `npx`/`npm`, or configures something that will, calls this
+    itself (and requires `Mise`) instead of relying on another module having done it.
+    """
+    if not ctx.ex.which("node"):
+        mise.use_global(ctx, "node@lts")
 
 
 @register
@@ -63,20 +123,35 @@ class Mise(Module):
     per_os = OsMap(macos=BrewFormula("mise"))
 
     def verify(self, ctx: Ctx) -> bool:
-        # Strategy-only, per the os-strategy contract: a module's verify must match its
-        # declared strategy. The GitHub credential command is ensured by install(), which
-        # is idempotent, so `devboost install base` / `--update` repairs a machine that
-        # predates it.
-        if (s := self.os_strategy(ctx)) is not None:
-            return s.verify(ctx)
-        return ctx.ex.which("mise")
+        s = self.os_strategy(ctx)
+        present = s.verify(ctx) if s is not None else ctx.ex.which("mise")
+        # Not done while `gh` is there and the credential command is unset: mise may have
+        # gone in before `gh` did (`install base`, then `cli`), and install() skipped the
+        # step then. A command the user chose counts as set; install() keeps it.
+        # Nor while Node's library is missing: mise may be older than that step.
+        if not present or (s is None and _node_lib_missing(ctx) is not None):
+            return False
+        return not (ctx.ex.which("gh") and self._credential_command_missing(ctx))
+
+    def _credential_command_missing(self, ctx: Ctx) -> bool:
+        """True when install() still has the credential command to write."""
+        try:
+            return mise.setting_get(ctx, _GH_CREDENTIAL_KEY) is None
+        except mise.UnknownSetting:
+            _warn_no_credential_setting()
+            return False  # nothing to write on this mise: see _GH_CREDENTIAL_KEY
+        except InstallError:
+            return True  # mise could not be asked; install() raises it
 
     def install(self, ctx: Ctx) -> None:
         if (s := self.os_strategy(ctx)) is not None:
             s.install(ctx)
         else:
-            if ctx.os.family == "debian":
+            # Root is asked only when there is something to remove: an account that became
+            # itself (an isolated bootstrap) has none to ask, and host_setup already ran.
+            if ctx.os.family == "debian" and any(map(os.path.lexists, _LEGACY_APT_FILES)):
                 self._cleanup_legacy_apt_source(ctx)
+            _ensure_node_lib(ctx)
             if not ctx.ex.which("mise"):
                 # Official cross-distro installer → ~/.local/bin (on PATH), no root. mise
                 # is not in Fedora's default repos (`dnf install mise` fails), so use the
@@ -86,13 +161,29 @@ class Mise(Module):
         self._migrate_nvm(ctx)
         self._migrate_sdkman(ctx)
 
+    def host_setup(self, ctx: Ctx) -> None:
+        """Root's part in an isolated account bootstrap: what install() runs as root.
+        The legacy apt source on the one family that has it, and Node's library."""
+        if ctx.os.family == "debian":
+            self._cleanup_legacy_apt_source(ctx)
+        _ensure_node_lib(ctx)
+
     def _authenticate_github(self, ctx: Ctx) -> None:
         """Point mise at `gh` for GitHub tokens, so tool installs are not rate-limited.
 
         Idempotent, and it never overwrites a credential command the user chose: a machine
-        with its own token source (a work PAT, an Enterprise host) keeps it.
+        with its own token source (a work PAT, an Enterprise host) keeps it. Skipped on
+        an account with no `gh`; once `gh` is there verify() fails and the next run adds it.
+        A mise too old for the setting gets one warning; a set that fails raises.
         """
-        current = mise.setting_get(ctx, _GH_CREDENTIAL_KEY)
+        if not ctx.ex.which("gh"):
+            log.info(f"mise: no gh on PATH — leaving {_GH_CREDENTIAL_KEY} unset")
+            return
+        try:
+            current = mise.setting_get(ctx, _GH_CREDENTIAL_KEY)
+        except mise.UnknownSetting:
+            _warn_no_credential_setting()
+            return
         if current == _GH_CREDENTIAL_CMD:
             return
         if current is not None:
@@ -107,12 +198,7 @@ class Mise(Module):
         ``apt-get update`` fail with exit 100, which silently degrades unrelated installs.
         Removing it is idempotent and unblocks apt on already-affected boxes.
         """
-        ctx.ex.run(
-            ["rm", "-f",
-             "/etc/apt/sources.list.d/mise-jdx-dev.list",
-             "/etc/apt/keyrings/mise-jdx-dev.gpg"],
-            sudo=True,
-        )
+        ctx.ex.run(["rm", "-f", *_LEGACY_APT_FILES], sudo=True)
 
     def _migrate_nvm(self, ctx: Ctx) -> None:
         nvm_dir = _home() / ".nvm"
@@ -123,7 +209,7 @@ class Mise(Module):
         if alias.is_file():
             ver = alias.read_text(encoding="utf-8").strip().lstrip("v")
             if ver:
-                mise.use_global(ctx, f"node@{ver}")
+                self._carry_over(ctx, f"node@{ver}", "nvm")
 
     def _migrate_sdkman(self, ctx: Ctx) -> None:
         sdkman_dir = _home() / ".sdkman"
@@ -134,7 +220,19 @@ class Mise(Module):
         if current.exists():
             ver = current.resolve().name
             if ver and ver != "current":
-                mise.use_global(ctx, f"java@{ver}")
+                self._carry_over(ctx, f"java@{ver}", "sdkman")
+
+    def _carry_over(self, ctx: Ctx, spec: str, source: str) -> None:
+        """Pin in mise the default *source* had. Best effort, and said: that default can
+        be something mise has no version for (nvm's `lts/*`, a vendor build of sdkman),
+        and it is the user's old choice, not something a later step relies on."""
+        try:
+            mise.use_global(ctx, spec)
+        except InstallError as exc:
+            log.warn(
+                f"mise: could not carry over the default of {source} ({exc}) — pin the "
+                "version you want yourself: `mise use -g <tool>@<version>`"
+            )
 
     def _rc_files(self, ctx: Ctx) -> tuple[Path, ...]:
         names = _RC_FILES.get(ctx.os.family, _RC_FILES_DEFAULT)
@@ -155,4 +253,4 @@ class Mise(Module):
             # Back up once before the first rewrite — dev-boost never touched this file
             # before, and a crash mid-write must not be able to truncate the user's own rc.
             back_up_once(rc)
-            _atomic_write(rc, config.comment_block(text, begin, end) + note + "\n")
+            atomic_write(rc, config.comment_block(text, begin, end) + note + "\n")

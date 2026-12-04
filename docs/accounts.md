@@ -56,7 +56,7 @@ bootstrap_profiles = ["terminal"]    # dev-boost profiles to install for this us
 | `lock_shell` | bool | `false` | When `true` the shell is forced to `/usr/sbin/nologin` |
 | `linger` | bool | `false` | `loginctl enable-linger` keeps the user slice alive without an active session |
 | `privilege` | string | `"none"` | One of `none / full / nopasswd / allowlist` — see Privilege tiers below |
-| `sudo_commands` | list | `[]` | Absolute command paths for `allowlist` privilege; each must start with `/` |
+| `sudo_commands` | list | `[]` | Commands for the `allowlist` privilege. Each is an absolute path with no `..` part, then its arguments separated by single spaces. `,`, `\`, `!`, `=`, `:`, a line break and the word `ALL` are refused, because sudoers reads them as more than one command. A stored entry that breaks the rule is reported as unusable until it is fixed |
 | `ram` | string \| null | `null` | RAM cap, e.g. `"4G"`, `"512M"`. `MemoryHigh` is auto-derived at ≈90%; `null` = unbounded |
 | `cpu` | string \| null | `null` | CPU quota, e.g. `"50%"`, `"200%"` (multi-core). `null` = unbounded |
 | `tasks` | int \| null | `null` | Max concurrent processes (`TasksMax`). Must be a positive integer; `null` = unbounded |
@@ -153,7 +153,7 @@ Key flags:
 | `--disk TEXT` | (none) | Disk quota, e.g. `20G` |
 | `--tasks INT` | (none) | Max processes |
 | `--privilege TEXT` | `none` | One of `none / full / nopasswd / allowlist` |
-| `--sudo-cmd TEXT` | (none) | Repeatable; absolute command path for `allowlist` tier |
+| `--sudo-cmd TEXT` | (none) | Repeatable; one command for the `allowlist` tier, checked by the `sudo_commands` rule above |
 | `--shell TEXT` | `/bin/bash` | Login shell |
 | `--lock-shell` | off | Force shell to `/usr/sbin/nologin` |
 | `--linger` | off | Enable loginctl linger |
@@ -187,8 +187,10 @@ devboost accounts edit dev
 
 ### `accounts disable NAME`
 
-**Reversible lock.** Runs `usermod -L --expiredate 1` to prevent login, terminates active
-sessions, and flips `enabled: false` in `users.toml`. All limits and privilege config are
+**Reversible lock.** Runs `usermod -L --expiredate 1` to prevent login, ends the account's
+sessions, kills its processes (its slice, its uid and its subordinate uids, as described
+under `accounts apply`) and waits until none is left (the command fails if one
+survives), and flips `enabled: false` in `users.toml`. All limits and privilege config are
 retained so `enable` can restore the account exactly.
 
 ```
@@ -197,7 +199,9 @@ devboost accounts disable dev
 
 ### `accounts enable NAME`
 
-Unlock and re-apply a previously disabled account:
+Unlock and re-apply a previously disabled account. If an earlier `disable` or `apply`
+could not end the account's processes (the file `kill-pending-<name>` next to `users.toml`
+says so), the account stays locked until they are ended, and is unlocked only then:
 
 ```
 devboost accounts enable dev
@@ -218,8 +222,14 @@ config (FR-014); this is an imperative action, not persisted state.
 
 ### `accounts delete NAME [--purge]`
 
-Full teardown: terminate sessions, `userdel -r`, remove the slice drop-in, sudoers drop-in,
-admin-group membership, and disk quota; drop the entry from `users.toml`.
+Full teardown, in this order: write the kill marker and lock the account, remove the
+sudoers drop-in and the admin-group membership, end its sessions and kill its processes
+until none is left, `userdel -r` (the account must be gone), and only then remove the
+slice drop-in and the disk quota and drop the entry from `users.toml`. If a step fails the
+command fails: the account stays in `users.toml`, locked, capped and without sudo, and
+`delete` can be run again; `apply` or `enable` instead ends its processes and unlocks it.
+If `userdel` removes the account but ends with an error (it could not remove the home),
+the clean-up is still done and the command ends with what `userdel` said.
 
 ```
 devboost accounts delete dev          # full teardown; leaves any UID-owned files outside home in place
@@ -232,7 +242,31 @@ pseudo-filesystems) and removes what it finds, guarding against UID-reuse leaks 
 ### `accounts apply [NAME]`
 
 Reconcile all managed users, or a single named user, against the current `users.toml`. Idempotent:
-safe to re-run at any time to converge drift.
+safe to re-run at any time to converge drift. A user that fails (a bad entry, a failed
+command, a failed profile install) is reported by name; the others still run, and the
+command exits non-zero.
+
+`apply` also removes a `devboost-<name>` sudoers drop-in whose `#uid` no longer belongs to
+that managed name (the account was deleted outside dev-boost and the uid may be reused),
+and says so. `accounts create`, `devboost runner` and `devboost brain` do the same before
+they apply their account.
+
+When `apply`, `edit` or a re-run takes a right away (an admin group, the sudo rule), the
+account's sessions and processes are ended before anything runs as it, and the command
+says so. The account is removed from every admin group the host has (`wheel` and
+`sudo`); if it is still in one afterwards the command fails. For `privilege = "none"`,
+sudo is then asked what the account may still run (`sudo -l -U <name>`), and anything it
+lists is reported; `accounts create` (with or without `--adopt`), `devboost runner` and
+`devboost brain` ask on every run, whether a right was removed or not.
+
+Before the kill the account is locked and its caps are set. The kill covers its systemd
+slice (`user-<uid>.slice`, which holds what it started through sudo), every process with
+its uid, and every process under its subordinate uids (`/etc/subuid`); root lists the
+processes itself and goes on only when none is left. The account is unlocked after a
+clean kill, and only if it is enabled. If the kill does not finish, the command fails
+and the account stays locked, capped, without the rights and in `users.toml`; the file
+`kill-pending-<name>` next to `users.toml` makes the next `apply` or re-run kill again
+even when it removes nothing.
 
 ```
 devboost accounts apply        # all users
@@ -249,6 +283,42 @@ the named profiles **as the new user** immediately after the account is created.
 (the process is already root), while unprivileged commands are demoted via `sudo -u <user> -H`.
 The entire existing module catalog installs correctly for the new user with no per-module changes.
 
+That in-process path **trusts the account's home**: the modules' own file reads and writes
+happen in root's process inside a directory the account owns, so it is only for an account
+whose contents you control. `accounts create --with-profile` on a **new** account uses it
+and prints a warning. With `--adopt` on an account that already exists, the profile is
+installed isolated (below), because that home already holds files root did not put there;
+a profile with a module that needs root then stops with that module named.
+
+An account that runs code its owner does not control (`devbrain`, a runner account) is
+bootstrapped **isolated** instead: the whole module phase runs in a child process that has
+become the account (groups, gid, uid; no way back to root; a clean environment; its own
+session; no terminal). Root's process keeps its own `HOME`, reads nothing from the account's
+home, and takes only the child's exit status; the child's output is shown cleaned and
+capped. Consequences:
+
+- The account's part runs in one root process. `devboost runner` and `devboost accounts`
+  are run as root; `devboost brain` is run as you and starts that one process with sudo.
+- The process runs in a scope of the account's systemd slice (so its caps apply and root
+  can kill everything it started), with `no_new_privs`, for at most 30 minutes
+  (`DEVBOOST_BOOTSTRAP_TIMEOUT`, in seconds). The account's home must sit under
+  directories only root controls.
+- Only environment variables declared by the modules of that plan (`env_names` on the
+  module) are passed to it.
+- A module that asks for root there fails with a message naming the module and the command:
+  it is a host-level step, installed on the host first. A module's own root step goes in
+  its `host_setup()` hook, which root runs before the account's process starts.
+- The account must be able to read dev-boost's own files. A source checkout in a private
+  home is refused with the path named; keep it somewhere like `/opt`. The frozen binary
+  that `get.sh` puts under your own home needs no step from you: root copies it to
+  `/opt/devboost/devboost-<version>` (root-owned, mode 0755, replaced atomically, other
+  versions removed) and the account's part runs from that copy. Before the copy is run,
+  and before an identical copy from an earlier run is reused, it is checked: a regular
+  file owned by root that nobody else can write, under directories owned by root that
+  nobody else can write. A copy that fails is written again; if it still fails (for
+  example `/opt` belongs to somebody else) the command stops and never runs it.
+- NVIDIA modules are never auto-added to an account's plan.
+
 Example: `--with-profile terminal` provisions the account and installs ~32 terminal/shell tools
 into the user's home in one step.
 
@@ -260,7 +330,8 @@ into the user's home in one step.
   registry (`root`, `ubuntu`, etc.) are never modified.
 - **Owns only its artifacts:** the admin-group membership bit, the `devboost-<user>` sudoers
   drop-in, the `50-devboost.conf` slice drop-in, and the quota/subvolume. Unrelated group
-  memberships (e.g. `docker`) are not touched.
+  memberships (e.g. `docker`) are not touched by `accounts`; `devboost runner` manages
+  the `docker` group of its own accounts.
 - **No transactional rollback:** a partially-applied user stays partially applied. Re-running
   `apply` converges the remainder. This matches the engine's best-effort install semantics.
 - **Fatal on structural failures** (user creation, privilege application, slice write): the

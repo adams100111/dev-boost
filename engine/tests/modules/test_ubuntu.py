@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from devboost.core.errors import InstallError, UnsupportedOS
@@ -272,13 +274,55 @@ def test_mise_skips_install_if_already_present_on_ubuntu() -> None:
     assert not any("mise.run" in j for j in joined)
 
 
-def test_mise_cleans_up_legacy_broken_apt_source_on_ubuntu() -> None:
-    """The malformed mise apt source from ≤0.1.5 must be removed (even if mise present)."""
+def _legacy_apt_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]:
+    from devboost.modules import mise as mise_module
+
+    files = (str(tmp_path / "mise-jdx-dev.list"), str(tmp_path / "mise-jdx-dev.gpg"))
+    monkeypatch.setattr(mise_module, "_LEGACY_APT_FILES", files)
+    return files
+
+
+def test_mise_cleans_up_legacy_broken_apt_source_on_ubuntu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The malformed mise apt source from ≤0.1.5 must be removed (even if mise present).
+
+    Adapted for the isolated account bootstrap: install() asks for root only when one of
+    the two files is there, so the files are created here instead of assumed."""
+    files = _legacy_apt_files(tmp_path, monkeypatch)
+    Path(files[0]).write_text("deb broken\n", encoding="utf-8")
     ctx = _ctx(present={"mise"})
     Mise().install(ctx)
-    assert ["sudo", "rm", "-f",
-            "/etc/apt/sources.list.d/mise-jdx-dev.list",
-            "/etc/apt/keyrings/mise-jdx-dev.gpg"] in ctx.ex.calls  # type: ignore[attr-defined]
+    assert ["sudo", "rm", "-f", *files] in ctx.ex.calls  # type: ignore[attr-defined]
+
+
+def test_mise_asks_for_no_root_when_there_is_no_legacy_apt_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An account that became itself has no root to ask: with nothing to clean up (root's
+    host_setup did it, or it was never there) install() must not request any."""
+    _legacy_apt_files(tmp_path, monkeypatch)
+    ctx = _ctx()
+    Mise().install(ctx)
+    assert not [c for c in ctx.ex.calls if c[0] == "sudo"]  # type: ignore[attr-defined]
+
+
+def test_mise_host_setup_removes_the_legacy_apt_source_as_root() -> None:
+    """Root's part of mise in an isolated bootstrap: the cleanup, from constants only."""
+    ctx = _ctx()
+    Mise().host_setup(ctx)
+    assert ctx.ex.calls == [  # type: ignore[attr-defined]
+        ["sudo", "rm", "-f",
+         "/etc/apt/sources.list.d/mise-jdx-dev.list",
+         "/etc/apt/keyrings/mise-jdx-dev.gpg"],
+        ["dpkg", "-s", "libatomic1"],  # Node's library: there already, nothing installed
+    ]
+
+
+def test_mise_host_setup_only_looks_for_nodes_library_off_debian() -> None:
+    ctx = Ctx(os=OsInfo("fedora", "fedora", "x86_64"), ex=FakeExecutor())
+    Mise().host_setup(ctx)
+    assert ctx.ex.calls == [["rpm", "-q", "libatomic"]]  # type: ignore[attr-defined]
 
 
 # ---------------------------------------------------------------------------

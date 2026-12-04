@@ -60,11 +60,17 @@ shell = ["starship","bash-config","zsh-config","zsh-plugins","bash","ghostty",
 # tailnet, so it is opt-in by name only — `devboost install browser-mcp` (C-M4-SEC2).
 remote = ["tailscale","mosh"]
 # claude — reusable Claude Code config bundle: base CLI + plugins + skills + MCP servers.
-claude = ["claude-code","claude-plugins","claude-skills","claude-mcp"]
+# `dotfiles` is named so a workstation keeps the full dotfiles; the skills modules
+# themselves need only `agent-config`.
+claude = ["dotfiles","claude-code","claude-plugins","claude-skills","claude-mcp"]
 # codex — reusable OpenAI Codex CLI config bundle: base CLI + config + plugins + MCP servers + skills.
-codex = ["codex-code","codex-config","codex-plugins","codex-mcp","codex-skills"]
+# `dotfiles` is named for the same reason as in `claude`.
+codex = ["dotfiles","codex-code","codex-config","codex-plugins","codex-mcp","codex-skills"]
 # pi — bootstrap the operator's Pi coding-agent harness (harness-cli) and delegate config.
 pi = ["pi-harness"]
+# runner — the lean set for a runners machine account: agent CLIs, rules and skills. No plugins, MCP servers,
+# editors or shell extras. Separate entry point; not part of full, macos, server or brain-tools.
+runner = ["claude-code","codex-code","agent-config","claude-skills","codex-skills","runner-account-config"]
 brain-host = ["mosh","caddy","crossarch-build","code-server","browser-view"]
 brain-tools = ["herdr","herdr-plugins","worktrunk","worktrunk-agents"]
 gnome            = ["gnome-settings","gnome-extensions","gnome-manager-apps"]

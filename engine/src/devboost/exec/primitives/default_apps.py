@@ -33,7 +33,7 @@ from pathlib import Path
 from devboost.core import log
 from devboost.core.errors import InstallError
 from devboost.core.osinfo import OsInfo
-from devboost.exec.primitives.config import _atomic_write
+from devboost.exec.primitives.config import atomic_write
 from devboost.exec.resources import tsv_rows
 from devboost.model import Ctx
 
@@ -125,7 +125,7 @@ def _record(seen: dict[str, list[str]], app: str, exts: Sequence[str]) -> None:
     """Add *exts* as handled for *app* and persist the whole state atomically, now."""
     seen.setdefault(app, []).extend(exts)
     clean = {a: sorted(set(e)) for a, e in seen.items()}
-    _atomic_write(state_path(), json.dumps(clean, indent=2, sort_keys=True) + "\n")
+    atomic_write(state_path(), json.dumps(clean, indent=2, sort_keys=True) + "\n")
 
 
 def handled(rows: Sequence[Association]) -> bool:

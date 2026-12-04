@@ -274,11 +274,11 @@ def jsonc_merge_deep(ctx: Ctx, path: str, patch: Mapping[str, Any]) -> bool:
                 f"{path}: rewritten to add dev-boost keys — comments/trailing commas were "
                 f"not preserved; the original is at {backup}"
             )
-    _atomic_write(p, json.dumps(merged, indent=2, ensure_ascii=False) + "\n")
+    atomic_write(p, json.dumps(merged, indent=2, ensure_ascii=False) + "\n")
     return True
 
 
-def _atomic_write(p: Path, body: str) -> None:
+def atomic_write(p: Path, body: str) -> None:
     """Replace *p* with *body* via a sibling temp file. A symlink is followed (its target is
     replaced, the link kept) and an existing file's permission bits are preserved."""
     target = p.resolve() if p.is_symlink() else p

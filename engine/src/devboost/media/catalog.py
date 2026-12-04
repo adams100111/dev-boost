@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
-from pydantic import BaseModel, Field, TypeAdapter, field_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 
 from devboost.core.errors import MediaError
 from devboost.core.osinfo import OsInfo
@@ -26,7 +26,9 @@ from devboost.core.settings import settings
 from devboost.media.config import IsoSpec
 
 # Keys in catalog.toml that are not OS entries and must be stripped before OS validation.
-_NON_OS_SECTIONS: frozenset[str] = frozenset({"ventoy", "herdr", "worktrunk", "xcode", "voxtype"})
+_NON_OS_SECTIONS: frozenset[str] = frozenset(
+    {"ventoy", "herdr", "worktrunk", "xcode", "voxtype", "runner-agents"}
+)
 
 
 @dataclass(frozen=True)
@@ -168,6 +170,28 @@ class _VoxtypeRow(BaseModel):
         return v
 
 
+#: Agent workers need Claude Code this new or newer; an older pin is refused at load.
+CLAUDE_CODE_FLOOR: tuple[int, int, int] = (2, 1, 259)
+_RELEASE = r"^\d+\.\d+\.\d+$"
+
+
+class _RunnerAgentsRow(BaseModel):
+    """The ``[runner-agents]`` block: one exact release per agent CLI, both required."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    claude_code: str = Field(alias="claude-code", pattern=_RELEASE)
+    codex: str = Field(pattern=_RELEASE)
+
+    @field_validator("claude_code")
+    @classmethod
+    def _not_below_floor(cls, v: str) -> str:
+        if tuple(int(p) for p in v.split(".")) < CLAUDE_CODE_FLOOR:
+            floor = ".".join(str(n) for n in CLAUDE_CODE_FLOOR)
+            raise ValueError(f"claude-code pin {v} is below {floor}")
+        return v
+
+
 _CATALOG_ADAPTER = TypeAdapter(dict[str, _OsRow])
 
 
@@ -281,6 +305,20 @@ def voxtype_pin() -> VoxtypeSpec:
         version=row.version,
         assets={k: ReleaseAsset(url=a.url, sha256=a.sha256) for k, a in row.assets.items()},
     )
+
+
+@cache
+def agent_cli_pins() -> dict[str, str]:
+    """Pinned agent CLI versions for a runner account (cached): harness name → version.
+
+    From the ``[runner-agents]`` block. A missing or malformed pin, or a ``claude-code``
+    pin below ``CLAUDE_CODE_FLOOR``, raises ``MediaError``.
+    """
+    try:
+        row = _RunnerAgentsRow.model_validate(_section("runner-agents"))
+    except ValueError as exc:
+        raise MediaError(f"[runner-agents] pin invalid: {exc}") from exc
+    return {"claude-code": row.claude_code, "codex": row.codex}
 
 
 def supported() -> list[Os]:

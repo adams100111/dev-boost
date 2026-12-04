@@ -10,12 +10,14 @@ import subprocess
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from types import TracebackType
 
 from devboost.core import log
 from devboost.core.osinfo import OsInfo
+from devboost.exec.invoker import run_user
 
-LINUX_ONLY: frozenset[str] = frozenset({"installer", "accounts", "brain"})
+LINUX_ONLY: frozenset[str] = frozenset({"installer", "accounts", "brain", "runner"})
 
 
 def invocation_error(os_info: OsInfo, subcommand: str | None, euid: int) -> str | None:
@@ -30,6 +32,12 @@ def invocation_error(os_info: OsInfo, subcommand: str | None, euid: int) -> str 
     if subcommand in LINUX_ONLY:
         return f"`devboost {subcommand}` is Linux-only"
     return None
+
+
+def admin_home() -> Path:
+    """The home of the admin this run acts for: who invoked sudo, else this user."""
+    user = run_user()
+    return Path(user.pw_dir) if user is not None else Path("/nonexistent")
 
 
 def _run_quiet(argv: list[str]) -> int:

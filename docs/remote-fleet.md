@@ -107,6 +107,28 @@ run:
 devboost brain
 ```
 
+Run it as yourself, the admin of that server. It asks for sudo when a step needs it:
+the host tools, the account, and one root command that installs `devbrain`'s tools from
+a process that drops from root to `devbrain` and cannot come back (see
+[accounts.md](accounts.md), "Bootstrap"). Your sudo rule must allow that (the usual
+`ALL` rule does).
+
+`sudo devboost brain` also works: it starts again as you (the user who ran `sudo`), so
+the host tools and the SSH key are yours either way, never root's. The new process is
+started from `/`, without the `SUDO_*` variables (they would name root), and "you" is read
+from the passwd database by uid, never from `SUDO_USER`. If nobody has that uid any
+more (the user was deleted, the directory is down), the command stops and names the uid;
+so does every other command that needs to know who it runs for (`verify`, `doctor`,
+`diff`, `update`). `devboost accounts disable` and `delete` still work then.
+
+In a root login with no `sudo` there is no "you", and nothing is set up for root: the
+command stops and tells you to name the admin. `devboost brain --admin <login>` starts
+again as that user, the same way. The login must exist, must not be root or another
+system account (`daemon`, `www-data`) and must not be an account dev-boost manages.
+
+Running `devboost brain` again on a `devbrain` you disabled leaves it disabled
+(`devboost accounts enable devbrain` turns it back on).
+
 This does two things, in order:
 1. **Installs `brain-host`** (sudo, host-level tools): `mosh`, `caddy`,
    `crossarch-build` (rootless podman + qemu binfmt for multi-arch builds).
@@ -117,7 +139,8 @@ This does two things, in order:
 
 Flags (from `devboost brain --help`): `--ram` (default `8G`), `--cpu` (default
 `200%`), `--disk` (default `50G`), `--tasks` (default `4096`), `--ssh-key`
-(repeatable — falls back to your own `~/.ssh/*.pub` if omitted), `--dry-run`,
+(repeatable; replaces the list. Without it the keys `devbrain` already has stay, and
+your own `~/.ssh/*.pub` are used only when it has none), `--dry-run`,
 `--force`, `--apply/--no-apply`. It's idempotent: re-running converges rather than
 erroring if `devbrain` already exists. After it runs, it prints a reminder:
 
@@ -127,6 +150,14 @@ review devbrain caps for this box (ram/cpu/disk/tasks) — production headroom m
 
 Take that reminder seriously — the defaults are conservative but arbitrary; see
 [§3](#3-the-devbrain-sandbox) for tuning.
+
+### A runner account — any machine that runs jobs
+
+`devboost runner` makes a second kind of managed account: a capped, sudo-less account for
+jobs that `runners` sends to the machine. A brain hosts your own long-lived sessions; a
+runner account hosts jobs, so it gets pinned agent CLIs, a "never merge" finish rule, no
+host-level tools, and it refuses to take over an account that already exists. See
+[runner.md](runner.md).
 
 ### Secrets each role needs
 
@@ -138,7 +169,7 @@ next-step, it never blocks the rest of the install.
 |--------|---------|--------------------|
 | `TAILSCALE_AUTHKEY` | `tailscale` (both `full` and `server`) | node isn't brought up automatically; run `sudo tailscale up --ssh` once by hand |
 | `B2_ACCOUNT_ID`, `B2_ACCOUNT_KEY`, `RESTIC_REPOSITORY`, `RESTIC_PASSWORD` | `restic-b2` (`server`) | `restic` is installed but the nightly backup timer is never wired up |
-| `DEVBOOST_HERDR_TELEGRAM_TOKEN`, `DEVBOOST_HERDR_TELEGRAM_CHAT_ID` (plain env vars, not the secrets bundle) | `herdr-plugins` (`brain-tools`, installed by `devboost brain`) | herdr's Telegram notify plugin installs but is left unconfigured (non-blocking) |
+| `DEVBOOST_HERDR_TELEGRAM_TOKEN`, `DEVBOOST_HERDR_TELEGRAM_CHAT_ID` (plain env vars, not the secrets bundle) | `herdr-plugins` (`brain-tools`, installed by `devboost brain`) | herdr's Telegram notify plugin installs but is left unconfigured (non-blocking). These two reach `devbrain`'s install because `herdr-plugins` declares them; a profile without that module (for example `runner`) never sees them |
 
 ---
 
@@ -158,10 +189,10 @@ recipe:
 - `linger = true` — herdr and `mosh-server` keep running under `devbrain` even with
   no active login, so a session survives you closing your laptop.
 - `ssh_authorized_keys` — seeded from `devboost brain --ssh-key` or your own
-  `~/.ssh/*.pub`. This is how `mosh devbrain@<brain-host>` and
+  `~/.ssh/*.pub`; a re-run without `--ssh-key` keeps the stored keys. This is how `mosh devbrain@<brain-host>` and
   `ssh devbrain@<brain-host>` authenticate — key-only, no password login.
 - `bootstrap_profiles = ["brain-tools"]` — `herdr` and `herdr-plugins` install
-  *inside `devbrain`'s home*, as `devbrain`, via a demoted (non-sudo) bootstrap —
+  *inside `devbrain`'s home*, as `devbrain`, in an isolated (non-sudo) bootstrap —
   because a `privilege=none` account can't sudo, brain tooling has to split into
   host-level sudo tools (`brain-host`: mosh, caddy, crossarch-build) versus
   user-level demoted tools (`brain-tools`: herdr).

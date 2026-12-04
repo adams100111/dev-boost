@@ -23,6 +23,7 @@ from devboost.core import log
 from devboost.core.errors import NeedsUser, PresentUnmanaged, SecretsError, UnsupportedOS
 from devboost.core.osinfo import LINUX_FAMILIES, OsMap
 from devboost.core.registry import register
+from devboost.exec import invoker
 from devboost.exec.primitives import age, pkg, systemd, usermgmt
 from devboost.model import Ctx, Module
 from devboost.modules._brew import BrewCask
@@ -311,11 +312,7 @@ class Zram(Module):
 
 
 def _current_user() -> str:
-    for var in ("SUDO_USER", "USER", "LOGNAME"):
-        v = os.environ.get(var)
-        if v and v != "root":
-            return v
-    return os.environ.get("USER") or "root"
+    return invoker.run_user_name() or "root"
 
 
 @register

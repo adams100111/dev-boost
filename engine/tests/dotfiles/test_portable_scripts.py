@@ -86,8 +86,10 @@ def cache_env(tmp_path: Path, make_bin: MakeBin) -> tuple[Path, dict[str, str]]:
 
 def test_probe_caches_within_ttl(bin_dir: Path, cache_env: tuple[Path, dict[str, str]]) -> None:
     call_log, env = cache_env
+    # A long TTL: on a loaded machine two probe runs can be more than the default 2s apart.
+    env = {**env, "DEVBOOST_RESOURCES_TTL": "600"}
     assert _probe(bin_dir, env) == "57 8 835"
-    assert _probe(bin_dir, env) == "57 8 835"  # within the 2s default TTL → cache hit
+    assert _probe(bin_dir, env) == "57 8 835"  # within the TTL → cache hit
     calls = call_log.read_text(encoding="utf-8").split()
     assert calls == ["sysctl", "vm_stat", "df"]  # only the first call actually probed
 

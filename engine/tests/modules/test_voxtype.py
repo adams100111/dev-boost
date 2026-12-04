@@ -302,8 +302,7 @@ def test_usermod_is_skipped_when_already_in_the_input_group() -> None:
 
 
 def test_the_input_group_goes_to_the_sudo_user(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("USER", "root")
-    monkeypatch.setenv("SUDO_USER", "alice")
+    monkeypatch.setenv("USER", "alice")
     ex = VoxtypeExecutor()
     vox.Voxtype().install(Ctx(os=FEDORA, ex=ex))
     assert ["sudo", "usermod", "-aG", "input", "alice"] in ex.calls
@@ -314,7 +313,6 @@ def test_usermod_never_runs_for_root_or_an_odd_name(
     monkeypatch: pytest.MonkeyPatch, user: str
 ) -> None:
     monkeypatch.setenv("USER", user)
-    monkeypatch.setattr("getpass.getuser", lambda: user)
     ex = VoxtypeExecutor()
     vox.Voxtype().install(Ctx(os=FEDORA, ex=ex))
     assert not [c for c in ex.calls if "usermod" in c]

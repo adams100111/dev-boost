@@ -16,7 +16,7 @@ from devboost.core.errors import InstallError
 from devboost.core.osinfo import OsMap
 from devboost.core.registry import register
 from devboost.core.settings import settings
-from devboost.exec.primitives import copr, pkg
+from devboost.exec.primitives import copr, pkg, tmpdir
 from devboost.model import Ctx, Module
 from devboost.modules._brew import BrewCask, BrewFormula
 from devboost.modules.base import Chezmoi
@@ -420,9 +420,12 @@ class NerdFonts(Module):
             return
         font_dir = _home() / ".local" / "share" / "fonts" / "JetBrainsMono"
         font_dir.mkdir(parents=True, exist_ok=True)
-        zip_path = Path(tempfile.gettempdir()) / "devboost-jetbrainsmono.zip"
-        ctx.ex.run(["curl", "-fsSL", _NF_URL, "-o", str(zip_path)])
-        ctx.ex.run(["unzip", "-o", str(zip_path), "-d", str(font_dir)])
+        # A directory of this run's own, not a fixed name in /tmp that another user
+        # could have put there first.
+        with tmpdir.made(ctx, "nerd-fonts") as tmp:
+            zip_path = f"{tmp}/jetbrainsmono.zip"
+            ctx.ex.run(["curl", "-fsSL", _NF_URL, "-o", zip_path])
+            ctx.ex.run(["unzip", "-o", zip_path, "-d", str(font_dir)])
         ctx.ex.run(["fc-cache", "-f"])
 
 

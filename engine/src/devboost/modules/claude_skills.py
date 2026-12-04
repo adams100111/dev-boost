@@ -17,11 +17,13 @@ from pathlib import Path
 from typing import ClassVar
 
 from devboost.core import log
-from devboost.core.errors import NeedsUser
+from devboost.core.errors import ConfigError, NeedsUser
 from devboost.core.registry import register
 from devboost.core.settings import settings
 from devboost.model import Ctx, Module
+from devboost.modules.agent_config import AgentConfig
 from devboost.modules.claude_code import ClaudeCode
+from devboost.modules.mise import Mise, ensure_node
 from devboost.modules.shell import Dotfiles
 
 
@@ -112,13 +114,21 @@ def hydrate_skills(ctx: Ctx, label: str, skills_dir: Path) -> None:
     Per missing skill: restore the vendored copy when the dotfiles source has one (never
     fetched: the vendored copy is what the user runs), else `npx skills add`. A skill that
     is still missing afterwards raises one ``NeedsUser`` naming each skill and its fix.
+    A lock file that is missing or lists no skill is an error: nothing would be installed.
     """
     home = _home()
+    entries = _lock_entries(home)
+    if not entries:
+        raise ConfigError(
+            f"{label}: {home / '.agents' / '.skill-lock.json'} is missing or lists no "
+            f"skills — it comes from {_LOCK_SOURCE}; run: devboost install agent-config"
+        )
+    ensure_node(ctx)  # before the npx probe: mise's shims provide it
     have_npx = ctx.ex.which("npx")
     unfetchable: list[str] = []  # upstream no longer serves it (or the CLI failed)
     unrestored: list[str] = []  # vendored, but the copy did not apply
     no_npx: list[str] = []
-    for source, name in _lock_entries(home):
+    for source, name in entries:
         if skill_present(skills_dir, name):
             log.skip(f"{label}: {name} already present")
             continue
@@ -167,7 +177,10 @@ class ClaudeSkills(Module):
     name = "claude-skills"
     category = "cli"
     description = "Reproduce lockfile-tracked skills (vendored copy, else `npx skills add`)."
-    requires = (ClaudeCode, Dotfiles)
+    # agent-config lays down the lock file and the vendored skills; the full dotfiles are
+    # not needed, but go first when they are in the plan.
+    requires = (ClaudeCode, AgentConfig, Mise)
+    after = (Dotfiles,)
     profiles = ("claude",)
     portable: ClassVar[bool] = True  # `npx skills add`
 
@@ -176,7 +189,7 @@ class ClaudeSkills(Module):
 
     def verify(self, ctx: Ctx) -> bool:
         entries = _lock_entries(_home())
-        return all(self._present(name) for _, name in entries)
+        return bool(entries) and all(self._present(name) for _, name in entries)
 
     def install(self, ctx: Ctx) -> None:
         hydrate_skills(ctx, self.name, _home() / ".claude" / "skills")

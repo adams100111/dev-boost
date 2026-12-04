@@ -162,14 +162,19 @@ def test_restic_b2_wires_timer_with_secrets(
 
 
 # ── playwright: headless-shell on servers, full Chromium on GUI ───────────────
+_NO_DEPS_MISSING = Result(0, stdout="All system dependencies are installed.\n")
+
+
 def test_playwright_headless_box_installs_shell_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
-    ctx = Ctx(os=UBUNTU_HEADLESS, ex=FakeExecutor())
+    ctx = Ctx(os=UBUNTU_HEADLESS, ex=FakeExecutor(scripts={"npx": _NO_DEPS_MISSING}))
     Playwright().install(ctx)
     calls = ctx.ex.calls  # type: ignore[attr-defined]
-    assert ["sudo", "npx", "--yes", "playwright", "install-deps", "chromium"] in calls
+    # the unprivileged dry-run names the missing libs; root never runs npx
+    assert ["npx", "--yes", "playwright", "install-deps", "--dry-run", "chromium"] in calls
+    assert not [c for c in calls if c[0] == "sudo" and "npx" in c]
     assert ["npx", "--yes", "playwright", "install", "chromium-headless-shell"] in calls
     assert Playwright().verify(ctx) is True  # marker written
 
@@ -178,7 +183,7 @@ def test_playwright_gui_box_installs_full_chromium(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
-    ctx = _ubuntu()  # headless=False → full headed-capable Chromium too
+    ctx = _ubuntu(scripts={"npx": _NO_DEPS_MISSING})  # headless=False → full Chromium too
     Playwright().install(ctx)
     calls = ctx.ex.calls  # type: ignore[attr-defined]
     assert ["npx", "--yes", "playwright", "install", "chromium", "chromium-headless-shell"] in calls

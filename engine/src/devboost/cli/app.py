@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -32,8 +33,10 @@ from devboost.core.profiles import expand, load_profiles
 from devboost.core.registry import load, validate_profiles
 from devboost.core.runner import RunResult, module_ctx, run_plan
 from devboost.core.settings import settings
+from devboost.exec import invoker
 from devboost.exec.executor import NoPromptSudoExecutor, RealExecutor
 from devboost.exec.primitives import pkg
+from devboost.exec.resources import SAFE_CWD, self_argv
 from devboost.model import Ctx, Module
 
 app = typer.Typer(help="dev-boost — typed workstation installer", no_args_is_help=True)
@@ -73,6 +76,8 @@ AppOpt = Annotated[
 #: aggregate scoped to what dev-boost actually adds there — Omarchy and macOS each
 #: get their own, narrower default.
 _DEFAULT_PROFILE = {"omarchy": "omarchy", "macos": "macos"}
+#: What sudo(8) sets in every command it starts, naming whoever invoked it.
+_SUDO_VARS = ("SUDO_USER", "SUDO_UID", "SUDO_GID", "SUDO_COMMAND")
 
 
 def default_profile(os_info: osinfo.OsInfo | None = None) -> str:
@@ -211,6 +216,13 @@ def _run(
     apps: list[str] | None = None,
     update: bool = False,
 ) -> list[RunResult]:
+    try:
+        # Modules act for the user of the run (the docker group, code-server@<user>):
+        # with nobody behind SUDO_UID there is no such user, and root is not a stand-in.
+        invoker.sudo_invoker()
+    except invoker.UnknownInvoker as exc:
+        log.error(str(exc))
+        raise typer.Exit(1) from exc
     modules, expanded = _resolve(tokens, root)
     selected = select_modules(expanded, modules, all_=all_, apps=apps or [])
     order = toposort(selected, modules)
@@ -242,7 +254,7 @@ def _run(
             # Refresh the package index once up front so installs don't fail against a
             # stale index on a fresh box (no network access happens in offline/dry-run
             # modes).
-            pkg.refresh_index(ctx)
+            pkg.refresh_index_once(ctx)
         results = run_plan(plan, modules, ctx, forced=forced)
     if any(r.status == "fail" for r in results):
         raise typer.Exit(code=1)
@@ -317,6 +329,14 @@ def brain(
     ssh_key: Annotated[
         list[str], typer.Option("--ssh-key", help="authorized key for devbrain (repeatable)")
     ] = [],  # noqa: B006
+    admin: Annotated[
+        str,
+        typer.Option(
+            "--admin",
+            help="in a root login: the admin (a login name) the host tools and the "
+            "default key are for",
+        ),
+    ] = "",
     dry_run: DryOpt = False,
     force: ForceOpt = False,
     apply_: Annotated[bool, typer.Option("--apply/--no-apply")] = True,
@@ -324,32 +344,157 @@ def brain(
     """Provision the sandboxed brain: install brain-host tools + the capped devbrain account."""
     from devboost.accounts import bootstrap as bs
     from devboost.accounts import reconcile
-    from devboost.accounts.config import load_users
-    from devboost.cli.brain import default_ssh_keys, devbrain_user
+    from devboost.cli.accounts import apply_one, load_registry, prune_stale_sudoers
+    from devboost.cli.brain import brain_admin, default_ssh_keys, devbrain_user
 
-    # 1) host-level brain tools (sudo): mosh, caddy, crossarch-build.
+    if os.geteuid() == 0:
+        # Root never does the host step itself: it configures the admin's own account
+        # (code-server@<admin>, the Caddyfile, browser-view) and the default key is the
+        # admin's. As root all of it would be root's. So the command starts again as
+        # the admin (who ran sudo, or --admin in a root login), and that process asks
+        # for sudo itself where a step needs root.
+        try:
+            login = brain_admin(
+                admin, managed=load_registry().names(),
+                ctx=Ctx(os=osinfo.detect(), ex=RealExecutor()),
+            )
+        except (invoker.UnknownInvoker, ValueError) as exc:
+            log.error(f"brain: {exc}")
+            raise typer.Exit(1) from exc
+        carried = sorted(k for k in os.environ if k.startswith("DEVBOOST_"))
+        argv = ["sudo", f"--user={login}", "-H"]
+        argv += [f"--preserve-env={','.join(carried)}"] if carried else []
+        # sudo(8) sets these itself in what it starts ("SUDO_USER  Set to the login name
+        # of the user who invoked sudo": root, here), so they are dropped after it, by
+        # env(1) ("-u name ... remove it"): the admin's process is nobody's sudo run.
+        unset = [f for name in _SUDO_VARS for f in ("-u", name)]
+        # The new process starts in SAFE_CWD, not in whatever directory sudo was run
+        # from; a --root given relative to that directory is passed on absolute.
+        moved = [] if root.is_absolute() else ["--root", os.path.abspath(root)]
+        os.chdir(SAFE_CWD)
+        os.execvp(
+            "sudo",
+            [*argv, "--", "/usr/bin/env", *unset, *self_argv(), *sys.argv[1:], *moved],
+        )
+    if admin and admin != invoker.run_user_name():
+        # The admin's own process still has `--admin <login>` on its command line.
+        log.error(
+            f"brain: --admin {admin} is for root to start this as {admin}; you are "
+            f"{invoker.run_user_name()}. Run `sudo devboost brain --admin {admin}`"
+        )
+        raise typer.Exit(1)
+
+    # 1) host-level brain tools, for the admin running this (sudo where a step needs
+    # root): mosh, caddy, crossarch-build.
     _run(["brain-host"], root, dry_run, force)
 
     # 2) the capped, sudo-less devbrain account (bootstraps brain-tools into its home).
-    keys = tuple(ssh_key) or default_ssh_keys()
+    # Root's part runs through sudo; the profile is installed by one root process that
+    # drops to devbrain (bootstrap_user, isolated). Nothing is read from devbrain's home.
+    users = load_registry()
+    stored = users.get("devbrain")
+    # No key given on a re-run: the stored keys stay. Replacing them with whatever key
+    # this run happens to find could lock the owner out.
+    keys = (
+        tuple(ssh_key)
+        or (stored.ssh_authorized_keys if stored is not None else ())
+        or default_ssh_keys(managed=users.names())
+    )
     if not keys:
         log.warn(
             "brain: no --ssh-key given and no ~/.ssh/*.pub found — add an authorized key "
             "before you can `mosh devbrain@this-host`"
         )
-    user = devbrain_user(ssh_keys=keys, ram=ram, cpu=cpu, disk=disk, tasks=tasks)
+    user = devbrain_user(
+        ssh_keys=keys, ram=ram, cpu=cpu, disk=disk, tasks=tasks,
+        # A re-run keeps a disabled devbrain disabled, like `runner` and `accounts edit`.
+        enabled=stored.enabled if stored is not None else True,
+    )
     ctx = Ctx(os=osinfo.detect(), ex=RealExecutor(), force=force, dry_run=dry_run)
-    users = load_users()
     users["devbrain"] = user
     if not dry_run:
         reconcile.save(ctx, users)
         if apply_:
-            reconcile.apply_user(
-                ctx, user, bootstrap=lambda c, u: bs.bootstrap_user(c, u, root=root)
-            )
+            prune_stale_sudoers(ctx)  # before devbrain can be given a recycled uid
+        if apply_ and not apply_one(
+            # devbrain runs agents: its modules run as the account, never in this process.
+            ctx, user, bootstrap=lambda c, u: bs.bootstrap_user(c, u, root=root, isolated=True),
+            check_sudo=True,
+        ):
+            raise typer.Exit(1)
+    if not user.enabled:
+        log.warn(
+            "brain: devbrain is disabled and stays disabled (devboost accounts enable devbrain)"
+        )
     log.info(
         "review devbrain caps for this box (ram/cpu/disk/tasks) — production headroom "
         "matters: devboost accounts edit devbrain"
+    )
+
+
+@app.command()
+def runner(
+    root: RootOpt = settings.root,
+    name: Annotated[str, typer.Option("--name", help="account name")] = "runner",
+    ram: Annotated[
+        str, typer.Option("--ram", help="RAM cap, e.g. 8G (default: 60% of this machine's memory)")
+    ] = "",
+    cpu: Annotated[
+        str, typer.Option("--cpu", help="CPU cap, e.g. 300% (default: all cores but one)")
+    ] = "",
+    disk: Annotated[str, typer.Option("--disk", help="disk quota, e.g. 50G (default: none)")] = "",
+    tasks: Annotated[int, typer.Option("--tasks", help="max processes (default: 4096)")] = 0,
+    ssh_key: Annotated[
+        list[str],
+        typer.Option(
+            "--ssh-key", help="authorized key (repeatable; default: your ~/.ssh/*.pub)"
+        ),
+    ] = [],  # noqa: B006
+    containers: Annotated[
+        str,
+        typer.Option(
+            "--containers",
+            help="none: no Docker access; root-daemon: member of the docker group "
+            "(root on this machine in practice)",
+        ),
+    ] = "none",
+    privilege: Annotated[
+        str, typer.Option("--privilege", help="sudo tier: none, full, nopasswd or allowlist")
+    ] = "none",
+    sudo_cmd: Annotated[
+        list[str],
+        typer.Option("--sudo-cmd", help="with --privilege allowlist: a command (repeatable)"),
+    ] = [],  # noqa: B006
+    adopt: Annotated[
+        bool,
+        typer.Option(
+            "--adopt",
+            help="take over an existing account that dev-boost does not manage; its sudo "
+            "and docker rights are set to what you ask for here",
+        ),
+    ] = False,
+    dry_run: DryOpt = False,
+    force: ForceOpt = False,
+    apply_: Annotated[bool, typer.Option("--apply/--no-apply")] = True,
+) -> None:
+    """Create or update a capped, sudo-less account that runs jobs (the `runner` profile).
+
+    Run again to change it: a flag you leave out keeps the value the account already
+    has. It never signs in to an agent CLI and never installs anything at host level.
+    """
+    from devboost.accounts import bootstrap as bs
+    from devboost.cli import runner as rn
+
+    rn.provision(
+        name=name, ram=ram, cpu=cpu, disk=disk, tasks=tasks, ssh_keys=tuple(ssh_key),
+        containers=containers, privilege=privilege, sudo_commands=tuple(sudo_cmd),
+        adopt=adopt, dry_run=dry_run, force=force, apply=apply_, root=root,
+        # What the bootstrap installs on this OS: its own plan, without what it skips.
+        module_order=lambda: [
+            pm.name
+            for pm in bs.isolated_plan([rn.PROFILE], root, osinfo.detect())[1]
+            if pm.skip_reason is None
+        ],
     )
 
 
@@ -595,7 +740,13 @@ app.add_typer(_docker_cmd.app, name="docker")
 
 
 def main() -> None:
-    app()
+    try:
+        app()
+    except invoker.UnknownInvoker as exc:
+        # Any command that asks who the run is for (a module's verify, the admin's
+        # home) with nobody behind SUDO_UID: one line, wherever it was asked.
+        log.error(str(exc))
+        raise SystemExit(1) from exc
 
 
 if __name__ == "__main__":

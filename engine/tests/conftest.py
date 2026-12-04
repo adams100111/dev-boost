@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,7 @@ import pytest
 from devboost.core import osinfo
 from devboost.core.osinfo import OsInfo
 from devboost.exec.executor import FakeExecutor
-from devboost.exec.primitives import default_apps, launchd
+from devboost.exec.primitives import default_apps, launchd, pkg
 from devboost.model import Ctx
 
 _REAL_DETECT = osinfo.detect
@@ -22,6 +23,15 @@ def _tmp_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ``tmp_path`` (laid out as their defaults under that HOME). A test that sets its own
     HOME still wins — its monkeypatch runs after this one."""
     monkeypatch.setenv("HOME", str(tmp_path))
+    # "The admin's home" is read from the passwd database, not from $HOME.
+    monkeypatch.setattr("devboost.cli.host.admin_home", lambda: Path(os.environ["HOME"]))
+    # "The user this run is for" is read from the passwd database too: a test names it
+    # with $USER, and never gets this machine's real login.
+    monkeypatch.setattr(
+        "devboost.exec.invoker.run_user_name", lambda: os.environ.get("USER", "")
+    )
+    # The registry (users.toml and what sits next to it) is never the machine's own.
+    monkeypatch.setenv("DEVBOOST_USERS_PATH", str(tmp_path / "registry" / "users.toml"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / ".local" / "share"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / ".local" / "state"))
@@ -34,6 +44,8 @@ def _tmp_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # `remove_daemon`) without its own redirect would otherwise depend on what this Mac
     # has installed there (M4-D handoff).
     monkeypatch.setattr(launchd, "DAEMONS_DIR", tmp_path / "LaunchDaemons")
+    # Every test is its own run: the once-per-run index refresh has not happened yet.
+    monkeypatch.setattr(pkg, "_index_refreshed", False)
 
 
 #: Every ``/Applications/*.app`` bundle a module probes for, as (module, attribute).
@@ -158,6 +170,7 @@ def profiles_file(tmp_path: Path) -> Path:
         'claude = ["claude-code"]\n'
         'codex = ["codex-code"]\n'
         'pi = ["pi-harness"]\n'
+        'runner = ["agent-config"]\n'
         'brain-host = ["mosh","caddy","crossarch-build","code-server","browser-view"]\n'
         'brain-tools = ["herdr","herdr-plugins"]\n'
         'omarchy = ["omarchy-update-hook"]\n'

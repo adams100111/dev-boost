@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from devboost.core.log import printable
+
+#: Longest command text an ``InstallError`` message shows.
+_MAX_COMMAND = 400
+
 
 class DevbootError(Exception):
     """Base class for every dev-boost engine error."""
@@ -26,7 +31,26 @@ class InstallError(DevbootError):
         self.module = module
         self.command = command
         self.code = code
-        super().__init__(f"module {module!r}: command {command!r} failed (exit {code})")
+        # The command text may quote what a program printed (a refused line of its
+        # output): cleaned and capped like every such text.
+        shown = printable(command, limit=_MAX_COMMAND, one_line=True)
+        super().__init__(f"module {module!r}: command {shown!r} failed (exit {code})")
+
+
+class HostStepRequired(InstallError):
+    """A module asked for root inside an isolated account bootstrap, where there is none.
+
+    The process has become the account for good, so the command is not run at all."""
+
+    def __init__(self, module: str, command: str) -> None:
+        super().__init__(module, command, 1)
+        shown = printable(command, limit=_MAX_COMMAND, one_line=True)
+        self.args = (
+            f"module {module!r}: command {shown!r} needs root, and an isolated account "
+            "bootstrap runs as the account with no way back to root. It is a host-level "
+            f"step: an admin installs it on the host first (`sudo devboost install {module}`), "
+            "then re-runs the bootstrap",
+        )
 
 
 class UnsupportedOS(DevbootError):

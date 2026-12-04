@@ -27,10 +27,10 @@ def _home() -> Path:
     return Path(os.environ["HOME"])
 
 
-def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+def deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
     for k, v in overlay.items():
         if isinstance(v, dict) and isinstance(base.get(k), dict):
-            _deep_merge(base[k], v)
+            deep_merge(base[k], v)
         else:
             base[k] = v
     return base
@@ -81,6 +81,6 @@ class CodexConfig(Module):
         token = self._clickup(ctx)
         if token is not None:
             managed["shell_environment_policy"]["set"] = {"CLICKUP_API_TOKEN": token}
-        _deep_merge(data, managed)
+        deep_merge(data, managed)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(tomli_w.dumps(data), encoding="utf-8")

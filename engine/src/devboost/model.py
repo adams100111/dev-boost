@@ -21,6 +21,10 @@ class Ctx:
     ex: Executor
     force: bool = False
     dry_run: bool = False
+    #: True while the modules run for a managed account (``accounts/bootstrap.py``), not
+    #: for the person at the keyboard: what the account's own programs print is then
+    #: untrusted, and nothing of the account's goes into a system-wide file.
+    account_bootstrap: bool = False
     #: True on a macOS run whose session holds no sudo timestamp (the password was not
     #: asked for, or was not given). A ``needs_sudo_on_macos`` module whose sudo step is
     #: still pending is then reported ``blocked`` and never attempted (runner._run_one).
@@ -93,6 +97,11 @@ class Module:
     #: approval).
     after: ClassVar[tuple[type[Module], ...]] = ()
     profiles: ClassVar[tuple[str, ...]] = ()
+    #: Environment variables this module reads when it installs. An isolated account
+    #: bootstrap builds the account's environment from scratch and carries, from the
+    #: admin's, only the names declared by the modules of its own plan: a module that
+    #: reads a variable not listed here does not see it there.
+    env_names: ClassVar[tuple[str, ...]] = ()
     self_updating: ClassVar[bool] = False
     families: ClassVar[tuple[str, ...]] = ()
     #: Distro ids / families whose base platform ALREADY provides this concern, so
@@ -169,3 +178,18 @@ class Module:
         if strat is self:
             self._require_override("install")
         strat.install(ctx)
+
+    def host_setup(self, ctx: Ctx) -> None:
+        """Root's part of this module in an isolated account bootstrap. Default: none.
+
+        There the module phase runs in a process that has become the account and cannot
+        ask for root (``accounts/bootstrap.py``); a ``sudo=True`` command in it raises
+        ``HostStepRequired``. A module whose install has a root step moves that step
+        here, and makes install() not ask for it once it is done. The root parent calls
+        this before the account's process starts, for every module the plan will run.
+
+        *ctx* is root's own: ``ctx.ex`` runs every command as root on the system PATH.
+        It runs with root's HOME, so it must use constants and root-owned files only:
+        never the account's name or home, nor anything read from them. Never called on
+        a self-run (``devboost install``), so install() still has to cover that case.
+        """

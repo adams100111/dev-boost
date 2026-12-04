@@ -17,7 +17,6 @@ is re-hashed here against a pinned SHA-256 before anything counts it as installe
 
 from __future__ import annotations
 
-import getpass
 import hashlib
 import os
 import plistlib
@@ -35,6 +34,7 @@ from devboost.core.errors import InstallError, NeedsUser
 from devboost.core.osinfo import OsMap
 from devboost.core.registry import register
 from devboost.core.settings import settings
+from devboost.exec import invoker
 from devboost.exec.primitives import pkg
 from devboost.media.catalog import ReleaseAsset, voxtype_pin
 from devboost.model import Ctx, Module, TccGrant
@@ -255,8 +255,8 @@ class MacosVoxtype:
 
 
 def _desktop_user() -> str | None:
-    """The login that gets the `input` group: the sudo caller, else the current user."""
-    user = os.environ.get("SUDO_USER") or os.environ.get("USER") or getpass.getuser()
+    """The login that gets the `input` group: the user this run is for, never root."""
+    user = invoker.run_user_name()
     if user == "root" or not _USER_RE.fullmatch(user):
         return None
     return user
@@ -373,7 +373,7 @@ def _restart_daemon(ctx: Ctx) -> None:
         quit_ = ctx.ex.run(["osascript", "-e", f'tell application id "{BUNDLE_ID}" to quit'])
         if not quit_.ok:
             ok = False
-            log.warn(f"voxtype-arabic: could not quit Voxtype ({quit_.stderr.strip()})")
+            log.warn(f"voxtype-arabic: could not quit Voxtype ({log.quoted(quit_.stderr)})")
         if not ctx.ex.run(["open", "-g", "-b", BUNDLE_ID]).ok:
             ok = False
             log.warn("voxtype-arabic: could not reopen Voxtype.app")

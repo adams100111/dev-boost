@@ -286,3 +286,112 @@ def test_refresh_index_never_partial_syncs_on_arch() -> None:
     ex = FakeExecutor()
     pkg.refresh_index(Ctx(os=OMARCHY, ex=ex))
     assert ex.calls == []
+
+
+# ---------------------------------------------------------------------------
+# install_deb_from_url — root downloads into its own directory, root installs
+# ---------------------------------------------------------------------------
+
+DEB_URL = "https://packages.example.invalid/config/ubuntu/24.04/repo-config.deb"
+ROOT_TMP = "/tmp/tmp.Kq3xV9"
+MKTEMP = Result(0, stdout=f"{ROOT_TMP}\n")
+FETCH = ["sudo", "curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "-o",
+         f"{ROOT_TMP}/package.deb", DEB_URL]
+
+
+def test_deb_from_url_is_fetched_and_installed_by_root_in_a_root_only_dir() -> None:
+    ex = FakeExecutor(scripts={"mktemp": MKTEMP})
+    pkg.install_deb_from_url(Ctx(os=UBUNTU, ex=ex), DEB_URL)
+    assert ex.calls == [
+        ["sudo", "mktemp", "-d"],
+        FETCH,
+        ["sudo", "test", "-s", f"{ROOT_TMP}/package.deb"],
+        ["sudo", "dpkg", "-i", f"{ROOT_TMP}/package.deb"],
+        ["sudo", "rm", "-rf", "--", ROOT_TMP],
+    ]
+
+
+def test_deb_from_url_under_an_account_bootstrap_never_involves_the_account() -> None:
+    from devboost.exec.executor import AccountFakeExecutor, DemotingExecutor
+
+    inner = AccountFakeExecutor(scripts={"mktemp": MKTEMP})
+    pkg.install_deb_from_url(Ctx(os=UBUNTU, ex=DemotingExecutor(inner, "dev")), DEB_URL)
+    assert not [c for c in inner.calls if c[0] == "sudo"]  # no demoted step at all
+    assert ["dpkg", "-i", f"{ROOT_TMP}/package.deb"] in inner.calls
+    assert not [c for c in inner.calls if any("/home/" in a for a in c)]
+
+
+@pytest.mark.parametrize(
+    ("failing", "named"),
+    [("curl", "curl"), ("test", "test -s"), ("dpkg", "dpkg -i")],
+    ids=["download fails", "download is empty", "install fails"],
+)
+def test_deb_from_url_fails_closed_and_removes_its_dir(failing: str, named: str) -> None:
+    ex = FakeExecutor(scripts={"mktemp": MKTEMP, failing: Result(22)})
+    with pytest.raises(InstallError, match=named):
+        pkg.install_deb_from_url(Ctx(os=UBUNTU, ex=ex), DEB_URL)
+    ran = [c[1] for c in ex.calls]
+    assert ran[-1] == "rm" and ex.calls[-1] == ["sudo", "rm", "-rf", "--", ROOT_TMP]
+    if failing != "dpkg":
+        assert "dpkg" not in ran  # nothing is installed from a failed or empty download
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [Result(1), Result(0, stdout=""), Result(0, stdout="relative/dir\n"),
+     Result(0, stdout="/tmp/a\n/tmp/b\n"), Result(0, stdout="/\n")],
+)
+def test_deb_from_url_without_a_private_dir_runs_nothing_else(answer: Result) -> None:
+    ex = FakeExecutor(scripts={"mktemp": answer})
+    with pytest.raises(InstallError, match="mktemp"):
+        pkg.install_deb_from_url(Ctx(os=UBUNTU, ex=ex), DEB_URL)
+    assert ex.calls == [["sudo", "mktemp", "-d"]]
+
+
+@pytest.mark.parametrize("url", ["http://packages.example.invalid/x.deb", "file:///tmp/x.deb",
+                                 "/tmp/x.deb", "-o/etc/x"])
+def test_deb_from_url_refuses_anything_but_https(url: str) -> None:
+    ex = FakeExecutor(scripts={"mktemp": MKTEMP})
+    with pytest.raises(ValueError, match="https"):
+        pkg.install_deb_from_url(Ctx(os=UBUNTU, ex=ex), url)
+    assert ex.calls == []
+
+
+# ---------------------------------------------------------------------------
+# refresh_index_once — one refresh per run, whoever asks
+# ---------------------------------------------------------------------------
+
+
+def test_refresh_index_once_refreshes_the_first_time_only() -> None:
+    first, second = FakeExecutor(), FakeExecutor()
+    pkg.refresh_index_once(Ctx(os=UBUNTU, ex=first))
+    pkg.refresh_index_once(Ctx(os=UBUNTU, ex=second))  # e.g. the account bootstrap, later
+    assert ["sudo", "apt-get", "update"] in first.calls
+    assert second.calls == []
+
+
+# --- which names this release's archive really has ----------------------------------
+
+_POLICY = (
+    "libasound2t64:\n  Installed: 1.2.11-1\n  Candidate: 1.2.11-1build2\n  Version table:\n"
+    " *** 1.2.11-1 500\n        500 http://archive.example/ubuntu noble/main amd64 Packages\n"
+    "libasound2:\n  Installed: (none)\n  Candidate: (none)\n  Version table:\n"
+    "libcups2:amd64:\n  Installed: (none)\n  Candidate: 2.4.7-1\n"
+)
+
+
+def test_apt_candidates_are_the_names_with_a_real_candidate_version() -> None:
+    ex = FakeExecutor(scripts={"apt-cache": Result(0, stdout=_POLICY)})
+    ctx = Ctx(os=UBUNTU, ex=ex)
+    found = pkg.apt_candidates(ctx, "libasound2t64", "libasound2", "libcups2", "libgone")
+    assert found == {"libasound2t64", "libcups2"}  # virtual and unknown names are not
+    # asked by root (the system PATH under a demoting executor), never of an account
+    assert ex.calls == [
+        ["sudo", "apt-cache", "policy", "libasound2t64", "libasound2", "libcups2", "libgone"]
+    ]
+
+
+def test_apt_candidates_reports_a_failed_query() -> None:
+    ex = FakeExecutor(scripts={"apt-cache": Result(100)})
+    with pytest.raises(InstallError, match="apt-cache policy"):
+        pkg.apt_candidates(Ctx(os=UBUNTU, ex=ex), "libasound2")

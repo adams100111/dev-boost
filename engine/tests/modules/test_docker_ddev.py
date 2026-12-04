@@ -9,7 +9,7 @@ from devboost.core.osinfo import OsInfo
 from devboost.exec.executor import FakeExecutor, Result
 from devboost.model import Ctx
 from devboost.modules.ddev import Ddev, DdevRemote
-from devboost.modules.docker import Docker, DockerBuildCacheGc, _invoking_user
+from devboost.modules.docker import Docker, DockerBuildCacheGc
 
 FEDORA = OsInfo("fedora", "fedora", "x86_64")
 UBUNTU = OsInfo("ubuntu", "debian", "x86_64", version_id="24.04", codename="noble")
@@ -55,7 +55,7 @@ def test_docker_installs_ce_on_fedora(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fedora: docker-ce from Docker's OFFICIAL Fedora repo (docs.docker.com/engine/install/
     fedora), removing the conflicting podman-docker shim — consistent with the Ubuntu VPS,
     not moby-engine, not podman."""
-    monkeypatch.setenv("SUDO_USER", "alice")
+    monkeypatch.setenv("USER", "alice")
     ctx = _ctx()  # FEDORA, no dockerd yet
     Docker().install(ctx)
     calls = ctx.ex.calls  # type: ignore[attr-defined]
@@ -73,7 +73,7 @@ def test_docker_skips_repo_setup_when_dockerd_present_on_fedora(
 ) -> None:
     """docker-ce already installed (dockerd present) → don't re-run the repo/install script,
     just (re)enable the daemon and fix the group."""
-    monkeypatch.setenv("SUDO_USER", "alice")
+    monkeypatch.setenv("USER", "alice")
     ctx = _ctx(present={"dockerd", "docker"})  # FEDORA + docker-ce already installed
     Docker().install(ctx)
     calls = ctx.ex.calls  # type: ignore[attr-defined]
@@ -87,7 +87,7 @@ def test_docker_install_uses_official_ce_repo_on_ubuntu(
 ) -> None:
     """On Ubuntu, install Docker's official docker-ce set — never docker.io (which
     conflicts with docker-ce) nor the Fedora-only moby-engine."""
-    monkeypatch.setenv("SUDO_USER", "alice")
+    monkeypatch.setenv("USER", "alice")
     ctx = Ctx(os=UBUNTU, ex=FakeExecutor())
     Docker().install(ctx)
     calls = ctx.ex.calls  # type: ignore[attr-defined]
@@ -119,7 +119,7 @@ def test_docker_install_skips_repo_when_already_present_on_ubuntu(
     """If Docker is already installed (e.g. set up out-of-band), don't re-add the repo
     — that avoids a conflicting Signed-By against an existing docker.asc entry. Still
     (re)enable the daemon and add the user to the docker group."""
-    monkeypatch.setenv("SUDO_USER", "alice")
+    monkeypatch.setenv("USER", "alice")
     ctx = Ctx(os=UBUNTU, ex=FakeExecutor(present={"docker", "dockerd"}))
     Docker().install(ctx)
     calls = ctx.ex.calls  # type: ignore[attr-defined]
@@ -147,7 +147,7 @@ def _ubuntu_ctx(**kw: object) -> Ctx:
 def test_docker_verify_checks_daemon_enabled_and_group_on_ubuntu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("SUDO_USER", "alice")
+    monkeypatch.setenv("USER", "alice")
     ctx = _ubuntu_ctx(
         present={"docker"},
         scripts={"systemctl": Result(0), "id": Result(0, stdout="alice docker wheel")},
@@ -158,7 +158,7 @@ def test_docker_verify_checks_daemon_enabled_and_group_on_ubuntu(
 def test_docker_verify_false_when_daemon_disabled_on_ubuntu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("SUDO_USER", "alice")
+    monkeypatch.setenv("USER", "alice")
     ctx = _ubuntu_ctx(
         present={"docker"},
         scripts={"systemctl": Result(1), "id": Result(0, stdout="alice docker")},
@@ -169,7 +169,7 @@ def test_docker_verify_false_when_daemon_disabled_on_ubuntu(
 def test_docker_verify_false_when_user_not_in_group_on_ubuntu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("SUDO_USER", "alice")
+    monkeypatch.setenv("USER", "alice")
     ctx = _ubuntu_ctx(
         present={"docker"},
         scripts={"systemctl": Result(0), "id": Result(0, stdout="alice wheel")},
@@ -182,24 +182,12 @@ def test_docker_verify_on_fedora_checks_daemon_and_group(
 ) -> None:
     """Verify is unified across OSes: docker present + docker.service enabled + user in group.
     A shim-only Fedora box (docker command but no daemon) verifies False → docker-ce installs."""
-    monkeypatch.setenv("SUDO_USER", "alice")
+    monkeypatch.setenv("USER", "alice")
     grp = {"id": Result(0, stdout="alice docker")}
     ok = _ctx(present={"docker"}, scripts={"systemctl": Result(0), **grp})
     assert Docker().verify(ok) is True
     shim_only = _ctx(present={"docker"}, scripts={"systemctl": Result(1), **grp})
     assert Docker().verify(shim_only) is False
-
-
-def test_invoking_user_prefers_sudo_user(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("SUDO_USER", "bob")
-    monkeypatch.setenv("USER", "root")
-    assert _invoking_user() == "bob"
-
-
-def test_invoking_user_falls_back_to_user(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("SUDO_USER", raising=False)
-    monkeypatch.setenv("USER", "carol")
-    assert _invoking_user() == "carol"
 
 
 # ── docker build-cache gc ─────────────────────────────────────────────────────

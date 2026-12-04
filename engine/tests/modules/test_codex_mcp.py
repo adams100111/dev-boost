@@ -31,3 +31,26 @@ def test_install_skips_when_already_present() -> None:
     ctx = _ctx(present={"codex"}, scripts={"codex": Result(0, stdout=listed)})
     CodexMcp().install(ctx)
     assert not any(c[:3] == ["codex", "mcp", "add"] for c in ctx.ex.calls)  # type: ignore[attr-defined]
+
+
+def test_node_is_ensured_here_not_only_when_codex_code_installs() -> None:
+    """The server starts with `npx`. codex-code ensures Node only when its own install
+    runs, which a machine that already has `codex` skips."""
+    assert "mise" in [c.name for c in CodexMcp.requires]
+    without = Ctx(os=FEDORA, ex=FakeExecutor(present={"codex"}))
+    CodexMcp().install(without)
+    assert ["mise", "use", "-g", "node@lts"] in without.ex.calls  # type: ignore[attr-defined]
+    with_node = Ctx(os=FEDORA, ex=FakeExecutor(present={"codex", "node"}))
+    CodexMcp().install(with_node)
+    assert not any(c[0] == "mise" for c in with_node.ex.calls)  # type: ignore[attr-defined]
+
+
+def test_verify_needs_node_because_the_server_starts_with_npx() -> None:
+    import json
+
+    listed = Result(0, stdout=json.dumps([{"name": n} for n in CODEX_MCP_SERVERS]))
+    registered = {"codex": listed}
+    without = FakeExecutor(present={"codex"}, scripts=registered)
+    assert not CodexMcp().verify(Ctx(os=FEDORA, ex=without))
+    with_node = FakeExecutor(present={"codex", "node"}, scripts=registered)
+    assert CodexMcp().verify(Ctx(os=FEDORA, ex=with_node))

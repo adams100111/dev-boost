@@ -9,9 +9,8 @@ from typing import ClassVar
 from devboost.core import log
 from devboost.core.errors import ConfigError, NeedsUser
 from devboost.core.registry import register
-from devboost.exec.primitives import mise
 from devboost.model import Ctx, Module
-from devboost.modules.mise import Mise
+from devboost.modules.mise import Mise, ensure_node
 from devboost.modules.pass_store import PassStore
 from devboost.modules.secrets import Secrets
 
@@ -53,8 +52,7 @@ class PiHarness(Module):
         return ctx.ex.which("pass") and Path(store).is_dir()
 
     def install(self, ctx: Ctx) -> None:
-        if not ctx.ex.which("node"):
-            mise.use_global(ctx, "node@lts")
+        ensure_node(ctx)
 
         # Bootstrap (HARD). Auth = whatever git already uses for GitHub, set up by the
         # `secrets` module: gh's credential helper (`gh auth setup-git`; macOS, gh users),

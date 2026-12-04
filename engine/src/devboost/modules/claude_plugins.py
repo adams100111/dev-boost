@@ -13,6 +13,7 @@ from devboost.core.userconfig import UserConfig, load_user_config
 from devboost.model import Ctx, Module
 from devboost.modules._pass import pass_line
 from devboost.modules.claude_code import ClaudeCode
+from devboost.modules.mise import Mise, ensure_node
 from devboost.modules.pass_store import PassStore
 from devboost.modules.secrets import Secrets
 from devboost.modules.shell import Dotfiles
@@ -102,7 +103,8 @@ class ClaudePlugins(Module):
     # clone (gh's credential helper, git's osxkeychain helper on macOS, or the bundle
     # token in ~/.git-credentials on Linux — one source: _credentials.github_credentials).
     # PassStore is soft (after): the CLICKUP token is skipped until this device is approved.
-    requires = (ClaudeCode, Dotfiles, Secrets)
+    # Mise: enabled plugins start their servers with `npx`, and claude-code brings no Node.
+    requires = (ClaudeCode, Dotfiles, Secrets, Mise)
     after = (PassStore,)
     profiles = ("claude",)
     portable: ClassVar[bool] = True  # ~/.claude/settings.json + the claude CLI
@@ -167,7 +169,7 @@ class ClaudePlugins(Module):
             # --yes: non-interactive (auto-approves any headersHelper/command prompts).
             res = ctx.ex.run(["claude", "plugin", "install", plugin, "--scope", "user", "--yes"])
             if not res.ok:
-                log.warn(f"claude-plugins: install {plugin} failed: {res.stderr.strip()}")
+                log.warn(f"claude-plugins: install {plugin} failed: {log.quoted(res.stderr)}")
 
     def _resolve_clickup_token(self, ctx: Ctx) -> None:
         # Only when the plugin that needs it is enabled: otherwise a stranger's install
@@ -199,6 +201,7 @@ class ClaudePlugins(Module):
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
     def install(self, ctx: Ctx) -> None:
+        ensure_node(ctx)  # enabled plugins start their servers with `npx`
         self._merge_settings(ctx)
         self._install_plugins(ctx)
         self._resolve_clickup_token(ctx)

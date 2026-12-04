@@ -140,4 +140,4 @@ class WorktrunkAgents(Module):
         for harness in self._missing(ctx):
             res = ctx.ex.run(["wt", "config", "plugins", harness, "install", "--yes"])
             if not res.ok:
-                log.warn(f"worktrunk-agents: {harness} plugins failed: {res.stderr.strip()}")
+                log.warn(f"worktrunk-agents: {harness} plugins failed: {log.quoted(res.stderr)}")

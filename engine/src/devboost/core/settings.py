@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     #: import, so a Literal here would turn a typo into a traceback on every command.
     #: userconfig.selected_docker_runtime() validates it.
     docker_runtime: str | None = None
+    #: DEVBOOST_BOOTSTRAP_TIMEOUT — seconds an account bootstrap's module phase may take.
+    #: A plain str for the same reason; accounts.isolated.phase_timeout() validates it.
+    bootstrap_timeout: str | None = None
 
     @property
     def profiles_path(self) -> Path:

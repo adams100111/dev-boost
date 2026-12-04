@@ -9,9 +9,11 @@ from pathlib import Path
 
 import pytest
 
-from devboost.core.errors import NeedsUser
+from devboost.core.errors import ConfigError, NeedsUser
+from devboost.core.graph import toposort
 from devboost.core.osinfo import OsInfo
 from devboost.core.plan import PlannedModule
+from devboost.core.registry import load
 from devboost.core.runner import run_plan
 from devboost.core.settings import settings
 from devboost.exec.executor import FakeExecutor, Result
@@ -257,3 +259,49 @@ def test_install_dir_name_mirrors_the_skills_cli_sanitize_name() -> None:
     assert install_dir_name("..Weird  Name!!") == "weird-name"
     assert install_dir_name("v1.2_x") == "v1.2_x"
     assert install_dir_name("!!!") == "unnamed-skill"
+
+
+# --- runner profile: skills without the shell chain, Node ensured, no vacuous pass ------
+
+NODE = ["mise", "use", "-g", "node@lts"]
+SHELL_CHAIN = {"dotfiles", "starship", "atuin", "zoxide", "direnv"}
+
+
+def test_claude_skills_alone_does_not_pull_the_shell_chain() -> None:
+    order = toposort(["claude-skills"], load())
+    assert not SHELL_CHAIN & set(order)
+    assert {"agent-config", "claude-code", "mise"} <= set(order)
+    assert order.index("agent-config") < order.index("claude-skills")
+
+
+@pytest.mark.parametrize("mod_cls", [ClaudeSkills, CodexSkills])
+def test_skills_install_ensures_node_first(_hermetic: Path, mod_cls: type[Module]) -> None:
+    _write_lock(_hermetic)
+    ex = SkillsCli(served={"caveman", "tdd"})  # a fresh account: no node, no npx yet
+
+    def which(cmd: str) -> bool:  # npx appears once mise has installed node
+        return cmd == "npx" and NODE in ex.calls
+
+    ex.which = which  # type: ignore[method-assign]
+    mod_cls().install(Ctx(FEDORA, ex))
+    first_npx = next(i for i, c in enumerate(ex.calls) if c[0] == "npx")
+    assert ex.calls.index(NODE) < first_npx
+    assert mod_cls().verify(Ctx(FEDORA, ex)) is True
+
+
+@pytest.mark.parametrize("mod_cls", [ClaudeSkills, CodexSkills])
+@pytest.mark.parametrize("lock", [None, "not json", '{"version": 3, "skills": {}}'])
+def test_empty_lock_is_an_error_not_a_pass(
+    _hermetic: Path, mod_cls: type[Module], lock: str | None
+) -> None:
+    """No lock file (or one with no skills) means nothing would be installed: that is a
+    failure naming the lock's place in the source, never a pass."""
+    if lock is not None:
+        (_hermetic / ".agents").mkdir()
+        (_hermetic / ".agents" / ".skill-lock.json").write_text(lock, encoding="utf-8")
+    ex = SkillsCli(present={"npx", "node", "chezmoi"})
+    assert mod_cls().verify(Ctx(FEDORA, ex)) is False
+    with pytest.raises(ConfigError, match="dotfiles/private_dot_agents/dot_skill-lock.json"):
+        mod_cls().install(Ctx(FEDORA, ex))
+    assert ex.calls == []
+    assert _run(mod_cls, ex).startswith("fail:")

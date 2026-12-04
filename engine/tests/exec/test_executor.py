@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 from devboost.exec.executor import FakeExecutor, RealExecutor, Result, _prepend_mise_dirs
@@ -119,3 +120,27 @@ def test_homebrew_not_duplicated() -> None:
     path = f"/opt/homebrew/bin{os.pathsep}/usr/bin"
     out = _prepend_mise_dirs(path, system="Darwin").split(os.pathsep)
     assert out.count("/opt/homebrew/bin") == 1
+
+
+def test_a_subclass_with_its_own_init_is_still_a_self_run_executor() -> None:
+    # A subclass that defines __init__ without calling RealExecutor's (a test's device
+    # executor does) must still run commands and answer `which`.
+    class Device(RealExecutor):
+        def __init__(self) -> None:
+            self.label = "device"
+
+    device = Device()
+    result = device.run([sys.executable, "-c", "print('ran')"])
+    assert result.ok and result.stdout.strip() == "ran"
+    assert device.which("sh") is True
+
+
+def test_output_that_is_not_utf8_is_decoded_with_replacement_not_raised() -> None:
+    # A command's output is whatever bytes it likes; under an accounts bootstrap, an
+    # account's. It must come back as a Result, never as a UnicodeDecodeError.
+    code = "import sys; sys.stdout.buffer.write(b'ok \\xff\\xfe\\x80 end'); " \
+           "sys.stderr.buffer.write(b'err \\xc3\\x28')"
+    result = RealExecutor().run([sys.executable, "-c", code])
+    assert result.ok
+    assert result.stdout.startswith("ok ") and result.stdout.endswith(" end")
+    assert "\ufffd" in result.stdout and result.stderr.startswith("err ")
