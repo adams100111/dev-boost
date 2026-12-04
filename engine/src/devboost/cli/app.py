@@ -327,6 +327,13 @@ def brain(
     from devboost.cli.accounts import apply_one, load_registry
     from devboost.cli.brain import default_ssh_keys, devbrain_user
 
+    if apply_ and not dry_run and os.geteuid() != 0:
+        # Said before anything is installed: devbrain's modules run in a process that
+        # drops from root to the account (bootstrap_user, isolated), which needs root.
+        log.error("brain: run it as root (`sudo devboost brain`) — devbrain's tools are "
+                  "installed by a process that drops from root to devbrain")
+        raise typer.Exit(2)
+
     # 1) host-level brain tools (sudo): mosh, caddy, crossarch-build.
     _run(["brain-host"], root, dry_run, force)
 
@@ -344,7 +351,8 @@ def brain(
     if not dry_run:
         reconcile.save(ctx, users)
         if apply_ and not apply_one(
-            ctx, user, bootstrap=lambda c, u: bs.bootstrap_user(c, u, root=root)
+            # devbrain runs agents: its modules run as the account, never in this process.
+            ctx, user, bootstrap=lambda c, u: bs.bootstrap_user(c, u, root=root, isolated=True)
         ):
             raise typer.Exit(1)
     log.info(
