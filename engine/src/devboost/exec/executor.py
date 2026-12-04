@@ -150,6 +150,9 @@ class RealExecutor:
     not in whatever directory the process stands in.
     """
 
+    #: A class default, so a subclass with an ``__init__`` of its own is a self-run executor.
+    _system_only: bool = False
+
     def __init__(self, *, system_only: bool = False) -> None:
         self._system_only = system_only
 
