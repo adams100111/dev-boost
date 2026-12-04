@@ -69,3 +69,15 @@ def test_delete_user_tears_down_and_removes() -> None:
     assert ["sudo", "userdel", "-r", "dev"] in calls
     assert any(c[1] == "rm" and "sudoers.d/devboost-dev" in c[-1] for c in calls)
     assert any(c[1] == "rm" and "50-devboost.conf" in c[-1] for c in calls)
+
+
+def test_apply_user_first_run_writes_keys_as_the_new_account() -> None:
+    ctx = _ctx(scripts={"getent": Result(2), "id": Result(0, stdout="1005\n")})
+    reconcile.apply_user(ctx, _user(ssh_authorized_keys=("ssh-ed25519 AAAA faisal@laptop",)))
+    calls = ctx.ex.calls  # type: ignore[attr-defined]
+    useradd = ["sudo", "useradd", "-m", "-s", "/bin/bash", "dev"]
+    keys = [c for c in calls if c[-1] == "/home/dev/.ssh"]
+    assert len(keys) == 1 and keys[0][:4] == ["sudo", "-u", "dev", "-H"]
+    assert calls.index(useradd) < calls.index(keys[0])  # the account exists first
+    assert not [c for c in calls if c[:2] == ["sudo", "tee"] and ".ssh" in c[-1]]
+    assert not [c for c in calls if c[:2] == ["sudo", "chown"]]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from devboost.exec.executor import DemotingExecutor
 from devboost.model import Ctx
 
 
@@ -18,25 +19,46 @@ def admin_group(ctx: Ctx) -> str:
 
 
 def ensure_user(ctx: Ctx, user: str, *, shell: str, home: str | None = None) -> None:
-    if exists(ctx, user):
-        return
-    argv = ["useradd", "-m", "-s", shell]
+    if not exists(ctx, user):
+        argv = ["useradd", "-m", "-s", shell]
+        if home is not None:
+            argv += ["-d", home]
+        argv.append(user)
+        res = ctx.ex.run(argv, sudo=True)
+        if not res.ok:
+            raise AccountsError(f"useradd failed for {user!r} (exit {res.code})")
     if home is not None:
-        argv += ["-d", home]
-    argv.append(user)
-    res = ctx.ex.run(argv, sudo=True)
-    if not res.ok:
-        raise AccountsError(f"useradd failed for {user!r} (exit {res.code})")
+        # A home given by path was made by root before the user existed (the btrfs
+        # subvolume), and `useradd -m` leaves a directory that already exists as it is.
+        # The name is an entry of the root-owned parent, so the account cannot swap it;
+        # -h changes a link itself, never what it points at.
+        own = ctx.ex.run(["chown", "-h", f"{user}:", home], sudo=True)
+        if not own.ok:
+            raise AccountsError(f"could not hand {home} to {user!r} (exit {own.code})")
+
+
+#: Runs as the account; `$1` is its ~/.ssh and the keys arrive on stdin.
+_WRITE_KEYS = (
+    'umask 077 && mkdir -p "$1" && chmod 700 "$1" && cat > "$1/authorized_keys" '
+    '&& chmod 600 "$1/authorized_keys"'
+)
 
 
 def set_authorized_keys(ctx: Ctx, user: str, home: str, keys: tuple[str, ...]) -> None:
+    """Write *keys* to the account's ``~/.ssh/authorized_keys``, as the account.
+
+    The account owns ``~/.ssh`` and can put any link there. Root writing or chowning by
+    path would follow it (`authorized_keys -> /etc/shadow`); the account's own write is
+    held to the account's rights by the kernel. Keys go on stdin, never in argv.
+    """
     if not keys:
         return
-    ssh = f"{home}/.ssh"
-    ctx.ex.run(["install", "-d", "-m", "700", "-o", user, "-g", user, ssh], sudo=True)
-    ctx.ex.run(["tee", f"{ssh}/authorized_keys"], sudo=True, stdin="\n".join(keys) + "\n")
-    ctx.ex.run(["chown", f"{user}:{user}", f"{ssh}/authorized_keys"], sudo=True)
-    ctx.ex.run(["chmod", "600", f"{ssh}/authorized_keys"], sudo=True)
+    res = DemotingExecutor(ctx.ex, user).run(
+        ["sh", "-c", _WRITE_KEYS, "sh", f"{home}/.ssh"], stdin="\n".join(keys) + "\n"
+    )
+    if not res.ok:
+        detail = res.stderr.strip() or f"exit {res.code}"
+        raise AccountsError(f"could not write {home}/.ssh/authorized_keys as {user!r}: {detail}")
 
 
 def set_password(ctx: Ctx, user: str, password: str) -> None:

@@ -238,3 +238,82 @@ def test_set_slice_raises_on_set_property_failure() -> None:
     ctx = _ctx(scripts={"systemctl": Result(1)})
     with pytest.raises(AccountsError, match="failed applying resource caps to user-1005.slice"):
         usermgmt.set_slice(ctx, 1005, ram="4G", cpu=None, tasks=None)
+
+
+# --- authorized_keys: written by the account itself, never by root ------------------
+
+
+class _Stdin(FakeExecutor):
+    """Records the stdin of every call, index-aligned with ``calls``."""
+
+    def __init__(self, **kw: object) -> None:
+        super().__init__(**kw)  # type: ignore[arg-type]
+        self.stdins: list[str | None] = []
+
+    def run(self, argv, **kw):  # type: ignore[no-untyped-def]
+        self.stdins.append(kw.get("stdin"))
+        return super().run(argv, **kw)
+
+
+KEYS = ("ssh-ed25519 AAAAC3Nza faisal@laptop", "ssh-ed25519 AAAAC3Nzb noura@desk")
+
+
+def test_authorized_keys_are_written_as_the_account_with_keys_on_stdin() -> None:
+    ex = _Stdin()
+    usermgmt.set_authorized_keys(Ctx(os=FEDORA, ex=ex), "dev", "/home/dev", KEYS)
+    # One command, and root is not its user: a planted `~/.ssh/authorized_keys ->
+    # /etc/shadow` is then refused by the kernel instead of followed by root.
+    assert len(ex.calls) == 1
+    call = ex.calls[0]
+    assert call[:4] == ["sudo", "-u", "dev", "-H"]
+    assert call[-2:] == ["sh", "/home/dev/.ssh"]  # the directory is an argument…
+    script = call[-3]
+    assert "/home/dev" not in script and "dev" not in script  # …never shell text
+    assert 'mkdir -p "$1"' in script  # first run: ~/.ssh does not exist yet
+    assert 'chmod 700 "$1"' in script and 'chmod 600 "$1/authorized_keys"' in script
+    assert ex.stdins == ["\n".join(KEYS) + "\n"]
+    assert not [arg for arg in call if "AAAAC3Nz" in arg]  # no key in argv
+
+
+def test_root_runs_nothing_by_path_inside_the_accounts_ssh_dir() -> None:
+    ex = _Stdin()
+    usermgmt.set_authorized_keys(Ctx(os=FEDORA, ex=ex), "dev", "/home/dev", KEYS)
+    as_root = [c for c in ex.calls if c[:3] != ["sudo", "-u", "dev"]]
+    assert as_root == []
+    assert not [c for c in ex.calls if {"tee", "chown", "install"} & set(c)]
+
+
+def test_a_refused_write_is_reported_not_ignored() -> None:
+    # e.g. the kernel refusing a link that points at a file the account cannot write
+    ex = _Stdin(scripts={"sudo": Result(1, stderr="sh: cannot create: Permission denied")})
+    with pytest.raises(AccountsError, match="authorized_keys"):
+        usermgmt.set_authorized_keys(Ctx(os=FEDORA, ex=ex), "dev", "/home/dev", KEYS)
+
+
+def test_no_keys_runs_nothing() -> None:
+    ex = _Stdin()
+    usermgmt.set_authorized_keys(Ctx(os=FEDORA, ex=ex), "dev", "/home/dev", ())
+    assert ex.calls == []
+
+
+def test_a_home_made_before_the_user_is_handed_to_the_user() -> None:
+    # useradd -m leaves a directory that already exists (the btrfs subvolume root made
+    # first) owned by root, and the account must be able to create ~/.ssh in it.
+    ctx = _ctx(scripts={"getent": Result(2)})
+    usermgmt.ensure_user(ctx, "dev", shell="/bin/bash", home="/home/dev")
+    calls = ctx.ex.calls  # type: ignore[attr-defined]
+    useradd = ["sudo", "useradd", "-m", "-s", "/bin/bash", "-d", "/home/dev", "dev"]
+    chown = ["sudo", "chown", "-h", "dev:", "/home/dev"]
+    assert calls.index(useradd) < calls.index(chown)
+
+
+def test_a_failed_handover_of_the_home_is_reported() -> None:
+    ctx = _ctx(scripts={"getent": Result(0), "chown": Result(1)})
+    with pytest.raises(AccountsError, match="/home/dev"):
+        usermgmt.ensure_user(ctx, "dev", shell="/bin/bash", home="/home/dev")
+
+
+def test_without_an_explicit_home_nothing_is_chowned() -> None:
+    ctx = _ctx(scripts={"getent": Result(2)})
+    usermgmt.ensure_user(ctx, "dev", shell="/bin/bash")
+    assert not [c for c in ctx.ex.calls if "chown" in c]  # type: ignore[attr-defined]
