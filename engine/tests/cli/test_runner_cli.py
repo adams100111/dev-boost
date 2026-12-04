@@ -168,7 +168,7 @@ def test_default_saves_applies_and_prints_next_steps(spies: Spies, tmp_path: Pat
     assert spies.apply == [saved]
     assert spies.order[:2] == ["save", "apply"]
     # The profile is bootstrapped as that user, through the one call the merge flips.
-    assert spies.bootstrap == [("runner", tmp_path, {})]
+    assert spies.bootstrap == [("runner", tmp_path, {"isolated": True})]
     assert (
         "next, as the owner: 1) sign in to each agent CLI as runner (claude auth login; "
         "codex login --device-auth)  2) give runner git access to your projects  3) on "

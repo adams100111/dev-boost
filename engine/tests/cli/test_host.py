@@ -18,7 +18,7 @@ def test_root_is_refused_on_macos_only() -> None:
 
 
 def test_linux_only_commands_refused_on_macos() -> None:
-    for cmd in ("installer", "accounts", "brain"):
+    for cmd in ("installer", "accounts", "brain", "runner"):
         msg = plat.invocation_error(MAC, cmd, euid=501)
         assert msg is not None and "Linux-only" in msg
     assert plat.invocation_error(MAC, "install", euid=501) is None

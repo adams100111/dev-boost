@@ -79,7 +79,7 @@ def runner_user(
 
 def bootstrap(ctx: Ctx, user: ManagedUser, *, root: Path) -> None:
     """Install the account's profile. The one call that requests the bootstrap mode."""
-    bs.bootstrap_user(ctx, user, root=root)
+    bs.bootstrap_user(ctx, user, root=root, isolated=True)
 
 
 def _ctx(force: bool, dry_run: bool) -> Ctx:
