@@ -534,3 +534,25 @@ def test_a_rerun_ends_processes_an_earlier_run_could_not_end(
     # The marker goes last: an unlock that fails is tried again by the next run.
     assert kill < calls.index(["sudo", "usermod", "-U", "runner"]) \
         < calls.index(["sudo", "rm", "-f", str(marker)])
+
+
+# --- sudo names an invoker nobody is ------------------------------------------------------
+
+
+def test_default_keys_for_a_sudo_uid_nobody_has_are_refused_not_taken_from_root(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """"Your ~/.ssh/*.pub" has no owner then; root's keys are not a stand-in."""
+    import pwd
+
+    def nobody(uid: int) -> Any:
+        raise KeyError(uid)
+
+    monkeypatch.setattr(pwd, "getpwuid", nobody)
+    monkeypatch.setenv("SUDO_UID", "4242")
+    result = cli.invoke(app, ["runner"])
+    assert result.exit_code == 2 and "Traceback" not in result.output
+    assert "4242" in result.output and "--ssh-key" in result.output
+    assert spies.save == [] and spies.apply == []
+    # Root can still act: with a key given, nobody's home is needed.
+    assert cli.invoke(app, ["runner", "--ssh-key", KEY]).exit_code == 0

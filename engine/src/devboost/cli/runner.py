@@ -9,7 +9,7 @@ two refusals come before anything is saved, and what root takes away from the ac
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import NoReturn
 
@@ -29,6 +29,7 @@ from devboost.cli.accounts import (
 from devboost.cli.brain import default_ssh_keys
 from devboost.core import log, osinfo
 from devboost.exec.executor import RealExecutor, account_name_problem
+from devboost.exec.invoker import UnknownInvoker
 from devboost.exec.primitives import usermgmt as um
 from devboost.model import Ctx
 
@@ -93,6 +94,14 @@ def _ctx(force: bool, dry_run: bool) -> Ctx:
 def _refuse(message: str) -> NoReturn:
     log.error(message)
     raise typer.Exit(2)
+
+
+def _own_keys(managed: Collection[str]) -> tuple[str, ...]:
+    """The admin's own public keys, for a run that was given none."""
+    try:
+        return default_ssh_keys(managed=managed)
+    except UnknownInvoker as exc:
+        _refuse(f"runner: {exc}. Pass --ssh-key to choose the key that may log in")
 
 
 def _check_values(
@@ -234,7 +243,7 @@ def provision(
     if stored is None:
         default_ram, default_cpu = default_caps(*machine_size())
         user = runner_user(
-            name=name, ssh_keys=ssh_keys or default_ssh_keys(managed=users),
+            name=name, ssh_keys=ssh_keys or _own_keys(users),
             ram=ram or default_ram, cpu=cpu or default_cpu, disk=disk or None,
             tasks=tasks or DEFAULT_TASKS, privilege=tier, sudo_commands=sudo_commands,
         )
@@ -243,7 +252,7 @@ def provision(
             # No key given: the stored keys stay. The admin's own keys are looked for
             # only when the account has none at all.
             name=name,
-            ssh_keys=ssh_keys or stored.ssh_authorized_keys or default_ssh_keys(managed=users),
+            ssh_keys=ssh_keys or stored.ssh_authorized_keys or _own_keys(users),
             ram=ram or stored.ram, cpu=cpu or stored.cpu, disk=disk or stored.disk,
             tasks=tasks or stored.tasks, privilege=tier,
             sudo_commands=sudo_commands or stored.sudo_commands, enabled=stored.enabled,

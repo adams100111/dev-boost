@@ -34,7 +34,7 @@ from devboost.core.registry import load, validate_profiles
 from devboost.core.runner import RunResult, module_ctx, run_plan
 from devboost.core.settings import settings
 from devboost.exec.executor import NoPromptSudoExecutor, RealExecutor
-from devboost.exec.invoker import sudo_invoker
+from devboost.exec import invoker
 from devboost.exec.primitives import pkg
 from devboost.exec.resources import SAFE_CWD, self_argv
 from devboost.model import Ctx, Module
@@ -322,6 +322,14 @@ def brain(
     ssh_key: Annotated[
         list[str], typer.Option("--ssh-key", help="authorized key for devbrain (repeatable)")
     ] = [],  # noqa: B006
+    admin: Annotated[
+        str,
+        typer.Option(
+            "--admin",
+            help="in a root login: the admin (a login name) the host tools and the "
+            "default key are for",
+        ),
+    ] = "",
     dry_run: DryOpt = False,
     force: ForceOpt = False,
     apply_: Annotated[bool, typer.Option("--apply/--no-apply")] = True,
@@ -330,16 +338,21 @@ def brain(
     from devboost.accounts import bootstrap as bs
     from devboost.accounts import reconcile
     from devboost.cli.accounts import apply_one, load_registry, prune_stale_sudoers
-    from devboost.cli.brain import default_ssh_keys, devbrain_user
+    from devboost.cli.brain import brain_admin, default_ssh_keys, devbrain_user
 
-    invoker = sudo_invoker()
-    if invoker is not None:
-        # `sudo devboost brain`: the host step configures the admin's own account (the
-        # Caddyfile, browser-view) and the default key is the admin's. As root both
-        # would be root's. So the command starts again as the admin who ran sudo, and
-        # asks for sudo itself where a step needs root.
+    if os.geteuid() == 0:
+        # Root never does the host step itself: it configures the admin's own account
+        # (code-server@<admin>, the Caddyfile, browser-view) and the default key is the
+        # admin's. As root all of it would be root's. So the command starts again as
+        # the admin (who ran sudo, or --admin in a root login), and that process asks
+        # for sudo itself where a step needs root.
+        try:
+            login = brain_admin(admin, managed=load_registry())
+        except (invoker.UnknownInvoker, ValueError) as exc:
+            log.error(f"brain: {exc}")
+            raise typer.Exit(1) from exc
         carried = sorted(k for k in os.environ if k.startswith("DEVBOOST_"))
-        argv = ["sudo", f"--user={invoker.pw_name}", "-H"]
+        argv = ["sudo", f"--user={login}", "-H"]
         argv += [f"--preserve-env={','.join(carried)}"] if carried else []
         # sudo(8) sets these itself in what it starts ("SUDO_USER  Set to the login name
         # of the user who invoked sudo": root, here), so they are dropped after it, by
@@ -353,6 +366,13 @@ def brain(
             "sudo",
             [*argv, "--", "/usr/bin/env", *unset, *self_argv(), *sys.argv[1:], *moved],
         )
+    if admin and admin != invoker.run_user_name():
+        # The admin's own process still has `--admin <login>` on its command line.
+        log.error(
+            f"brain: --admin {admin} is for root to start this as {admin}; you are "
+            f"{invoker.run_user_name()}. Run `sudo devboost brain --admin {admin}`"
+        )
+        raise typer.Exit(1)
 
     # 1) host-level brain tools, for the admin running this (sudo where a step needs
     # root): mosh, caddy, crossarch-build.

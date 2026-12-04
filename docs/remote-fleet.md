@@ -116,8 +116,13 @@ a process that drops from root to `devbrain` and cannot come back (see
 `sudo devboost brain` also works: it starts again as you (the user who ran `sudo`), so
 the host tools and the SSH key are yours either way, never root's. The new process is
 started from `/`, without the `SUDO_*` variables (they would name root), and "you" is read
-from the passwd database by uid, never from `SUDO_USER`. Only in a root login
-with no `sudo` does everything act for root; pass `--ssh-key` there.
+from the passwd database by uid, never from `SUDO_USER`. If nobody has that uid any
+more (the user was deleted, the directory is down), the command stops and names the uid.
+
+In a root login with no `sudo` there is no "you", and nothing is set up for root: the
+command stops and tells you to name the admin. `devboost brain --admin <login>` starts
+again as that user, the same way. The login must exist, must not be root and must not be
+an account dev-boost manages.
 
 This does two things, in order:
 1. **Installs `brain-host`** (sudo, host-level tools): `mosh`, `caddy`,

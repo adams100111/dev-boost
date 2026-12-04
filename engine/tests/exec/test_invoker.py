@@ -107,3 +107,34 @@ def test_agent_sudo_is_for_the_real_user(reexecuted_admin: None) -> None:
     from devboost.modules import server
 
     assert server._current_user() == "faisal"
+
+
+# --- sudo names an invoker nobody is: an error, never root instead -----------------------
+
+
+def test_root_under_sudo_for_a_uid_nobody_has_is_an_error_not_root(  # type: ignore[no-untyped-def]
+    as_uid, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deleted user, or a directory that is down: acting for root instead would
+    enable code-server@root and read root's keys."""
+    as_uid(0)
+    monkeypatch.setenv("SUDO_UID", "4242")
+    for ask in (invoker.sudo_invoker, invoker.run_user, invoker.run_user_name):
+        with pytest.raises(invoker.UnknownInvoker, match="4242"):
+            ask()
+    from devboost.modules.code_server import CodeServer
+
+    ex = FakeExecutor(present={"code-server"})
+    with pytest.raises(invoker.UnknownInvoker):
+        CodeServer().install(Ctx(os=UBUNTU, ex=ex))
+    assert not any("code-server@" in " ".join(c) for c in ex.calls)
+
+
+@pytest.mark.parametrize("sudo_uid", [None, "0", "abc"])
+def test_root_with_no_other_invoker_is_root_in_its_own_right(  # type: ignore[no-untyped-def]
+    as_uid, monkeypatch: pytest.MonkeyPatch, sudo_uid: str | None
+) -> None:
+    as_uid(0)
+    if sudo_uid is not None:
+        monkeypatch.setenv("SUDO_UID", sudo_uid)
+    assert invoker.sudo_invoker() is None and invoker.run_user_name() == "root"
