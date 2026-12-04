@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import unicodedata
+from typing import TextIO
 
 from loguru import logger
 
@@ -40,6 +41,14 @@ def printable(text: str, *, limit: int = _MAX_MESSAGE, one_line: bool = False) -
         for ch in shown
     )
     return clean if len(text) <= limit else f"{clean}… ({len(text)} characters)"
+
+
+def use_stream(stream: TextIO) -> None:
+    """Send every log line to *stream*, uncoloured: for a process whose stderr is no
+    longer the terminal the sink above was bound to (the child of an isolated account
+    bootstrap writes to a pipe its parent reads)."""
+    logger.remove()
+    logger.add(stream, format="{message}", level="INFO", colorize=False)
 
 
 def info(msg: str) -> None:
