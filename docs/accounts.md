@@ -56,7 +56,7 @@ bootstrap_profiles = ["terminal"]    # dev-boost profiles to install for this us
 | `lock_shell` | bool | `false` | When `true` the shell is forced to `/usr/sbin/nologin` |
 | `linger` | bool | `false` | `loginctl enable-linger` keeps the user slice alive without an active session |
 | `privilege` | string | `"none"` | One of `none / full / nopasswd / allowlist` — see Privilege tiers below |
-| `sudo_commands` | list | `[]` | Commands for the `allowlist` privilege. Each is an absolute path with no `..` part, then its arguments separated by single spaces. `,`, `\\`, `!`, `=`, `:`, a line break and the word `ALL` are refused, because sudoers reads them as more than one command. A stored entry that breaks the rule is reported as unusable until it is fixed |
+| `sudo_commands` | list | `[]` | Commands for the `allowlist` privilege. Each is an absolute path with no `..` part, then its arguments separated by single spaces. `,`, `\`, `!`, `=`, `:`, a line break and the word `ALL` are refused, because sudoers reads them as more than one command. A stored entry that breaks the rule is reported as unusable until it is fixed |
 | `ram` | string \| null | `null` | RAM cap, e.g. `"4G"`, `"512M"`. `MemoryHigh` is auto-derived at ≈90%; `null` = unbounded |
 | `cpu` | string \| null | `null` | CPU quota, e.g. `"50%"`, `"200%"` (multi-core). `null` = unbounded |
 | `tasks` | int \| null | `null` | Max concurrent processes (`TasksMax`). Must be a positive integer; `null` = unbounded |

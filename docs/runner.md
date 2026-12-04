@@ -124,7 +124,7 @@ A disabled account stays disabled.
 | `--ssh-key` | your `~/.ssh/*.pub` | A public key that may log in; repeat for more |
 | `--containers` | `none` | `none` or `root-daemon`, see below |
 | `--privilege` | `none` | `none`, `full`, `nopasswd` or `allowlist`. Anything but `none` gives the account sudo, and the command says so |
-| `--sudo-cmd` | none | With `--privilege allowlist`: an absolute path (and its arguments) the account may run with sudo, without a password; repeat for more. Checked and written like `accounts create --sudo-cmd`: `,`, `\\`, `!`, `=`, `:`, a line break, a `..` part and the word `ALL` are refused |
+| `--sudo-cmd` | none | With `--privilege allowlist`: an absolute path (and its arguments) the account may run with sudo, without a password; repeat for more. Checked and written like `accounts create --sudo-cmd`: `,`, `\`, `!`, `=`, `:`, a line break, a `..` part and the word `ALL` are refused |
 | `--adopt` | off | Take over an existing account dev-boost does not manage |
 | `--dry-run` | off | Print the account and the modules the profile installs on this OS, in order; save and change nothing |
 | `--no-apply` | off | Save the account to the registry only. Run the command again without it to create the account |

@@ -36,7 +36,7 @@ from devboost.core.settings import settings
 from devboost.exec.executor import NoPromptSudoExecutor, RealExecutor
 from devboost.exec.invoker import sudo_invoker
 from devboost.exec.primitives import pkg
-from devboost.exec.resources import self_argv
+from devboost.exec.resources import SAFE_CWD, self_argv
 from devboost.model import Ctx, Module
 
 app = typer.Typer(help="dev-boost — typed workstation installer", no_args_is_help=True)
@@ -345,7 +345,14 @@ def brain(
         # of the user who invoked sudo": root, here), so they are dropped after it, by
         # env(1) ("-u name ... remove it"): the admin's process is nobody's sudo run.
         unset = [f for name in _SUDO_VARS for f in ("-u", name)]
-        os.execvp("sudo", [*argv, "--", "/usr/bin/env", *unset, *self_argv(), *sys.argv[1:]])
+        # The new process starts in SAFE_CWD, not in whatever directory sudo was run
+        # from; a --root given relative to that directory is passed on absolute.
+        moved = [] if root.is_absolute() else ["--root", os.path.abspath(root)]
+        os.chdir(SAFE_CWD)
+        os.execvp(
+            "sudo",
+            [*argv, "--", "/usr/bin/env", *unset, *self_argv(), *sys.argv[1:], *moved],
+        )
 
     # 1) host-level brain tools, for the admin running this (sudo where a step needs
     # root): mosh, caddy, crossarch-build.

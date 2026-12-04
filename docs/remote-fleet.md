@@ -114,7 +114,9 @@ a process that drops from root to `devbrain` and cannot come back (see
 `ALL` rule does).
 
 `sudo devboost brain` also works: it starts again as you (the user who ran `sudo`), so
-the host tools and the SSH key are yours either way, never root's. Only in a root login
+the host tools and the SSH key are yours either way, never root's. The new process is
+started from `/`, without the `SUDO_*` variables (they would name root), and "you" is read
+from the passwd database by uid, never from `SUDO_USER`. Only in a root login
 with no `sudo` does everything act for root; pass `--ssh-key` there.
 
 This does two things, in order:

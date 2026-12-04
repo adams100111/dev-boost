@@ -128,14 +128,20 @@ def test_brain_under_sudo_starts_again_as_the_admin_who_ran_sudo(
     monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_name="faisal", pw_dir="/h"))
     execs: list[list[str]] = []
 
+    steps: list[str] = []
+
     def execvp(file: str, argv: list[str]) -> None:
         execs.append(argv)
+        steps.append("exec")
         raise SystemExit(0)
 
     monkeypatch.setattr("os.execvp", execvp)
+    monkeypatch.setattr("os.chdir", lambda path: steps.append(f"chdir {path}"))
     monkeypatch.setattr("sys.argv", ["devboost", "brain", "--ram", "4G"])
     runner.invoke(app, ["brain", "--ram", "4G"])
     assert len(execs) == 1
+    # Started from a directory only root controls, never from the caller's.
+    assert steps == ["chdir /", "exec"]
     argv = execs[0]
     assert argv[:3] == ["sudo", "--user=faisal", "-H"]
     assert "--preserve-env=DEVBOOST_HERDR_TELEGRAM_TOKEN,DEVBOOST_USERS_PATH" in argv
@@ -164,3 +170,29 @@ def test_brain_rerun_without_a_key_keeps_the_stored_keys(
     (tmp_path / ".ssh" / "id_ed25519.pub").write_text("ssh-ed25519 OTHER x\n", encoding="utf-8")
     assert runner.invoke(app, ["brain"]).exit_code == 0
     assert calls["save"][0]["devbrain"].ssh_authorized_keys == ("ssh-ed25519 MINE me",)
+
+
+def test_brain_under_sudo_keeps_a_relative_root_pointing_at_the_same_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The command starts again from `/`: a --root given relative to the caller's
+    directory is passed on as the absolute path it meant."""
+    import os
+    import pwd
+    from types import SimpleNamespace
+
+    _spies(monkeypatch, tmp_path)
+    monkeypatch.setattr("os.geteuid", lambda: 0)
+    monkeypatch.setenv("SUDO_UID", "1000")
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_name="faisal", pw_dir="/h"))
+    execs: list[list[str]] = []
+
+    def execvp(file: str, argv: list[str]) -> None:
+        execs.append(argv)
+        raise SystemExit(0)
+
+    monkeypatch.setattr("os.execvp", execvp)
+    monkeypatch.setattr("os.chdir", lambda path: None)
+    monkeypatch.setattr("sys.argv", ["devboost", "brain", "--root", "checkout"])
+    runner.invoke(app, ["brain", "--root", "checkout"])
+    assert execs[0][-2:] == ["--root", os.path.abspath("checkout")]

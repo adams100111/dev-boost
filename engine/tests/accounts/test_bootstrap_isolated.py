@@ -247,10 +247,11 @@ def test_a_process_that_is_not_root_hands_the_step_to_root(
     _go(tmp_path, ex)
     assert ex.calls == [[
         "sudo", "--preserve-env=DEVBOOST_BOOTSTRAP_TIMEOUT,DEVBOOST_USERS_PATH", "--",
-        sys.executable, "-m", "devboost.cli.app",
+        sys.executable, "-P", "-m", "devboost.cli.app",
         "accounts", "bootstrap", "dev", "--root", str(tmp_path),
     ]]
     assert ex.interactive == [True]  # in the foreground: sudo may ask for the password
+    assert ex.cwds == [Path("/")]  # root's process never starts in the caller's directory
     assert not (home / ".config").exists() and HOOKS == []  # nothing ran in this process
 
 

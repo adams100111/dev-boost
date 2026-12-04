@@ -36,7 +36,7 @@ from devboost.exec.executor import (
     system_scoped,
 )
 from devboost.exec.primitives import pkg
-from devboost.exec.resources import self_argv
+from devboost.exec.resources import SAFE_CWD, self_argv
 from devboost.model import Ctx, Module
 
 #: One ``os.fwalk`` yield: (dirpath, dirnames, filenames, an open fd for dirpath).
@@ -105,13 +105,13 @@ def _hand_to_root(ctx: Ctx, user: ManagedUser, root: Path) -> None:
     argv = [str(iso.stage_binary(ex))] if frozen else self_argv()
     argv += ["accounts", "bootstrap", user.name]
     if root != settings.root:
-        argv += ["--root", str(root)]
+        argv += ["--root", os.path.abspath(root)]  # the command starts in SAFE_CWD
     argv += ["--force"] if ctx.force else []
     argv += ["--dry-run"] if ctx.dry_run else []
     if not am_root:
         names = sorted(n for n in os.environ if n.startswith("DEVBOOST_"))
         argv = ["sudo", *([f"--preserve-env={','.join(names)}"] if names else []), "--", *argv]
-    res = ex.run(argv, interactive=True)
+    res = ex.run(argv, interactive=True, cwd=SAFE_CWD)
     if not res.ok:
         raise AccountsError(
             f"{user.name}: its bootstrap did not finish (status {res.code}) — see the "

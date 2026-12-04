@@ -6,6 +6,11 @@ import sys
 from pathlib import Path
 
 
+#: Where devboost starts itself again: a directory only root can write, whatever
+#: directory the caller happened to be in.
+SAFE_CWD = Path("/")
+
+
 def resource_root() -> Path:
     """The directory holding bundled data (profiles.toml, templates/, …)."""
     meipass = getattr(sys, "_MEIPASS", None)
@@ -20,10 +25,17 @@ def self_argv() -> list[str]:
 
     Frozen: the binary itself. From source: this interpreter and the CLI module, since
     the console script may not be on the other user's PATH.
+
+    ``-P``, because ``python -m module`` would "prepend the current working directory"
+    to ``sys.path`` (Python docs, ``sys.path``), and the caller's directory can be one
+    where anybody may leave a ``devboost/`` package (/tmp, an account's home). The
+    docs for ``-P``: "Don't prepend the potentially unsafe path sys._path0 to
+    sys.path" (added in 3.11; this project needs 3.12). Callers also start the command
+    from ``SAFE_CWD``.
     """
     if getattr(sys, "_MEIPASS", None) is not None:
         return [sys.executable]
-    return [sys.executable, "-m", "devboost.cli.app"]
+    return [sys.executable, "-P", "-m", "devboost.cli.app"]
 
 
 def resource_path(*parts: str) -> Path:
