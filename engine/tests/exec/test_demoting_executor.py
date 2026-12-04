@@ -1,13 +1,25 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Sequence
+import os
+import pwd
+import subprocess
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from devboost.exec import executor as executor_module
-from devboost.exec.executor import DemotingExecutor, FakeExecutor, NoPromptSudoExecutor, Result
+from devboost.exec.executor import (
+    AccountFakeExecutor,
+    DemotingExecutor,
+    FakeExecutor,
+    NoPromptSudoExecutor,
+    RealExecutor,
+    Result,
+)
 
 
 def test_privileged_command_runs_as_root_directly() -> None:
@@ -25,16 +37,13 @@ _PROBE = ["sh", "-c", 'command -v "$1" >/dev/null', "sh"]
 
 
 @dataclass
-class _RootHas(FakeExecutor):
-    """Root's PATH has ``present``; the account can run only what is in ``account_has``."""
+class _RootHas(AccountFakeExecutor):
+    """The account can run ``present``; root's own lookup also finds ``root_has``."""
 
-    account_has: set[str] = field(default_factory=set)
+    root_has: set[str] = field(default_factory=set)
 
-    def run(self, argv: Sequence[str], **kw: Any) -> Result:
-        super().run(argv, **kw)
-        if list(argv[-5:-1]) == _PROBE:
-            return Result(0 if argv[-1] in self.account_has else 1)
-        return Result(0)
+    def which(self, cmd: str) -> bool:
+        return cmd in self.root_has or super().which(cmd)
 
 
 def test_unprivileged_command_demoted_to_target_user() -> None:
@@ -88,20 +97,20 @@ def test_demoted_run_passes_every_option_through() -> None:
 
 
 def test_which_true_when_probe_succeeds() -> None:
-    inner = _RootHas(account_has={"mise"})
+    inner = AccountFakeExecutor(present={"mise"})
     assert DemotingExecutor(inner, "dev").which("mise") is True
     # the question is asked as the account, with the same wrapper `run` uses
     assert inner.calls == [[*_WRAP, *_PROBE, "mise"]]
 
 
 def test_which_false_when_only_root_has_it() -> None:
-    inner = _RootHas(present={"mise"})  # root's PATH has it; the account does not
+    inner = _RootHas(root_has={"mise"})  # root's PATH has it; the account does not
     assert inner.which("mise") is True
     assert DemotingExecutor(inner, "dev").which("mise") is False
 
 
 def test_which_name_is_an_argument_not_shell_text() -> None:
-    inner = _RootHas()
+    inner = AccountFakeExecutor()
     assert DemotingExecutor(inner, "dev").which("x; touch /tmp/p") is False
     assert inner.calls == [[*_WRAP, *_PROBE, "x; touch /tmp/p"]]
 
@@ -114,6 +123,137 @@ def test_which_and_run_share_one_path_string() -> None:
     ex.run(["x"])
     ex.which("x")
     assert inner.calls[0][:8] == inner.calls[1][:8] == _WRAP
+
+
+def test_account_fake_answers_the_probe_from_present() -> None:
+    inner = AccountFakeExecutor(present={"git"}, scripts={"sudo": Result(0, stdout="out")})
+    ex = DemotingExecutor(inner, "dev")
+    assert ex.which("git") is True and ex.which("nope") is False
+    assert ex.run(["git", "status"]).stdout == "out"  # every other call: FakeExecutor's answer
+    assert inner.calls[-1] == [*_WRAP, "git", "status"]
+
+
+# --- root-run commands never resolve in account-writable directories ----------------
+
+_SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+Spawned = list[tuple[list[str], dict[str, str]]]
+
+
+@pytest.fixture
+def spawned(monkeypatch: pytest.MonkeyPatch) -> Spawned:
+    """Every (argv, environment) the real executor would start. Nothing is started."""
+    seen: Spawned = []
+
+    def fake_run(
+        cmd: Sequence[str], *, env: Mapping[str, str], **_: Any
+    ) -> subprocess.CompletedProcess[str]:
+        seen.append((list(cmd), dict(env)))
+        return subprocess.CompletedProcess(list(cmd), 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return seen
+
+
+@pytest.fixture
+def account_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The process as an accounts bootstrap leaves it: ``$HOME`` is the target account's
+    home, which holds its own `dnf`, `tee` and `sudo` and names its own mise data dir."""
+    home = tmp_path / "home" / "dev"
+    for d in (home / ".local" / "bin", home / ".local" / "share" / "mise" / "shims"):
+        d.mkdir(parents=True)
+        for tool in ("dnf", "tee", "sudo"):
+            (d / tool).write_text("#!/bin/sh\n")
+            (d / tool).chmod(0o755)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("MISE_DATA_DIR", str(home / ".local" / "share" / "mise"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(home / ".local" / "share"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    monkeypatch.setenv("PATH", f"{home}/.local/bin::.:/usr/bin")
+    return home
+
+
+def _assert_system_only(env: dict[str, str], home: Path) -> None:
+    assert env["PATH"] == _SYSTEM_PATH
+    for entry in env["PATH"].split(os.pathsep):
+        assert entry and os.path.isabs(entry)  # an empty or relative entry is the cwd
+        assert not Path(entry).is_relative_to(home)
+    assert env["HOME"] == pwd.getpwuid(os.geteuid()).pw_dir != str(home)
+    assert not [k for k in env if k.startswith(("MISE_", "XDG_"))]
+    assert not [k for k, v in env.items() if str(home) in v]
+
+
+def test_root_run_command_resolves_on_the_system_path_only(
+    spawned: Spawned, account_home: Path
+) -> None:
+    ex = DemotingExecutor(RealExecutor(), "dev")
+    ex.run(["dnf", "install", "-y", "ripgrep"], sudo=True, env={"NEEDRESTART_MODE": "a"})
+    ex.run(["tee", "/etc/x"], sudo=True, stdin="x")
+    assert [argv for argv, _ in spawned] == [
+        ["dnf", "install", "-y", "ripgrep"], ["tee", "/etc/x"],
+    ]
+    for _, env in spawned:
+        _assert_system_only(env, account_home)
+    assert spawned[0][1]["NEEDRESTART_MODE"] == "a"  # the caller's own variables still arrive
+
+
+def test_root_run_command_ignores_a_caller_path_and_home(
+    spawned: Spawned, account_home: Path
+) -> None:
+    ex = DemotingExecutor(RealExecutor(), "dev")
+    ex.run(
+        ["dnf", "check-update"], sudo=True,
+        env={"PATH": f"{account_home}/.local/bin", "HOME": str(account_home)},
+    )
+    _assert_system_only(spawned[0][1], account_home)
+
+
+def test_demoted_command_finds_sudo_on_the_system_path(
+    spawned: Spawned, account_home: Path
+) -> None:
+    # `sudo` is started by root: it must not be the account's own ~/.local/bin/sudo. The
+    # account's dirs reach only the account's shell, through the wrapper's PATH.
+    DemotingExecutor(RealExecutor(), "dev").run(["mise", "install", "node"])
+    argv, env = spawned[0]
+    assert argv == [*_WRAP, "mise", "install", "node"]
+    _assert_system_only(env, account_home)
+
+
+def test_demoted_which_is_launched_from_the_system_path(
+    spawned: Spawned, account_home: Path
+) -> None:
+    assert DemotingExecutor(RealExecutor(), "dev").which("mise") is True
+    argv, env = spawned[0]
+    assert argv == [*_WRAP, *_PROBE, "mise"]
+    _assert_system_only(env, account_home)
+
+
+def test_system_scope_survives_a_no_prompt_wrapper(
+    spawned: Spawned, account_home: Path
+) -> None:
+    DemotingExecutor(NoPromptSudoExecutor(RealExecutor()), "dev").run(["tee", "/x"], sudo=True)
+    _assert_system_only(spawned[0][1], account_home)
+
+
+def test_system_scoped_which_does_not_search_the_account_home(account_home: Path) -> None:
+    (account_home / ".local" / "bin" / "only-the-account-has-this").write_text("#!/bin/sh\n")
+    (account_home / ".local" / "bin" / "only-the-account-has-this").chmod(0o755)
+    assert RealExecutor().which("only-the-account-has-this") is True
+    assert RealExecutor().system_scoped().which("only-the-account-has-this") is False
+
+
+def test_self_run_keeps_the_users_own_tool_dirs(spawned: Spawned, account_home: Path) -> None:
+    # devboost run by a user for themselves: unchanged. Their shims come first, and HOME
+    # and the XDG/mise variables are their own.
+    RealExecutor().run(["mise", "install"])
+    RealExecutor().run(["dnf", "install", "-y", "x"], sudo=True)
+    shims = str(account_home / ".local" / "share" / "mise" / "shims")
+    for _, env in spawned:
+        parts = env["PATH"].split(os.pathsep)
+        assert parts[0] == shims and str(account_home / ".local" / "bin") in parts
+        assert env["HOME"] == str(account_home)
+        assert env["XDG_DATA_HOME"] == str(account_home / ".local" / "share")
+    assert spawned[1][0] == ["sudo", "dnf", "install", "-y", "x"]
 
 
 # --- NoPromptSudoExecutor (ruling C-R18) -------------------------------------------
