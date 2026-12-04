@@ -353,6 +353,62 @@ def brain(
     )
 
 
+@app.command()
+def runner(
+    root: RootOpt = settings.root,
+    name: Annotated[str, typer.Option("--name", help="account name")] = "runner",
+    ram: Annotated[
+        str, typer.Option("--ram", help="RAM cap, e.g. 8G (default: 60% of this machine's memory)")
+    ] = "",
+    cpu: Annotated[
+        str, typer.Option("--cpu", help="CPU cap, e.g. 300% (default: all cores but one)")
+    ] = "",
+    disk: Annotated[str, typer.Option("--disk", help="disk quota, e.g. 50G (default: none)")] = "",
+    tasks: Annotated[int, typer.Option("--tasks", help="max processes (default: 4096)")] = 0,
+    ssh_key: Annotated[
+        list[str],
+        typer.Option(
+            "--ssh-key", help="authorized key (repeatable; default: your ~/.ssh/*.pub)"
+        ),
+    ] = [],  # noqa: B006
+    containers: Annotated[
+        str,
+        typer.Option(
+            "--containers",
+            help="none: no Docker access; root-daemon: member of the docker group "
+            "(root on this machine in practice)",
+        ),
+    ] = "none",
+    privilege: Annotated[
+        str, typer.Option("--privilege", help="sudo tier: none, full or nopasswd")
+    ] = "none",
+    adopt: Annotated[
+        bool,
+        typer.Option(
+            "--adopt",
+            help="take over an existing account that dev-boost does not manage; its sudo "
+            "and docker rights are set to what you ask for here",
+        ),
+    ] = False,
+    dry_run: DryOpt = False,
+    force: ForceOpt = False,
+    apply_: Annotated[bool, typer.Option("--apply/--no-apply")] = True,
+) -> None:
+    """Create or update a capped, sudo-less account that runs jobs (the `runner` profile).
+
+    Run again to change it: a flag you leave out keeps the value the account already
+    has. It never signs in to an agent CLI and never installs anything at host level.
+    """
+    from devboost.cli import runner as rn
+
+    rn.provision(
+        name=name, ram=ram, cpu=cpu, disk=disk, tasks=tasks, ssh_keys=tuple(ssh_key),
+        containers=containers, privilege=privilege, adopt=adopt, dry_run=dry_run,
+        force=force, apply=apply_, root=root,
+        module_order=lambda: _order([rn.PROFILE], root)[0],
+    )
+
+
 @app.command(name="list")
 def list_(
     profiles: ProfilesArg = [],
