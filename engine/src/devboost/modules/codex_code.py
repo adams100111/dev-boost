@@ -5,8 +5,14 @@ from __future__ import annotations
 from typing import ClassVar
 
 from devboost.core.registry import register
+from devboost.exec.primitives import remote_script
 from devboost.model import Ctx, Module
 from devboost.modules.mise import Mise, ensure_node
+
+#: The documented standalone installer. `--release VERSION` installs a named version.
+INSTALLER_URL = "https://chatgpt.com/codex/install.sh"
+#: Its documented switch to skip prompts, which it otherwise asks on /dev/tty.
+INSTALLER_ENV = {"CODEX_NON_INTERACTIVE": "1"}
 
 
 @register
@@ -24,4 +30,6 @@ class CodexCode(Module):
     def install(self, ctx: Ctx) -> None:
         ensure_node(ctx)
         # Official standalone installer → ~/.codex/packages/standalone, symlinked onto PATH.
-        ctx.ex.run(["sh", "-c", "curl -fsSL https://chatgpt.com/codex/install.sh | sh"])
+        # Downloaded over HTTPS only and then run, never piped into a shell: a failed or
+        # empty download, or a failed installer, raises.
+        remote_script.run_script(ctx, self.name, INSTALLER_URL, "sh", env=INSTALLER_ENV)

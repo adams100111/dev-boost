@@ -30,9 +30,9 @@ from devboost.model import Ctx, Module
 from devboost.modules.agent_config import AgentConfig
 from devboost.modules.claude_code import INSTALLER_URL as _CLAUDE_INSTALLER
 from devboost.modules.claude_code import ClaudeCode
+from devboost.modules.codex_code import INSTALLER_ENV as _CODEX_INSTALLER_ENV
+from devboost.modules.codex_code import INSTALLER_URL as _CODEX_INSTALLER
 from devboost.modules.codex_code import CodexCode
-
-_CODEX_INSTALLER = "https://chatgpt.com/codex/install.sh"
 
 #: The section `agent-config` lays down, replaced through the line before the next `## `.
 WORKSTATION_HEADING = "## Finishing a development branch — default workflow"
@@ -153,7 +153,7 @@ class RunnerAccountConfig(Module):
         if _installed_version(ctx, "codex") != pins["codex"]:
             remote_script.run_script(
                 ctx, self.name, _CODEX_INSTALLER, "sh", "--release", pins["codex"],
-                env={"CODEX_NON_INTERACTIVE": "1"},  # its documented switch to skip prompts
+                env=_CODEX_INSTALLER_ENV,
             )
 
         if had != settings:
