@@ -54,15 +54,28 @@ class SystemScoped(Protocol):
 
 
 def system_scoped(ex: Executor) -> Executor:
-    """*ex* confined to the system PATH, where it knows how (a recording fake does not
-    build an environment, so it is returned as it is)."""
-    return ex.system_scoped() if isinstance(ex, SystemScoped) else ex
+    """*ex* confined to the system PATH.
+
+    A recording fake (``FakeExecutor`` and its subclasses) starts nothing and builds no
+    environment, so it is returned as it is. Any other executor that cannot confine
+    itself is refused: handing it back unchanged would run root's commands on whatever
+    PATH it builds.
+    """
+    if isinstance(ex, SystemScoped):
+        return ex.system_scoped()
+    if isinstance(ex, FakeExecutor):
+        return ex
+    raise TypeError(
+        f"{type(ex).__name__} has no system_scoped(): it cannot run root's commands "
+        "confined to the system PATH"
+    )
 
 
 _HOMEBREW_DIRS = ("/opt/homebrew/bin", "/opt/homebrew/sbin")
 
-#: The only directories a system-scoped command is looked up in: root-owned on every
-#: distro dev-boost targets, all absolute, none under a home directory.
+#: The only directories a system-scoped command is looked up in. All absolute, none under
+#: a home directory. On a stock install of the Linux distros dev-boost targets only root
+#: can write them; that is the system's own guarantee and is not checked here.
 SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 #: Variables that say where per-user tools and config live. A system-scoped command does
@@ -132,7 +145,8 @@ class RealExecutor:
     ``SYSTEM_PATH`` only and gets this process's own passwd home as ``HOME``. Nothing is
     taken from ``$HOME``, which an accounts bootstrap points at the target account — whose
     directories that account can write, so a command found there would be the account's
-    program running as root.
+    program running as root. A system-scoped command given no ``cwd`` starts in ``/``,
+    not in whatever directory the process stands in.
     """
 
     def __init__(self, *, system_only: bool = False) -> None:
@@ -170,6 +184,8 @@ class RealExecutor:
     ) -> Result:
         cmd = (["sudo", *argv]) if sudo else list(argv)
         effective = self._env(env)
+        if self._system_only and cwd is None:
+            cwd = Path("/")
         try:
             if interactive:
                 # Hand the real terminal to the child. A tool that drives its own TUI or
@@ -284,21 +300,22 @@ class DemotingExecutor:
     are wrapped in ``sudo -u <user> -H`` so they run as — and create files owned by — the
     target user.
 
-    A demoted command runs through the account's own ``sh`` with the account's user-level
-    tool dirs put first on PATH. ``sudo`` looks a command up in — and hands it — sudoers'
+    A demoted command runs through the system's ``sh`` (which ``sudo`` finds on its own
+    PATH), running as the account, with the account's user-level tool dirs put first on
+    PATH. ``sudo`` looks a command up in — and hands it — sudoers'
     ``secure_path`` where one is set (the stock Fedora and Debian/Ubuntu sudoers), which
     holds no home directory, so a tool the bootstrap just installed for the account would
     otherwise be "command not found". ``which`` asks the same question the same way: it is
     true only when the account can run the command, whatever root has.
 
-    Nothing from the caller reaches the shell text: ``$HOME`` is expanded by the account's
-    shell (``sudo -H`` sets it from the passwd entry), and the command is passed as
+    Nothing from the caller reaches the shell text: ``$HOME`` is expanded by that shell,
+    as the account (``sudo -H`` sets it from the passwd entry), and the command is passed as
     separate arguments that ``exec "$@"`` hands on untouched.
 
     Everything root starts here — a root-run (``sudo=True``) command, and the ``sudo`` that
     launches a demoted one — goes through the system-scoped form of the inner executor, so
     it is looked up on ``SYSTEM_PATH`` and never in a directory the account can write. The
-    account's dirs exist only inside the account's own shell.
+    account's dirs exist only inside the shell that runs as the account.
     """
 
     #: The account's ``~/.local/bin`` and mise shims, then the PATH sudo gave.

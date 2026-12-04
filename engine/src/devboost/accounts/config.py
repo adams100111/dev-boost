@@ -17,6 +17,10 @@ from devboost.core.errors import DevbootError
 
 _SIZE_RE = re.compile(r"^\d+(\.\d+)?[KMGT]i?B?$|^\d+$")
 _CPU_RE = re.compile(r"^\d+%$")
+#: A Linux user name (useradd(8)'s rule): a lower-case letter or `_`, then lower-case
+#: letters, digits, `_` or `-`; 32 characters at most. So never an option (`-u`), a
+#: `#uid` (`sudo -u '#0'` is root), a path, or sudoers syntax.
+_USER_NAME_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 
 Privilege = Literal["none", "full", "nopasswd", "allowlist"]
 
@@ -84,6 +88,15 @@ class ManagedUser:
     disk: str | None
     ssh_authorized_keys: tuple[str, ...]
     bootstrap_profiles: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        # Checked here, once: users.toml, the flags and the form all build a ManagedUser,
+        # and the name goes on to `sudo -u`, a sudoers line and file names.
+        if not _USER_NAME_RE.fullmatch(self.name):
+            raise AccountsError(
+                f"invalid user name {self.name!r} (a lower-case letter or '_', then "
+                "lower-case letters, digits, '_' or '-'; 32 characters at most)"
+            )
 
 
 def _to_managed(name: str, row: _UserRow) -> ManagedUser:

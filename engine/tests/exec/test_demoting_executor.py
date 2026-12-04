@@ -277,3 +277,61 @@ def test_no_prompt_sudo_passes_the_failure_through() -> None:
     denied = Result(1, stderr="sudo: a password is required")
     ex = NoPromptSudoExecutor(FakeExecutor(scripts={"sudo": denied}))
     assert ex.run(["touch", "/x"], sudo=True) == denied
+
+
+# --- root's side fails closed and never starts in a directory it was not given -------
+
+
+class _NotScoped:
+    """An executor that builds a real environment but cannot confine itself."""
+
+    def run(self, argv: Sequence[str], **kw: Any) -> Result:
+        return Result(0)
+
+    def which(self, cmd: str) -> bool:
+        return True
+
+
+def test_an_executor_that_cannot_be_system_scoped_is_refused() -> None:
+    # Handing it back unchanged would run root's commands on whatever PATH it builds.
+    with pytest.raises(TypeError, match="system_scoped"):
+        DemotingExecutor(_NotScoped(), "dev")
+    with pytest.raises(TypeError, match="system_scoped"):
+        executor_module.system_scoped(_NotScoped())
+
+
+def test_a_recording_fake_is_still_accepted_as_it_is() -> None:
+    fake = AccountFakeExecutor()
+    assert executor_module.system_scoped(fake) is fake
+
+
+@pytest.fixture
+def started_in(monkeypatch: pytest.MonkeyPatch) -> list[Path | None]:
+    """The working directory of every command the real executor would start."""
+    seen: list[Path | None] = []
+
+    def fake_run(
+        cmd: Sequence[str], *, cwd: Path | None = None, **_: Any
+    ) -> subprocess.CompletedProcess[str]:
+        seen.append(cwd)
+        return subprocess.CompletedProcess(list(cmd), 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return seen
+
+
+def test_what_root_starts_runs_in_the_root_directory_unless_told(
+    started_in: list[Path | None],
+) -> None:
+    # The process may stand anywhere, the account's own directories included: a root-run
+    # command, and the sudo that launches a demoted one, start in `/` instead.
+    ex = DemotingExecutor(RealExecutor(), "dev")
+    ex.run(["dpkg", "-i", "x.deb"], sudo=True)
+    ex.run(["mise", "install"])
+    ex.run(["tee", "x"], sudo=True, cwd=Path("/srv"))
+    assert started_in == [Path("/"), Path("/"), Path("/srv")]
+
+
+def test_a_self_run_keeps_the_callers_directory(started_in: list[Path | None]) -> None:
+    RealExecutor().run(["mise", "install"])
+    assert started_in == [None]

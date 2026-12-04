@@ -68,3 +68,38 @@ def test_dump_then_load_roundtrips(tmp_path: Path) -> None:
     p = tmp_path / "u.toml"
     p.write_text(dump_users_toml({"dev": u}), encoding="utf-8")
     assert load_users(p) == {"dev": u}
+
+
+def _named(name: str) -> ManagedUser:
+    return ManagedUser(
+        name=name, enabled=True, shell="/bin/bash", lock_shell=False, linger=False,
+        privilege="none", sudo_commands=(), ram=None, cpu=None, tasks=None, disk=None,
+        ssh_authorized_keys=(), bootstrap_profiles=(),
+    )
+
+
+@pytest.mark.parametrize("name", ["dev", "_svc", "runner-b1", "a", "x" * 32])
+def test_a_linux_user_name_is_accepted(name: str) -> None:
+    assert _named(name).name == name
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "#0",  # `sudo -u '#0'` is uid 0
+        "#1000", "-u", "--help", "0day", "Dev", "a b", "a;id", "a/b", "dev\n", "", "x" * 33,
+        "root:root", "$(id)", "ALL",
+    ],
+)
+def test_a_name_that_is_not_a_linux_user_name_is_refused(name: str) -> None:
+    # The name becomes `sudo -u <name>`, a sudoers line and a file name: it is checked
+    # once, where every ManagedUser is built (users.toml, flags and the form alike).
+    with pytest.raises(AccountsError, match="user name"):
+        _named(name)
+
+
+def test_load_users_refuses_a_bad_name(tmp_path: Path) -> None:
+    p = tmp_path / "u.toml"
+    p.write_text('[users."#0"]\nram = "4G"\n', encoding="utf-8")
+    with pytest.raises(AccountsError, match="user name"):
+        load_users(p)
