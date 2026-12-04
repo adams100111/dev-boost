@@ -187,8 +187,9 @@ devboost accounts edit dev
 
 ### `accounts disable NAME`
 
-**Reversible lock.** Runs `usermod -L --expiredate 1` to prevent login, terminates active
-sessions, and flips `enabled: false` in `users.toml`. All limits and privilege config are
+**Reversible lock.** Runs `usermod -L --expiredate 1` to prevent login, ends the account's
+sessions, kills its processes and waits until none is left (the command fails if one
+survives), and flips `enabled: false` in `users.toml`. All limits and privilege config are
 retained so `enable` can restore the account exactly.
 
 ```
@@ -218,8 +219,12 @@ config (FR-014); this is an imperative action, not persisted state.
 
 ### `accounts delete NAME [--purge]`
 
-Full teardown: terminate sessions, `userdel -r`, remove the slice drop-in, sudoers drop-in,
-admin-group membership, and disk quota; drop the entry from `users.toml`.
+Full teardown, in this order: remove the sudoers drop-in and the admin-group membership,
+lock the account, end its sessions and kill its processes until none is left, `userdel -r`
+(its status is checked and the account must be gone), and only then remove the slice
+drop-in and the disk quota and drop the entry from `users.toml`. If a step fails the
+command fails: the account stays in `users.toml`, capped and without sudo, and `delete`
+can be run again.
 
 ```
 devboost accounts delete dev          # full teardown; leaves any UID-owned files outside home in place
@@ -232,7 +237,19 @@ pseudo-filesystems) and removes what it finds, guarding against UID-reuse leaks 
 ### `accounts apply [NAME]`
 
 Reconcile all managed users, or a single named user, against the current `users.toml`. Idempotent:
-safe to re-run at any time to converge drift.
+safe to re-run at any time to converge drift. A user that fails (a bad entry, a failed
+command, a failed profile install) is reported by name; the others still run, and the
+command exits non-zero.
+
+`apply` also removes a `devboost-<name>` sudoers drop-in whose `#uid` no longer belongs to
+that managed name (the account was deleted outside dev-boost and the uid may be reused),
+and says so.
+
+When `apply`, `edit` or a re-run takes a right away (an admin group, the sudo rule), the
+account's sessions and processes are ended first, and the command says so. The account
+is removed from every admin group the host has (`wheel` and `sudo`); if it is still in
+one afterwards the command fails. For `privilege = "none"`, sudo is then asked what the
+account may still run (`sudo -l -U <name>`), and anything it lists is reported.
 
 ```
 devboost accounts apply        # all users
@@ -251,7 +268,10 @@ The entire existing module catalog installs correctly for the new user with no p
 
 That in-process path **trusts the account's home**: the modules' own file reads and writes
 happen in root's process inside a directory the account owns, so it is only for an account
-whose contents you control. `accounts create --with-profile` uses it and prints a warning.
+whose contents you control. `accounts create --with-profile` on a **new** account uses it
+and prints a warning. With `--adopt` on an account that already exists, the profile is
+installed isolated (below), because that home already holds files root did not put there;
+a profile with a module that needs root then stops with that module named.
 
 An account that runs code its owner does not control (`devbrain`, a runner account) is
 bootstrapped **isolated** instead: the whole module phase runs in a child process that has
@@ -260,15 +280,22 @@ session; no terminal). Root's process keeps its own `HOME`, reads nothing from t
 home, and takes only the child's exit status; the child's output is shown cleaned and
 capped. Consequences:
 
-- It must run as root (`sudo devboost brain`).
+- The account's part runs in one root process. `devboost runner` and `devboost accounts`
+  are run as root; `devboost brain` is run as you and starts that one process with sudo.
+- The process runs in a scope of the account's systemd slice (so its caps apply and root
+  can kill everything it started), with `no_new_privs`, for at most 30 minutes
+  (`DEVBOOST_BOOTSTRAP_TIMEOUT`, in seconds). The account's home must sit under
+  directories only root controls.
+- Only environment variables declared by the modules of that plan (`env_names` on the
+  module) are passed to it.
 - A module that asks for root there fails with a message naming the module and the command:
   it is a host-level step, installed on the host first. A module's own root step goes in
   its `host_setup()` hook, which root runs before the account's process starts.
 - The account must be able to read dev-boost's own files. A source checkout in a private
   home is refused with the path named; keep it somewhere like `/opt`. The frozen binary
-  must be readable by the account too: the copy `get.sh` puts under your own home is not
-  (the error names it), so `sudo install -D -m 0755 <that path> /opt/devboost/devboost` and
-  run `sudo /opt/devboost/devboost brain`.
+  that `get.sh` puts under your own home needs no step from you: root copies it to
+  `/opt/devboost/devboost-<version>` (root-owned, mode 0755, replaced atomically, other
+  versions removed) and the account's part runs from that copy.
 - NVIDIA modules are never auto-added to an account's plan.
 
 Example: `--with-profile terminal` provisions the account and installs ~32 terminal/shell tools
@@ -282,7 +309,8 @@ into the user's home in one step.
   registry (`root`, `ubuntu`, etc.) are never modified.
 - **Owns only its artifacts:** the admin-group membership bit, the `devboost-<user>` sudoers
   drop-in, the `50-devboost.conf` slice drop-in, and the quota/subvolume. Unrelated group
-  memberships (e.g. `docker`) are not touched.
+  memberships (e.g. `docker`) are not touched by `accounts`; `devboost runner` manages
+  the `docker` group of its own accounts.
 - **No transactional rollback:** a partially-applied user stays partially applied. Re-running
   `apply` converges the remainder. This matches the engine's best-effort install semantics.
 - **Fatal on structural failures** (user creation, privilege application, slice write): the

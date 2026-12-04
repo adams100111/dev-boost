@@ -9,6 +9,9 @@ sudo devboost runner --dry-run   # print what it would make; changes nothing
 sudo devboost runner             # make it
 ```
 
+Run it as root. Without root it stops at once, before it reads or saves anything
+(`--dry-run` and `--no-apply` do not need root).
+
 dev-boost stays optional for `runners`: this is the one-command way to get the account if
 you already use dev-boost.
 
@@ -18,8 +21,10 @@ you already use dev-boost.
   admin group. Its systemd slice caps memory, CPU and the number of processes. Linger is
   on, so a job started over SSH keeps running after the connection closes.
 - **Your SSH keys** in its `~/.ssh/authorized_keys`: the keys you pass with `--ssh-key`,
-  or else your own `~/.ssh/*.pub`. With no key at all the account is still created, and
-  the command tells you that nobody can log in to it yet.
+  or else your own `~/.ssh/*.pub`. "Your own" is the user who ran `sudo`, found by uid in
+  the passwd database, not root and not `$HOME`. With no key at all the account is still
+  created, and the command tells you that nobody can log in to it yet and prints the
+  command that adds one.
 - **The `runner` profile**, installed in the account's own home. `devboost list runner`
   prints its modules. In short:
   - Claude Code and Codex. Claude Code is installed with its native installer, which
@@ -37,7 +42,36 @@ copies a login, and never installs or registers `runners`.
 
 Root's part (the account, its caps, its sudo and group rights, linger) is done first.
 Then the profile's modules are installed **as the account**: that phase runs in a
-separate process that has become the account and cannot go back to root.
+separate process that has become the account and cannot go back to root. That process:
+
+- runs in a scope of the account's own systemd slice (`user-<uid>.slice`), so the
+  account's caps hold it and everything it starts, and root kills the whole scope when
+  the phase ends, times out or is interrupted. On a host without systemd the command
+  says so: the caps do not apply there and only the process group is killed;
+- cannot gain rights through a set-uid program (`no_new_privs`);
+- gets only the environment variables the modules of its own plan declare; the `runner`
+  profile declares none;
+- has 30 minutes. Set `DEVBOOST_BOOTSTRAP_TIMEOUT` (seconds) for a slow machine.
+
+The home directory must sit under directories that only root controls; otherwise the
+command stops and names the directory. If `devboost` is the single-file binary in your
+home (where `get.sh` puts it), root first copies it to `/opt/devboost/devboost-<version>`
+(root-owned, readable by all) and the account's part runs from that copy. Copies of other
+versions are removed.
+
+## When a right is taken away
+
+Whenever a run removes the account from a group (an admin group, `docker`) or removes its
+sudo rule, root also ends the account's sessions and kills its processes, before anything
+runs as the account. A process that was started with the old right would otherwise keep
+it. The command says which rights went and that the processes were ended. This applies to
+a re-run, to `--adopt`, and to `devboost accounts edit` and `apply`.
+
+The account is removed from every admin group the machine has (`wheel` and `sudo`), and
+its groups are read again afterwards: if it is still in one, the command fails. Then,
+when the account should have no sudo, root asks sudo itself (`sudo -l -U <name>`) and
+warns with what it answers if a rule from somewhere else (another sudoers file, a group,
+LDAP) still gives the account sudo. dev-boost does not remove such a rule; you do.
 
 ## An account that already exists
 
@@ -51,10 +85,9 @@ runner: <name> already exists on this machine and is not managed by dev-boost. N
 `--adopt` takes the account over. Its sudo and docker rights become what this command
 line asks for. With the defaults that means: it is removed from the admin group
 (`wheel` or `sudo`), dev-boost's sudoers file for it is removed, and it is removed from
-the `docker` group. The command says so when it removes the account from a group. Sudo
-that another sudoers entry gives the account is not found or removed: check with
-`sudo -l -U <name>` afterwards. Do not adopt an account
-somebody uses every day.
+the `docker` group. Its running sessions and processes are ended (see "When a right is
+taken away"), and any sudo it still has from elsewhere is reported. Do not adopt an
+account somebody uses every day.
 
 Two more refusals, both before anything is changed:
 
@@ -74,6 +107,9 @@ Two things are always set to what the current command line says, flag or no flag
 `--containers root-daemon`, pass it again on every re-run, or the account leaves the
 `docker` group.
 
+SSH keys: `--ssh-key` replaces the list. Without it the keys the account already has
+stay; your own `~/.ssh/*.pub` are looked for only when it has none.
+
 A disabled account stays disabled.
 
 ## Flags
@@ -87,7 +123,8 @@ A disabled account stays disabled.
 | `--disk` | none | Disk quota, for example `50G`. Best effort: see [accounts.md](accounts.md) |
 | `--ssh-key` | your `~/.ssh/*.pub` | A public key that may log in; repeat for more |
 | `--containers` | `none` | `none` or `root-daemon`, see below |
-| `--privilege` | `none` | `none`, `full` or `nopasswd`. Anything but `none` gives the account sudo, and the command says so |
+| `--privilege` | `none` | `none`, `full`, `nopasswd` or `allowlist`. Anything but `none` gives the account sudo, and the command says so |
+| `--sudo-cmd` | none | With `--privilege allowlist`: an absolute path the account may run with sudo, without a password; repeat for more. Checked and written like `accounts create --sudo-cmd` |
 | `--adopt` | off | Take over an existing account dev-boost does not manage |
 | `--dry-run` | off | Print the account and the modules the profile installs on this OS, in order; save and change nothing |
 | `--no-apply` | off | Save the account to the registry only. Run the command again without it to create the account |
@@ -96,8 +133,8 @@ A disabled account stays disabled.
 A value that is not valid (a name, a size, a mode) stops the command before it runs
 anything.
 
-Under `sudo`, "your `~/.ssh/*.pub`" may be root's. Pass `--ssh-key "$(cat ~/.ssh/id_ed25519.pub)"`
-to be sure which key goes in.
+In a root login (no `sudo`), "your `~/.ssh/*.pub`" is root's. Pass
+`--ssh-key "$(cat /home/<you>/.ssh/id_ed25519.pub)"` to choose the key.
 
 The defaults for memory and CPU are a starting point. On a machine that also hosts
 something that matters, lower them.
@@ -132,7 +169,7 @@ The account is an ordinary managed account ([accounts.md](accounts.md)):
 sudo devboost runner --ram 8G --cpu 200%     # change caps
 sudo devboost accounts edit runner           # the same, in a form (also privilege)
 sudo devboost runner --ssh-key "ssh-ed25519 ..."  # replace the list of keys that may log in
-sudo devboost accounts disable runner        # lock it and end its sessions; reversible
+sudo devboost accounts disable runner        # lock it, end its sessions and processes; reversible
 sudo devboost accounts enable runner
 sudo devboost accounts delete runner         # remove the account, its home and its caps
 sudo devboost accounts delete runner --purge # also remove its files outside its home
@@ -140,6 +177,12 @@ sudo devboost accounts delete runner --purge # also remove its files outside its
 
 `accounts edit` and `accounts enable` re-apply the account's settings. They do not
 reinstall the profile; `devboost runner` does.
+
+`disable` leaves no process of the account running. `delete` first takes away its sudo
+rule and admin groups, then kills its processes and removes the account, and only when
+the account is really gone removes its caps and its registry entry. If a step fails
+(a process that will not die, `userdel` refusing), the command fails and says so: the
+account is still listed, still capped and has no sudo, so you can run `delete` again.
 
 ## How it differs from `devbrain`
 
@@ -152,6 +195,8 @@ reinstall the profile; `devboost runner` does.
 | Finish rule | yours | commit, push, report, never merge |
 | Default caps | fixed (`8G`, `200%`, `50G` disk) | from the machine's size, no disk quota |
 | Existing account of that name | converged | refused unless `--adopt` |
-| Profile install | commands run as the account, started one by one by root | one process that has become the account, with no way back to root |
+| Who runs the command | you (`devboost brain`); it asks for sudo | root (`sudo devboost runner`) |
 
-Both have no sudo by default, are capped, and keep running without an open login.
+Both have no sudo by default, are capped, and keep running without an open login. Both
+profiles are installed the same way: by one process that has become the account, with no
+way back to root.

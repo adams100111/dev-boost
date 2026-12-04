@@ -104,11 +104,18 @@ Once a server is up (via `server` above), pick the one that will host the brain 
 run:
 
 ```bash
-sudo devboost brain
+devboost brain
 ```
 
-It runs as root: `devbrain`'s tools are installed by a process that drops from root to
-`devbrain` and cannot come back (see [accounts.md](accounts.md), "Bootstrap").
+Run it as yourself, the admin of that server. It asks for sudo when a step needs it:
+the host tools, the account, and one root command that installs `devbrain`'s tools from
+a process that drops from root to `devbrain` and cannot come back (see
+[accounts.md](accounts.md), "Bootstrap"). Your sudo rule must allow that (the usual
+`ALL` rule does).
+
+`sudo devboost brain` also works: it starts again as you (the user who ran `sudo`), so
+the host tools and the SSH key are yours either way, never root's. Only in a root login
+with no `sudo` does everything act for root; pass `--ssh-key` there.
 
 This does two things, in order:
 1. **Installs `brain-host`** (sudo, host-level tools): `mosh`, `caddy`,
@@ -120,7 +127,8 @@ This does two things, in order:
 
 Flags (from `devboost brain --help`): `--ram` (default `8G`), `--cpu` (default
 `200%`), `--disk` (default `50G`), `--tasks` (default `4096`), `--ssh-key`
-(repeatable — falls back to your own `~/.ssh/*.pub` if omitted), `--dry-run`,
+(repeatable; replaces the list. Without it the keys `devbrain` already has stay, and
+your own `~/.ssh/*.pub` are used only when it has none), `--dry-run`,
 `--force`, `--apply/--no-apply`. It's idempotent: re-running converges rather than
 erroring if `devbrain` already exists. After it runs, it prints a reminder:
 
@@ -149,7 +157,7 @@ next-step, it never blocks the rest of the install.
 |--------|---------|--------------------|
 | `TAILSCALE_AUTHKEY` | `tailscale` (both `full` and `server`) | node isn't brought up automatically; run `sudo tailscale up --ssh` once by hand |
 | `B2_ACCOUNT_ID`, `B2_ACCOUNT_KEY`, `RESTIC_REPOSITORY`, `RESTIC_PASSWORD` | `restic-b2` (`server`) | `restic` is installed but the nightly backup timer is never wired up |
-| `DEVBOOST_HERDR_TELEGRAM_TOKEN`, `DEVBOOST_HERDR_TELEGRAM_CHAT_ID` (plain env vars, not the secrets bundle) | `herdr-plugins` (`brain-tools`, installed by `devboost brain`) | herdr's Telegram notify plugin installs but is left unconfigured (non-blocking) |
+| `DEVBOOST_HERDR_TELEGRAM_TOKEN`, `DEVBOOST_HERDR_TELEGRAM_CHAT_ID` (plain env vars, not the secrets bundle) | `herdr-plugins` (`brain-tools`, installed by `devboost brain`) | herdr's Telegram notify plugin installs but is left unconfigured (non-blocking). These two reach `devbrain`'s install because `herdr-plugins` declares them; a profile without that module (for example `runner`) never sees them |
 
 ---
 
@@ -169,10 +177,10 @@ recipe:
 - `linger = true` — herdr and `mosh-server` keep running under `devbrain` even with
   no active login, so a session survives you closing your laptop.
 - `ssh_authorized_keys` — seeded from `devboost brain --ssh-key` or your own
-  `~/.ssh/*.pub`. This is how `mosh devbrain@<brain-host>` and
+  `~/.ssh/*.pub`; a re-run without `--ssh-key` keeps the stored keys. This is how `mosh devbrain@<brain-host>` and
   `ssh devbrain@<brain-host>` authenticate — key-only, no password login.
 - `bootstrap_profiles = ["brain-tools"]` — `herdr` and `herdr-plugins` install
-  *inside `devbrain`'s home*, as `devbrain`, via a demoted (non-sudo) bootstrap —
+  *inside `devbrain`'s home*, as `devbrain`, in an isolated (non-sudo) bootstrap —
   because a `privilege=none` account can't sudo, brain tooling has to split into
   host-level sudo tools (`brain-host`: mosh, caddy, crossarch-build) versus
   user-level demoted tools (`brain-tools`: herdr).
