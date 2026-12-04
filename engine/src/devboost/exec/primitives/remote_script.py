@@ -1,8 +1,10 @@
 """Run an upstream installer script: download it into a private temp dir, then run it.
 
 Download-then-run (never `curl | sh`) makes a failed download fail loudly instead of
-piping nothing into the shell. The `mktemp -d` dir is made through the executor (0700; a
-demoting executor makes it the target user's), so nothing lands at a guessable /tmp path.
+piping nothing into the shell, and an empty one (`test -s`) is a failure too: an
+interpreter given an empty file exits 0 having installed nothing. The `mktemp -d` dir is
+made through the executor (0700; a demoting executor makes it the target user's), so
+nothing lands at a guessable /tmp path.
 """
 
 from __future__ import annotations
@@ -30,7 +32,9 @@ def run_script(
         raise InstallError(who, "mktemp -d", mk.code or 1)
     script = f"{tmp}/install.sh"
     try:
-        for argv in ([*_DOWNLOAD, script, url], [interpreter, script, *args]):
+        for argv in (
+            [*_DOWNLOAD, script, url], ["test", "-s", script], [interpreter, script, *args],
+        ):
             res = ctx.ex.run(argv, env=env)
             if not res.ok:
                 raise InstallError(who, " ".join(argv), res.code)

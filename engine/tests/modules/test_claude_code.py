@@ -24,6 +24,7 @@ DOWNLOAD = [
     "curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "-o", f"{TMP}/install.sh",
     "https://claude.ai/install.sh",
 ]
+CHECK = ["test", "-s", f"{TMP}/install.sh"]
 RUN = ["bash", f"{TMP}/install.sh"]
 
 
@@ -44,7 +45,7 @@ def test_install_runs_the_native_installer_only(warned: list[str]) -> None:
     No npm and no mise command, and no Node needed to run the result."""
     ex = FakeExecutor(scripts=dict(MKTEMP))
     ClaudeCode().install(Ctx(os=FEDORA, ex=ex))
-    assert ex.calls == [["mktemp", "-d"], DOWNLOAD, RUN, ["rm", "-rf", TMP]]
+    assert ex.calls == [["mktemp", "-d"], DOWNLOAD, CHECK, RUN, ["rm", "-rf", TMP]]
     assert warned == []
     assert ClaudeCode.requires == ()
     assert ClaudeCode.description == "Claude Code CLI (native installer)."

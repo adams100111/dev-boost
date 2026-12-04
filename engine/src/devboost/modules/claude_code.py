@@ -40,8 +40,8 @@ class ClaudeCode(Module):
         return native_bin().exists()
 
     def install(self, ctx: Ctx) -> None:
-        # Download-then-run over HTTPS only: a failed download raises before anything
-        # runs. An empty one runs nothing, and the runner's verify after install fails.
+        # Download-then-run over HTTPS only: a failed or empty download raises before
+        # anything runs.
         remote_script.run_script(ctx, self.name, INSTALLER_URL, "bash")
         self._report_other_copies(ctx)
 
