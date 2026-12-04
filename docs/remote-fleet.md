@@ -131,6 +131,14 @@ review devbrain caps for this box (ram/cpu/disk/tasks) — production headroom m
 Take that reminder seriously — the defaults are conservative but arbitrary; see
 [§3](#3-the-devbrain-sandbox) for tuning.
 
+### A runner account — any machine that runs jobs
+
+`devboost runner` makes a second kind of managed account: a capped, sudo-less account for
+jobs that `runners` sends to the machine. A brain hosts your own long-lived sessions; a
+runner account hosts jobs, so it gets pinned agent CLIs, a "never merge" finish rule, no
+host-level tools, and it refuses to take over an account that already exists. See
+[runner.md](runner.md).
+
 ### Secrets each role needs
 
 Secrets are read from an age-encrypted bundle (the same one the rest of dev-boost
