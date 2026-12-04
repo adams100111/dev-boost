@@ -7,7 +7,7 @@ from pathlib import Path
 
 from devboost.core.osinfo import OsMap
 from devboost.core.registry import register
-from devboost.exec.primitives import pkg
+from devboost.exec.primitives import pkg, tmpdir
 from devboost.model import Ctx, Module
 from devboost.modules._brew import BrewCask, BrewFormula
 from devboost.modules.macos import Homebrew
@@ -57,9 +57,12 @@ class JetbrainsToolbox(Module):
             s.install(ctx)
             return
         self._bin().parent.mkdir(parents=True, exist_ok=True)
-        ctx.ex.run(
-            ["sh", "-c",
-             "curl -fsSL 'https://data.services.jetbrains.com/products/download"
-             "?code=TBA&platform=linux' -o /tmp/jbtb.tar.gz && "
-             f"tar -xzf /tmp/jbtb.tar.gz -C {self._bin().parent} --strip-components=1"]
-        )
+        # A directory of this run's own, not a fixed name in /tmp that another user
+        # could have put there first.
+        with tmpdir.made(ctx, "jetbrains-toolbox") as tmp:
+            ctx.ex.run(
+                ["sh", "-c",
+                 "curl -fsSL 'https://data.services.jetbrains.com/products/download"
+                 f"?code=TBA&platform=linux' -o {tmp}/jbtb.tar.gz && "
+                 f"tar -xzf {tmp}/jbtb.tar.gz -C {self._bin().parent} --strip-components=1"]
+            )

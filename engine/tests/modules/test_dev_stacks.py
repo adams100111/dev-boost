@@ -179,3 +179,79 @@ def test_playwright_wires_mcp_with_chromium_browser(
         "npx", "@playwright/mcp@0.0.82", "--browser", "chromium",
     ] in ex.calls
     assert ["npm", "install", "-g", "playwright", "@playwright/mcp@0.0.82"] in ex.calls
+
+
+# --- a workstation self-run and an account bootstrap differ in two places ------------------
+
+UBUNTU = OsInfo("ubuntu", "debian", "x86_64")
+_UNREADABLE = Result(1, stdout="npm error could not determine executable to run\n")
+
+
+def test_playwright_on_a_workstation_warns_and_goes_on_when_the_dry_run_is_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from devboost.core import log
+    from devboost.modules.dev_stacks import Playwright
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    warned: list[str] = []
+    monkeypatch.setattr(log, "warn", warned.append)
+    ctx = Ctx(os=UBUNTU, ex=FakeExecutor(scripts={"npx": _UNREADABLE}))
+    Playwright().install(ctx)
+    assert any("could not work out Chromium's system packages" in w for w in warned)
+    assert Playwright().verify(ctx)  # the browsers were still installed
+    assert not [c for c in ctx.ex.calls if "apt-get" in c]  # type: ignore[attr-defined]
+
+
+def test_playwright_in_an_account_bootstrap_stays_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from devboost.core.errors import InstallError
+    from devboost.modules.dev_stacks import Playwright
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ctx = Ctx(os=UBUNTU, ex=FakeExecutor(scripts={"npx": _UNREADABLE}), account_bootstrap=True)
+    with pytest.raises(InstallError):
+        Playwright().install(ctx)
+    assert not Playwright().verify(ctx)
+
+
+def test_android_sdk_in_an_account_bootstrap_writes_the_accounts_own_rc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sdk = tmp_path / "Android" / "Sdk"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("ANDROID_HOME", str(sdk))
+    ctx = Ctx(os=FEDORA, ex=FakeExecutor(), account_bootstrap=True)
+    AndroidSdk().install(ctx)
+    AndroidSdk().install(ctx)  # twice: the lines are not repeated
+    calls = ctx.ex.calls  # type: ignore[attr-defined]
+    assert not [c for c in calls if "/etc/profile.d" in " ".join(c)]
+    assert not [c for c in calls if c[0] == "sudo" and "tee" in c]
+    rc = (tmp_path / ".bashrc").read_text(encoding="utf-8").splitlines()
+    assert rc == [
+        f'export ANDROID_HOME="{sdk}"',
+        'export PATH="$PATH:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools"',
+    ]
+
+
+def test_a_download_goes_to_a_directory_of_its_own_made_through_the_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from devboost.core.errors import InstallError
+    from devboost.modules.optional import JetbrainsToolbox
+    from devboost.modules.shell import NerdFonts
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for module in (NerdFonts(), JetbrainsToolbox()):
+        made = FakeExecutor(scripts={"mktemp": Result(0, stdout="/tmp/tmp.Xy1\n")})
+        ctx = Ctx(os=FEDORA, ex=made)
+        module.install(ctx)
+        calls = ctx.ex.calls  # type: ignore[attr-defined]
+        assert calls[0] == ["mktemp", "-d"] and calls[-2 if module.name == "nerd-fonts" else -1] \
+            == ["rm", "-rf", "/tmp/tmp.Xy1"]
+        text = " ".join(" ".join(c) for c in calls)
+        assert "/tmp/tmp.Xy1/" in text
+        assert "/tmp/jbtb.tar.gz" not in text and "/tmp/devboost-jetbrainsmono.zip" not in text
+        with pytest.raises(InstallError):  # no directory, no download to a shared name
+            module.install(Ctx(os=FEDORA, ex=FakeExecutor(scripts={"mktemp": Result(1)})))

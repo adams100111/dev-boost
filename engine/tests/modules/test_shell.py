@@ -103,10 +103,10 @@ def test_nerd_fonts_is_a_cask_on_macos() -> None:
 
 def test_nerd_fonts_download_unzip_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
-    ctx = _ctx()
+    ctx = _ctx(scripts={"mktemp": Result(0, stdout="/tmp/tmp.Xy1\n")})
     NerdFonts().install(ctx)
     cmds = [c[0] for c in ctx.ex.calls]  # type: ignore[attr-defined]
-    assert cmds == ["curl", "unzip", "fc-cache"]
+    assert cmds == ["mktemp", "curl", "unzip", "rm", "fc-cache"]
 
 
 def test_nerd_fonts_is_gui_so_it_skips_on_headless() -> None:

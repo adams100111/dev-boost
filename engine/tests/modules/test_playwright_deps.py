@@ -79,7 +79,9 @@ def _home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _install(box: _Box) -> list[list[str]]:
-    Playwright().install(Ctx(os=UBUNTU, ex=box))
+    # An account bootstrap: the answer is the account's own program's, read strictly.
+    # (A workstation self-run warns and goes on: tests/modules/test_dev_stacks.py.)
+    Playwright().install(Ctx(os=UBUNTU, ex=box, account_bootstrap=True))
     return box.calls
 
 

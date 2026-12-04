@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from devboost.core.osinfo import OsInfo
-from devboost.exec.executor import FakeExecutor
+from devboost.exec.executor import FakeExecutor, Result
 from devboost.model import Ctx
 from devboost.modules.optional import JetbrainsToolbox, Neovim
 
@@ -56,11 +56,11 @@ def test_jetbrains_toolbox_uses_tarball_on_ubuntu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
-    ctx = _ctx()
+    ctx = _ctx(scripts={"mktemp": Result(0, stdout="/tmp/tmp.Xy1\n")})
     JetbrainsToolbox().install(ctx)
     calls = ctx.ex.calls  # type: ignore[attr-defined]
     # Must use sh + curl, not any package manager
-    assert calls[0][0] == "sh"
+    assert [c[0] for c in calls] == ["mktemp", "sh", "rm"]
     assert any("jetbrains" in " ".join(c).lower() for c in calls)
 
 
@@ -68,7 +68,7 @@ def test_jetbrains_toolbox_no_dnf_or_apt_calls_on_ubuntu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
-    ctx = _ctx()
+    ctx = _ctx(scripts={"mktemp": Result(0, stdout="/tmp/tmp.Xy1\n")})
     JetbrainsToolbox().install(ctx)
     calls = ctx.ex.calls  # type: ignore[attr-defined]
     # Check executables only (first token or sudo+second) — not the path in arguments

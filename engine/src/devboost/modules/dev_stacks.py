@@ -14,7 +14,7 @@ from devboost.core.errors import InstallError
 from devboost.core.osinfo import OsMap
 from devboost.core.registry import register
 from devboost.exec import userpaths
-from devboost.exec.primitives import mise, pkg, remote_script
+from devboost.exec.primitives import config, mise, pkg, remote_script
 from devboost.exec.resources import resource_path
 from devboost.model import Ctx, Module
 from devboost.modules import _zed
@@ -263,7 +263,21 @@ class Playwright(Module):
             # Root never runs `npx`: it is a user-level program (mise's, or a managed
             # account's own), and `install-deps` without --dry-run would run it as root.
             # The unprivileged dry-run names the packages; root installs them with apt.
-            pkg.install(ctx, *_missing_chromium_debs(ctx))
+            try:
+                debs = _missing_chromium_debs(ctx)
+            except InstallError as exc:
+                # For a managed account the answer is the account's own program's and
+                # is read strictly: anything unexpected stops the step. On a
+                # workstation it is the user's own npx; an answer that cannot be read
+                # costs only the system libraries, so say so and go on, as before.
+                if ctx.account_bootstrap:
+                    raise
+                log.warn(
+                    f"playwright: could not work out Chromium's system packages ({exc}) "
+                    "— continuing without them; headed Chromium may need them"
+                )
+                debs = []
+            pkg.install(ctx, *debs)
         elif ctx.os.family == "arch":
             pkg.install(ctx, *_CHROMIUM_ARCH_LIBS)
         # macOS: Chromium bundles its own frameworks — no system libraries to add.
@@ -579,6 +593,18 @@ class AndroidSdk(Module):
         sm = str(tools / "bin" / "sdkmanager")
         ctx.ex.run(["sh", "-c", f"yes | {sm} --sdk_root={sdk} {_ANDROID_PACKAGES}"])
         # Persist ANDROID_HOME so shells pick it up after reboot.
+        if ctx.account_bootstrap:
+            # A managed account's SDK lives in its own home: the lines go in its own
+            # shell rc, written as the account. A file in /etc/profile.d would be read
+            # by every user's shell and point them into a directory the account owns.
+            rc = str(_home() / ".bashrc")
+            config.ensure_line(ctx, rc, f'export ANDROID_HOME="{sdk}"')
+            config.ensure_line(
+                ctx, rc,
+                'export PATH="$PATH:$ANDROID_HOME/cmdline-tools/latest/bin'
+                ':$ANDROID_HOME/platform-tools"',
+            )
+            return
         profile_d = Path("/etc/profile.d")
         android_sh = profile_d / "devboost-android.sh"
         content = (
