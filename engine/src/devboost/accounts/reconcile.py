@@ -180,6 +180,8 @@ def apply_user(
     (``kill_marker``), the account is held (``_hold``: marker, lock) before anything is
     taken from it, and its processes are ended. Before that kill it is locked, without
     the rights and capped, so a kill that fails leaves it that way (``_end_processes``).
+    When a step in between fails, the kill is still tried and the step's error is raised
+    afterwards; the account stays locked and marked, and the next apply does it again.
 
     *drop_groups* are groups the account must not be in (a runner without container
     access: ``docker``). A disabled account is locked first, then tightened the same
@@ -212,8 +214,16 @@ def apply_user(
 
     if kill_marker(user.name).exists():
         hold()
-    lost = _tighten(ctx, user, uid, drop_groups, check_sudo, hold)
-    um.set_slice(ctx, uid, ram=user.ram, cpu=user.cpu, tasks=user.tasks)
+    tightened = False
+    try:
+        lost = _tighten(ctx, user, uid, drop_groups, check_sudo, hold)
+        um.set_slice(ctx, uid, ram=user.ram, cpu=user.cpu, tasks=user.tasks)
+        tightened = True
+    finally:
+        if held and not tightened:
+            # Like a disable: the kill does not wait for a run in which every step
+            # works. The account stays locked and the marker stays, for the next apply.
+            _kill(ctx, user, uid)
     if held:
         _end_processes(ctx, user, uid, lost)
     if user.disk is not None:

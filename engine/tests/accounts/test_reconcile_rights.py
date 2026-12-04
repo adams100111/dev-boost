@@ -466,3 +466,42 @@ def test_a_userdel_that_fails_does_not_leave_a_marker_on_the_live_account() -> N
     marker = str(reconcile.kill_marker("dev"))
     assert _index(ex, "sudo", "tee", marker) < _index(ex, "sudo", "userdel") \
         < _index(ex, "sudo", "rm", "-f", marker)
+
+
+# --- an enabled account that is held is killed even when a later step fails ---------------
+
+
+def test_an_enabled_account_that_lost_a_right_is_killed_even_when_the_caps_fail() -> None:
+    """The group is gone from the files; the processes that hold it must not wait for a
+    run in which the caps can be set."""
+    ex = _ex(["dev docker", "dev docker", "dev"], **{"systemctl set-property": [Result(1)]})
+    with pytest.raises(AccountsError, match="resource caps"):
+        reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(), drop_groups=("docker",))
+    assert _index(ex, "sudo", "gpasswd", "-d", "dev", "docker") < _index(ex, "sudo", "pkill", "-KILL")
+    # Something failed: still locked, and the marker has the next apply do it again.
+    assert not _has(ex, "sudo", "usermod", "-U") and not _has(ex, "sudo", "usermod", "-e")
+    assert not _has(ex, "sudo", "rm", "-f", str(reconcile.kill_marker("dev")))
+    assert not _has(ex, "sudo", "--user=dev")
+
+
+@pytest.mark.parametrize(
+    ("fails", "error"),
+    [({"systemctl set-property": [Result(1)]}, "resource caps"),
+     ({"id -nG dev": [Result(1)]}, "groups")],
+)
+def test_a_pending_kill_is_done_on_every_apply_even_when_a_step_keeps_failing(
+    fails: dict[str, list[Result]], error: str
+) -> None:
+    marker = _left_marker("")  # an earlier run held the account
+    ex = _ex(["dev"], **fails)
+    with pytest.raises(AccountsError, match=error):
+        reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert _index(ex, "sudo", "usermod", "-L") < _index(ex, "sudo", "pkill", "-KILL")
+    assert not _has(ex, "sudo", "usermod", "-e") and not _has(ex, "sudo", "rm", "-f", marker)
+
+
+def test_an_enabled_account_that_is_not_held_is_not_killed_when_a_step_fails() -> None:
+    ex = _ex(["dev"], **{"systemctl set-property": [Result(1)]})
+    with pytest.raises(AccountsError, match="resource caps"):
+        reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert not _killed(ex) and not _has(ex, "sudo", "usermod", "-L")
