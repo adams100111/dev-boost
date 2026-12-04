@@ -130,7 +130,7 @@ enrollment on NVIDIA when Secure Boot is on.
 | `python` | `uv`, `python-lsp` |
 | `react-native` | `web-runtimes`, `android-sdk`, `expo` |
 | `remote` | `tailscale`, `mosh` |
-| `runner` | `claude-code`, `codex-code`, `agent-config`, `claude-skills`, `codex-skills` |
+| `runner` | `claude-code`, `codex-code`, `agent-config`, `claude-skills`, `codex-skills`, `runner-account-config` |
 | `security-cli` | `pass`, `pass-store` |
 | `server` | `tailscale`, `server-firewall`, `zram`, `restic-b2`, `tmux-persist`, `docker`, `docker-build-gc` |
 | `shell` | `starship`, `bash-config`, `zsh-config`, `zsh-plugins`, `bash`, `ghostty`, `nerd-fonts`, `dotfiles`, `claude-statusline`, `claude-notify`, `wl-clipboard` |
@@ -277,6 +277,7 @@ enrollment on NVIDIA when Secure Boot is on.
 | `ripgrep` | cli | Fast recursive search (rg). |
 | `rosetta` | base | Rosetta 2 — runs Intel-only apps and fast amd64 containers (macOS ≤ 27). |
 | `rpmfusion` | base | Enable RPM Fusion free + nonfree + AppStream metadata. |
+| `runner-account-config` | cli | Runner account: agent CLIs pinned from catalog.toml, auto-update off, and the runner finish rule. |
 | `sd` | cli |  |
 | `secrets` | base | Configure git identity + GitHub access (age bundle, gh, or prompt). |
 | `secureboot-mok` | hardware-nvidia | Enroll a MOK so the signed NVIDIA modules load under Secure Boot (Fedora-only). |

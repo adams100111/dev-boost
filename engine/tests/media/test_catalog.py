@@ -280,3 +280,68 @@ def test_herdr_pin_raises_for_missing_section(tmp_path: Path, monkeypatch) -> No
             herdr_pin()
     finally:
         herdr_pin.cache_clear()
+
+
+# ---------------------------------------------------------------------------
+# runner-agents pins (agent CLI versions for a runner account)
+# ---------------------------------------------------------------------------
+
+def _pins_from(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block: str) -> dict[str, str]:
+    from devboost.media.catalog import agent_cli_pins
+
+    p = tmp_path / "catalog.toml"
+    p.write_text(_VALID + block, encoding="utf-8")
+
+    class _FakeSettings:
+        catalog_path = p
+
+    monkeypatch.setattr("devboost.media.catalog.settings", _FakeSettings())
+    agent_cli_pins.cache_clear()
+    try:
+        return agent_cli_pins()
+    finally:
+        agent_cli_pins.cache_clear()
+
+
+def test_agent_cli_pins_reads_the_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    block = '\n[runner-agents]\nclaude-code = "2.1.259"\ncodex = "0.170.1"\n'
+    assert _pins_from(tmp_path, monkeypatch, block) == {
+        "claude-code": "2.1.259", "codex": "0.170.1",
+    }
+    # the block is not an OS entry
+    assert "runner-agents" not in load_catalog(tmp_path / "catalog.toml")
+
+
+@pytest.mark.parametrize("version", ["2.1.258", "2.0.999", "1.9.300", "2.1.90"])
+def test_catalog_refuses_claude_pin_below_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str
+) -> None:
+    """Agent workers need Claude Code 2.1.259 or newer; compared as numbers, so 2.1.90
+    is below it."""
+    block = f'\n[runner-agents]\nclaude-code = "{version}"\ncodex = "0.170.1"\n'
+    with pytest.raises(MediaError, match=r"2\.1\.259"):
+        _pins_from(tmp_path, monkeypatch, block)
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "",  # no block
+        '\n[runner-agents]\nclaude-code = "2.1.300"\n',  # codex left unpinned
+        '\n[runner-agents]\nclaude-code = "latest"\ncodex = "0.170.1"\n',
+        '\n[runner-agents]\nclaude-code = "2.1.300"\ncodex = "0.170.1; rm -rf ~"\n',
+    ],
+)
+def test_agent_cli_pins_refuses_a_missing_or_malformed_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block: str
+) -> None:
+    with pytest.raises(MediaError, match="runner-agents"):
+        _pins_from(tmp_path, monkeypatch, block)
+
+
+def test_agent_cli_pins_in_the_live_catalog() -> None:
+    from devboost.media.catalog import agent_cli_pins
+
+    pins = agent_cli_pins()
+    assert set(pins) == {"claude-code", "codex"}
+    assert tuple(int(p) for p in pins["claude-code"].split(".")) >= (2, 1, 259)

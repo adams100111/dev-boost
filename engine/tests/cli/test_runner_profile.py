@@ -50,8 +50,23 @@ def _plan(tokens: list[str], tmp_path: Path) -> list[str]:
 def test_runner_resolves_to_the_exact_lean_set(tmp_path: Path) -> None:
     assert set(_plan(["runner"], tmp_path)) == {
         "agent-config", "chezmoi", "claude-code", "claude-skills", "codex-code",
-        "codex-skills", "mise",
+        "codex-skills", "mise", "runner-account-config",
     }
+
+
+def test_runner_profile_line_is_exact() -> None:
+    assert _profiles()["runner"] == [
+        "claude-code", "codex-code", "agent-config", "claude-skills", "codex-skills",
+        "runner-account-config",
+    ]
+
+
+def test_runner_account_config_runs_after_what_it_rewrites(tmp_path: Path) -> None:
+    """It replaces a section `agent-config` lays down and re-pins what the CLI modules
+    install, so it comes after all three."""
+    order = _plan(["runner"], tmp_path)
+    for earlier in ("agent-config", "claude-code", "codex-code"):
+        assert order.index(earlier) < order.index("runner-account-config")
 
 
 def test_dotfiles_orders_before_skills_when_both_selected(tmp_path: Path) -> None:
