@@ -34,6 +34,15 @@ enabled plugins, skills (the shared `~/.agents/skills`), and MCP servers. Integr
 CLICKUP) come from your `pass` store — every workstation has it (`base`); see [pass.md](pass.md). You
 sign in to each CLI once per box.
 
+Claude Code is installed with its native installer on every OS and profile: the binary is
+`~/.local/bin/claude` and needs no Node to run. If an npm or Homebrew copy is also present,
+the install tells you how to remove it.
+
+`agent-config` applies the agent part of the dotfiles (the global `CLAUDE.md`, `rules/`,
+`AGENTS.md`, the vendored skills and their lock file) without the rest of the workstation
+dotfiles; the skills modules depend on it. Runner accounts get it through the `runner`
+profile, with the CLIs pinned: see [runner.md](runner.md).
+
 ## Pi
 
 `devboost install pi` (in `full`). dev-boost bootstraps your own
