@@ -44,6 +44,8 @@ class ClaudeMcp(Module):
         return res.stdout if res.ok else ""
 
     def verify(self, ctx: Ctx) -> bool:
+        if not ctx.ex.which("node"):  # both servers start with `npx`
+            return False
         listed = self._installed(ctx)
         return all(name in listed for name in MCP_SERVERS)
 

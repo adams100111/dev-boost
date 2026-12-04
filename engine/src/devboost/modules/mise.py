@@ -74,13 +74,14 @@ class Mise(Module):
     per_os = OsMap(macos=BrewFormula("mise"))
 
     def verify(self, ctx: Ctx) -> bool:
-        # Strategy-only, per the os-strategy contract: a module's verify must match its
-        # declared strategy. The GitHub credential command is ensured by install(), which
-        # is idempotent, so `devboost install base` / `--update` repairs a machine that
-        # predates it.
-        if (s := self.os_strategy(ctx)) is not None:
-            return s.verify(ctx)
-        return ctx.ex.which("mise")
+        s = self.os_strategy(ctx)
+        present = s.verify(ctx) if s is not None else ctx.ex.which("mise")
+        # Not done while `gh` is there and the credential command is unset: mise may have
+        # gone in before `gh` did (`install base`, then `cli`), and install() skipped the
+        # step then. A command the user chose counts as set; install() keeps it.
+        return present and not (
+            ctx.ex.which("gh") and mise.setting_get(ctx, _GH_CREDENTIAL_KEY) is None
+        )
 
     def install(self, ctx: Ctx) -> None:
         if (s := self.os_strategy(ctx)) is not None:
@@ -102,7 +103,7 @@ class Mise(Module):
 
         Idempotent, and it never overwrites a credential command the user chose: a machine
         with its own token source (a work PAT, an Enterprise host) keeps it. Skipped on
-        an account with no `gh`; a later `devboost install mise --force` adds it.
+        an account with no `gh`; once `gh` is there verify() fails and the next run adds it.
         """
         if not ctx.ex.which("gh"):
             log.info(f"mise: no gh on PATH — leaving {_GH_CREDENTIAL_KEY} unset")

@@ -78,7 +78,11 @@ class _MacBrowserMcp:
     """macOS: a dotfile cannot load a launchd job, so the module writes the agent."""
 
     def verify(self, ctx: Ctx) -> bool:
-        return _launcher().exists() and launchd.agent_current(ctx, **_agent())
+        return (
+            ctx.ex.which("node")  # the launcher runs `npx`
+            and _launcher().exists()
+            and launchd.agent_current(ctx, **_agent())
+        )
 
     def install(self, ctx: Ctx) -> None:
         _require_launcher()
@@ -106,7 +110,8 @@ class BrowserMcp(Module):
             return s.verify(ctx)
         unit = systemd._user_unit_dir() / _UNIT
         return (
-            _launcher().exists()
+            ctx.ex.which("node")  # the launcher runs `npx`
+            and _launcher().exists()
             and unit.is_file()
             and systemd.is_enabled(ctx, _UNIT, user=True)
         )

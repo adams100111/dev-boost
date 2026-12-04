@@ -70,9 +70,48 @@ def test_the_command_reads_the_host_mise_asks_about() -> None:
     assert _GH_CREDENTIAL_CMD.startswith("gh auth token ")
 
 
-def test_verify_stays_with_the_strategy() -> None:
-    """The os-strategy contract: verify must match the declared strategy, so the setting
-    is ensured by install() (idempotent) rather than reported as 'not installed'."""
+def test_verify_without_gh_asks_mise_nothing() -> None:
+    """No `gh`, nothing to apply: verify is the strategy's answer and makes no settings
+    call."""
     ex = FakeExecutor(present={"mise"})
-    Mise().verify(Ctx(os=LINUX, ex=ex))
+    assert Mise().verify(Ctx(os=LINUX, ex=ex)) is True
+    assert GET not in ex.calls
+
+
+def test_gh_arriving_after_mise_is_picked_up_by_the_next_run() -> None:
+    """`devboost install base`, then `cli`: mise went in when there was no `gh`, so the
+    credential command was skipped. Once `gh` is there verify says not done, and the
+    install it triggers writes the setting."""
+    first = FakeExecutor(scripts={"mise": Result(1)}, present={"mise"})  # no gh yet
+    Mise().install(Ctx(os=LINUX, ex=first))
+    assert _sets(first) == []
+    assert Mise().verify(Ctx(os=LINUX, ex=first)) is True
+
+    later = FakeExecutor(scripts={"mise": Result(1)}, present={"mise", "gh"})
+    assert Mise().verify(Ctx(os=LINUX, ex=later)) is False
+    Mise().install(Ctx(os=LINUX, ex=later))
+    assert _sets(later) == [["mise", "settings", "set", _GH_CREDENTIAL_KEY, _GH_CREDENTIAL_CMD]]
+
+
+@pytest.mark.parametrize("os_", [LINUX, MAC])
+def test_gh_before_mise_verifies_once_the_command_is_set(os_: OsInfo) -> None:
+    done = FakeExecutor(
+        scripts={"mise": Result(0, stdout=f"{_GH_CREDENTIAL_CMD}\n")}, present={"mise", "gh"}
+    )
+    assert Mise().verify(Ctx(os=os_, ex=done)) is True
+    unset = FakeExecutor(scripts={"mise": Result(1)}, present={"mise", "gh"})
+    assert Mise().verify(Ctx(os=os_, ex=unset)) is False
+
+
+def test_a_credential_command_the_user_chose_counts_as_applied() -> None:
+    """install() keeps it, so verify must not ask for another install forever."""
+    ex = FakeExecutor(
+        scripts={"mise": Result(0, stdout="cat /run/secrets/gh-token\n")}, present={"mise", "gh"}
+    )
+    assert Mise().verify(Ctx(os=LINUX, ex=ex)) is True
+
+
+def test_verify_without_mise_does_not_query_settings() -> None:
+    ex = FakeExecutor(present={"gh"})
+    assert Mise().verify(Ctx(os=LINUX, ex=ex)) is False
     assert GET not in ex.calls
