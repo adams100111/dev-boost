@@ -404,3 +404,28 @@ def test_create_prunes_stale_sudoers_files_and_asks_sudo_what_the_account_may_ru
     first_of_apply = next(i for i, c in enumerate(box.calls) if c[:2] == ["sudo", "usermod"])
     assert box.calls.index(find) < first_of_apply
     assert ["sudo", "sudo", "-n", "-l", "-U", "ci"] in box.calls  # not only on --adopt
+
+
+@pytest.mark.parametrize("verb", ["disable", "delete"])
+def test_root_can_disable_and_delete_under_sudo_for_a_uid_nobody_has(  # type: ignore[no-untyped-def]
+    box, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verb: str
+) -> None:
+    """The admin who ran sudo was deleted: root must still be able to hold an account
+    down or remove it. Through `main`, where that case is reported for other commands."""
+    import pwd
+
+    from devboost.cli.app import main
+    from devboost.exec.executor import Result
+
+    def nobody(uid: int) -> None:
+        raise KeyError(uid)
+
+    monkeypatch.setattr(pwd, "getpwuid", nobody)
+    monkeypatch.setattr("os.geteuid", lambda: 0)
+    monkeypatch.setenv("SUDO_UID", "4242")
+    box.seq[("getent", "passwd", "dev")] = [Result(0), Result(0), Result(2)]  # gone at last
+    monkeypatch.setattr("sys.argv", ["devboost", "accounts", verb, "dev"])
+    with pytest.raises(SystemExit) as stop:
+        main()
+    assert stop.value.code == 0
+    assert ["sudo", "usermod", "-L", "--expiredate", "1", "dev"] in box.calls

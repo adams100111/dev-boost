@@ -556,3 +556,20 @@ def test_default_keys_for_a_sudo_uid_nobody_has_are_refused_not_taken_from_root(
     assert spies.save == [] and spies.apply == []
     # Root can still act: with a key given, nobody's home is needed.
     assert cli.invoke(app, ["runner", "--ssh-key", KEY]).exit_code == 0
+
+
+def test_a_step_that_asks_who_the_run_is_for_under_a_stale_sudo_uid_is_one_line(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`runner --ssh-key K` needs nobody's home, but a step of the apply may still ask
+    who the run is for. That ends in the one line too, never in a traceback."""
+    from devboost.exec.invoker import UnknownInvoker
+
+    def asks(ctx: Ctx, user: ManagedUser, **kw: Any) -> None:
+        raise UnknownInvoker(4242)
+
+    monkeypatch.setattr("devboost.accounts.reconcile.apply_user", asks)
+    monkeypatch.setenv("SUDO_UID", "4242")
+    result = cli.invoke(app, ["runner", "--ssh-key", KEY])
+    assert result.exit_code == 1 and result.exception.__class__ is SystemExit
+    assert "4242" in result.output and "Traceback" not in result.output

@@ -75,3 +75,38 @@ def test_install_under_sudo_for_a_uid_nobody_has_stops_in_one_line(
     )
     assert result.exit_code == 1 and "4242" in result.output
     assert "Traceback" not in result.output and result.exception.__class__ is SystemExit
+
+
+def _stale_sudo_uid(monkeypatch: pytest.MonkeyPatch) -> None:
+    import pwd
+
+    def nobody(uid: int) -> None:
+        raise KeyError(uid)
+
+    monkeypatch.setattr(pwd, "getpwuid", nobody)
+    monkeypatch.setattr("os.geteuid", lambda: 0)
+    monkeypatch.setenv("SUDO_UID", "4242")
+
+
+@pytest.mark.parametrize("command", ["doctor", "verify", "diff"])
+def test_any_command_under_sudo_for_a_uid_nobody_has_ends_in_one_line(
+    command: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """verify, doctor, diff and update ask a module who the run is for (docker,
+    code-server, voxtype, orca). That question is answered once, where the CLI starts."""
+    from devboost.cli import app as cli
+    from devboost.exec import invoker
+
+    def asks(*args: object, **kwargs: object) -> None:
+        invoker.sudo_invoker()  # what run_user_name and host.admin_home do first
+
+    _stale_sudo_uid(monkeypatch)
+    for where, step in ((cli, "run_checks"), (cli, "_order"), (cli.lc, "diff_drift")):
+        monkeypatch.setattr(where, step, asks)
+    monkeypatch.setattr("sys.argv", ["devboost", command])
+    with pytest.raises(SystemExit) as stop:
+        cli.main()
+    assert stop.value.code == 1
+    said = capsys.readouterr().err
+    assert "4242" in said and "Traceback" not in said
+    assert len(said.strip().splitlines()) == 1

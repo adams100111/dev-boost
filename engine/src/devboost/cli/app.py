@@ -729,7 +729,13 @@ app.add_typer(_docker_cmd.app, name="docker")
 
 
 def main() -> None:
-    app()
+    try:
+        app()
+    except invoker.UnknownInvoker as exc:
+        # Any command that asks who the run is for (a module's verify, the admin's
+        # home) with nobody behind SUDO_UID: one line, wherever it was asked.
+        log.error(str(exc))
+        raise SystemExit(1) from exc
 
 
 if __name__ == "__main__":
