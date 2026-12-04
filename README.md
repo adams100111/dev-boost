@@ -99,10 +99,10 @@ enrollment on NVIDIA when Secure Boot is on.
 | `apps` | `obsidian`, `bruno`, `bitwarden`, `flameshot`, `localsend`, `vlc`, `gearlever`, `obsidian-sync` |
 | `base` | `xcode-clt`, `homebrew`, `rosetta`, `secrets`, `ssh-setup`, `rpmfusion`, `dnf-tune`, `fedora-third-party`, `flatpak`, `coreutils`, `git`, `curl`, `wget`, `unzip`, `jq`, `htop`, `ripgrep`, `fd`, `fzf`, `tmux`, `build-tools`, `mise`, `chezmoi`, `chezmoi-repo`, `docker`, `docker-build-gc`, `pass`, `pass-store` |
 | `brain-host` | `mosh`, `caddy`, `crossarch-build`, `code-server`, `browser-view` |
-| `brain-tools` | `herdr`, `herdr-plugins` |
-| `claude` | `claude-code`, `claude-plugins`, `claude-skills`, `claude-mcp` |
-| `cli` | `eza`, `bat`, `btop`, `zoxide`, `atuin`, `direnv`, `delta`, `lazygit`, `lazydocker`, `dust`, `duf`, `sd`, `yq`, `gh`, `tealdeer`, `tpm`, `tmux-persist`, `herdr`, `mosh`, `fastfetch`, `claude-code`, `herdr-plugins`, `glow` |
-| `codex` | `codex-code`, `codex-config`, `codex-plugins`, `codex-mcp`, `codex-skills` |
+| `brain-tools` | `herdr`, `herdr-plugins`, `worktrunk`, `worktrunk-agents` |
+| `claude` | `dotfiles`, `claude-code`, `claude-plugins`, `claude-skills`, `claude-mcp` |
+| `cli` | `eza`, `bat`, `btop`, `zoxide`, `atuin`, `direnv`, `delta`, `lazygit`, `lazydocker`, `dust`, `duf`, `sd`, `yq`, `gh`, `tealdeer`, `tpm`, `tmux-persist`, `herdr`, `mosh`, `fastfetch`, `claude-code`, `herdr-plugins`, `glow`, `worktrunk`, `worktrunk-agents` |
+| `codex` | `dotfiles`, `codex-code`, `codex-config`, `codex-plugins`, `codex-mcp`, `codex-skills` |
 | `data` | `data-services` |
 | `dev-hygiene` | `aspire-gc` |
 | `devops` | `devops-tools`, `devops-lsp` |
@@ -130,6 +130,7 @@ enrollment on NVIDIA when Secure Boot is on.
 | `python` | `uv`, `python-lsp` |
 | `react-native` | `web-runtimes`, `android-sdk`, `expo` |
 | `remote` | `tailscale`, `mosh` |
+| `runner` | `claude-code`, `codex-code`, `agent-config`, `claude-skills`, `codex-skills`, `runner-account-config` |
 | `security-cli` | `pass`, `pass-store` |
 | `server` | `tailscale`, `server-firewall`, `zram`, `restic-b2`, `tmux-persist`, `docker`, `docker-build-gc` |
 | `shell` | `starship`, `bash-config`, `zsh-config`, `zsh-plugins`, `bash`, `ghostty`, `nerd-fonts`, `dotfiles`, `claude-statusline`, `claude-notify`, `wl-clipboard` |
@@ -141,6 +142,7 @@ enrollment on NVIDIA when Secure Boot is on.
 | Module | Category | Description |
 |---|---|---|
 | `aerospace` | macos-desktop | AeroSpace — i3-like tiling window manager (MIT); config via dotfiles. |
+| `agent-config` | shell | Apply the agent subset of the dotfiles: rules, skills and the skill lock file. |
 | `agent-sudo` | server | Passwordless sudo for your user — so agents/automation never hang on a prompt. |
 | `alt-tab` | macos-desktop | AltTab — Windows-style window switcher with previews (GPL-3.0). |
 | `android-emulator` | react-native | Android emulator + a Pixel AVD (API 35; arm64-v8a on Apple Silicon). |
@@ -163,7 +165,7 @@ enrollment on NVIDIA when Secure Boot is on.
 | `caddy` | brain-host | Caddy — locally-trusted reverse proxy (tls internal) for brain dev UIs. |
 | `chezmoi` | base | Install the chezmoi dotfiles manager. |
 | `chezmoi-repo` | base | Clone + apply the managed dotfiles repo via the credential store. |
-| `claude-code` | cli | Claude Code CLI (npm; node via mise). |
+| `claude-code` | cli | Claude Code CLI (native installer). |
 | `claude-mcp` | cli | Register user-global MCP servers (google-docs, fathom). |
 | `claude-notify` | shell | Notify on Claude task-done / needs-input: macOS notification + ntfy (phone). |
 | `claude-plugins` | cli | Register Claude marketplaces + install enabled plugins; resolve CLICKUP token. |
@@ -275,6 +277,7 @@ enrollment on NVIDIA when Secure Boot is on.
 | `ripgrep` | cli | Fast recursive search (rg). |
 | `rosetta` | base | Rosetta 2 — runs Intel-only apps and fast amd64 containers (macOS ≤ 27). |
 | `rpmfusion` | base | Enable RPM Fusion free + nonfree + AppStream metadata. |
+| `runner-account-config` | cli | Runner account: agent CLIs pinned from catalog.toml, auto-update off, and the runner finish rule. |
 | `sd` | cli |  |
 | `secrets` | base | Configure git identity + GitHub access (age bundle, gh, or prompt). |
 | `secureboot-mok` | hardware-nvidia | Enroll a MOK so the signed NVIDIA modules load under Secure Boot (Fedora-only). |
@@ -308,6 +311,8 @@ enrollment on NVIDIA when Secure Boot is on.
 | `wezterm` | shell | GPU terminal + multiplexer (nightly) — opt-in, deprecated: Ghostty is the default and herdr the multiplexer. |
 | `wget` | base |  |
 | `wl-clipboard` | shell | Wayland clipboard CLI (wl-copy/wl-paste). |
+| `worktrunk` | cli | worktrunk (wt) — git worktrees for parallel agents (pinned binary). |
+| `worktrunk-agents` | cli | worktrunk plugins for Claude Code and Codex (wt-managed agent worktrees). |
 | `xcode` | ios | Xcode (pinned in catalog.toml) via xcodes; license accepted, first launch run. |
 | `xcode-clt` | base | Xcode Command Line Tools (clang, make, git) — installed without a dialog. |
 | `xcodes` | ios | xcodes — install and switch Xcode versions (MIT). |

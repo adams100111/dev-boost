@@ -5,7 +5,9 @@ from pathlib import Path
 
 import pytest
 
+from devboost.core.graph import toposort
 from devboost.core.osinfo import OsInfo
+from devboost.core.registry import load
 from devboost.core.settings import settings
 from devboost.model import Ctx
 from devboost.modules.codex_skills import CodexSkills
@@ -45,3 +47,10 @@ def test_install_skips_present_codex_skill(_home: Path) -> None:
     ex = SkillsCli(present={"npx"})
     CodexSkills().install(Ctx(FEDORA, ex))
     assert not any("@caveman" in " ".join(c) for c in ex.calls)
+
+
+def test_codex_skills_alone_does_not_pull_the_shell_chain() -> None:
+    order = toposort(["codex-skills"], load())
+    assert not {"dotfiles", "starship", "atuin", "zoxide", "direnv"} & set(order)
+    assert {"agent-config", "codex-code", "mise"} <= set(order)
+    assert order.index("agent-config") < order.index("codex-skills")

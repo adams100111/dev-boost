@@ -8,8 +8,10 @@ from typing import ClassVar
 
 from devboost.core.registry import register
 from devboost.model import Ctx, Module
+from devboost.modules.agent_config import AgentConfig
 from devboost.modules.claude_skills import _lock_entries, hydrate_skills, skill_present
 from devboost.modules.codex_code import CodexCode
+from devboost.modules.mise import Mise
 from devboost.modules.shell import Dotfiles
 
 
@@ -22,7 +24,8 @@ class CodexSkills(Module):
     name = "codex-skills"
     category = "cli"
     description = "Ensure ~/.agents/skills (Codex USER skills, shared with ~/.claude) is populated."
-    requires = (CodexCode, Dotfiles)
+    requires = (CodexCode, AgentConfig, Mise)  # as claude-skills
+    after = (Dotfiles,)
     profiles = ("codex",)
     portable: ClassVar[bool] = True  # `npx skills add`
 
@@ -32,7 +35,8 @@ class CodexSkills(Module):
         return skill_present(_home() / ".agents" / "skills", name)
 
     def verify(self, ctx: Ctx) -> bool:
-        return all(self._present(name) for _, name in _lock_entries(_home()))
+        entries = _lock_entries(_home())
+        return bool(entries) and all(self._present(name) for _, name in entries)
 
     def install(self, ctx: Ctx) -> None:
         hydrate_skills(ctx, self.name, _home() / ".agents" / "skills")

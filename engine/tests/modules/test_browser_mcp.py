@@ -50,20 +50,22 @@ def test_runs_the_dotfiles_launcher_as_a_keep_alive_agent(tmp_path: Path) -> Non
         "BROWSER_MCP_LOG": log,  # the launcher caps it (final review M7)
     }
     assert data["StandardOutPath"] == log and data["StandardErrorPath"] == log
-    assert BrowserMcp().verify(ctx) is True
+    assert BrowserMcp().verify(Ctx(os=MAC, ex=FakeExecutor(present={"node"}))) is True
 
 
 def test_verify_notices_a_drifted_or_unloaded_agent(tmp_path: Path) -> None:
     """M4-D7: verify compares the whole plist (agent_current), not just its presence."""
     _launcher(tmp_path)
     BrowserMcp().install(Ctx(os=MAC, ex=FakeExecutor()))
-    unloaded = Ctx(os=MAC, ex=RuleExecutor(rules=[(("launchctl", "print"), Result(113))]))
+    unloaded = Ctx(os=MAC, ex=RuleExecutor(
+        present={"node"}, rules=[(("launchctl", "print"), Result(113))]
+    ))
     assert BrowserMcp().verify(unloaded) is False
     plist = _plist_path(tmp_path)
     data = plistlib.loads(plist.read_bytes())
     data["ThrottleInterval"] = 10
     plist.write_bytes(plistlib.dumps(data))
-    assert BrowserMcp().verify(Ctx(os=MAC, ex=FakeExecutor())) is False
+    assert BrowserMcp().verify(Ctx(os=MAC, ex=FakeExecutor(present={"node"}))) is False
 
 
 def test_missing_launcher_points_at_the_dotfiles() -> None:
@@ -76,7 +78,7 @@ def test_metadata() -> None:
     assert BrowserMcp.families == ()  # macOS LaunchAgent and the Linux systemd unit
     assert BrowserMcp.profiles == ()  # opt-in: `devboost install browser-mcp` (C-M4-SEC2)
     assert BrowserMcp.gui is True
-    assert [c.name for c in BrowserMcp.requires] == ["dotfiles"]
+    assert [c.name for c in BrowserMcp.requires] == ["dotfiles", "mise"]  # npx
 
 
 def test_no_profile_installs_it() -> None:
@@ -130,8 +132,10 @@ def test_linux_install_enables_the_dotfiles_unit(tmp_path: Path) -> None:
 def test_linux_verify_is_the_enabled_unit(tmp_path: Path) -> None:
     _launcher(tmp_path)
     _unit(tmp_path)
-    assert BrowserMcp().verify(Ctx(os=FEDORA, ex=FakeExecutor())) is True
-    off = Ctx(os=FEDORA, ex=RuleExecutor(rules=[(("is-enabled",), Result(1))]))
+    assert BrowserMcp().verify(Ctx(os=FEDORA, ex=FakeExecutor(present={"node"}))) is True
+    off = Ctx(
+        os=FEDORA, ex=RuleExecutor(present={"node"}, rules=[(("is-enabled",), Result(1))])
+    )
     assert BrowserMcp().verify(off) is False
 
 
@@ -148,3 +152,28 @@ def test_the_dotfiles_no_longer_enable_the_unit() -> None:
     assert not (wants.exists() and list(wants.glob("*browser-mcp*")))
     unit = REPO / "dotfiles" / "dot_config" / "systemd" / "user" / "browser-mcp.service"
     assert unit.is_file()  # the unit itself still ships, inert until the module enables it
+
+
+@pytest.mark.parametrize("os_", [FEDORA, MAC])
+def test_mcp_modules_ensure_node(tmp_path: Path, os_: OsInfo) -> None:
+    """The launcher runs `npx`: the module makes sure Node is there for it, on both OSes."""
+    _launcher(tmp_path)
+    _unit(tmp_path)
+    node = ["mise", "use", "-g", "node@lts"]
+    ctx = Ctx(os=os_, ex=FakeExecutor())  # no node
+    BrowserMcp().install(ctx)
+    assert node in ctx.ex.calls  # type: ignore[attr-defined]
+    have = Ctx(os=os_, ex=FakeExecutor(present={"node"}))
+    BrowserMcp().install(have)
+    assert node not in have.ex.calls  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("os_", [FEDORA, MAC])
+def test_verify_false_without_node(tmp_path: Path, os_: OsInfo) -> None:
+    """Everything else in place and no Node: the launcher cannot run `npx`, so verify
+    fails and the next run installs Node."""
+    _launcher(tmp_path)
+    _unit(tmp_path)
+    BrowserMcp().install(Ctx(os=os_, ex=FakeExecutor(present={"node"})))
+    assert BrowserMcp().verify(Ctx(os=os_, ex=FakeExecutor(present={"node"}))) is True
+    assert BrowserMcp().verify(Ctx(os=os_, ex=FakeExecutor())) is False

@@ -12,6 +12,7 @@ from devboost.exec.primitives import mise
 from devboost.exec.resources import resource_path, tsv_rows
 from devboost.model import Ctx, Module
 from devboost.modules import _zed
+from devboost.modules.mise import ensure_node
 
 
 @dataclass(frozen=True)
@@ -84,6 +85,8 @@ class LspModule(Module):
     def install(self, ctx: Ctx) -> None:
         seed_base_config()
         servers = read_servers(self.servers_file)
+        if any(spec.startswith("npm:") for _, _, spec in servers):
+            ensure_node(ctx)  # mise's npm backend needs a Node to install with
         for _, _, spec in servers:
             mise.use_global(ctx, spec)
         merge_lsp(servers)
