@@ -10,11 +10,11 @@ from devboost.core import log
 from devboost.core.osinfo import OsInfo
 from devboost.exec.executor import Result
 from devboost.model import Ctx
-from tests.scripted import Sequenced
+from tests.scripted import PS_QUIET, Sequenced
 
 FEDORA = OsInfo("fedora", "fedora", "x86_64")
 UID = Result(0, stdout="1005\n")
-QUIET: dict[tuple[str, ...], list[Result]] = {("pgrep",): [Result(1)]}
+QUIET: dict[tuple[str, ...], list[Result]] = {("pgrep",): [Result(1)], ("ps",): [PS_QUIET]}
 
 
 def _user(**over: object) -> ManagedUser:

@@ -7,7 +7,7 @@ from devboost.accounts.config import AccountsError, ManagedUser
 from devboost.core.osinfo import OsInfo
 from devboost.exec.executor import FakeExecutor, Result
 from devboost.model import Ctx
-from tests.scripted import Sequenced
+from tests.scripted import PS_QUIET, Sequenced
 
 FEDORA = OsInfo("fedora", "fedora", "x86_64")
 ARCH = OsInfo(distro="arch", family="arch", arch="x86_64")
@@ -58,7 +58,7 @@ def test_apply_user_nopasswd_writes_sudoers() -> None:
 
 def test_apply_user_disabled_locks_instead_of_creating() -> None:
     ctx = _ctx(scripts={
-        "getent": Result(0), "id": Result(0, stdout="1005\n"), "pgrep": Result(1),
+        "getent": Result(0), "id": Result(0, stdout="1005\n"), "pgrep": Result(1), "ps": PS_QUIET,
     })
     reconcile.apply_user(ctx, _user(enabled=False))
     calls = ctx.ex.calls  # type: ignore[attr-defined]
@@ -69,7 +69,7 @@ def test_delete_user_tears_down_and_removes() -> None:
     ex = Sequenced(
         scripts={
             "id": Result(0, stdout="1005\n"), "findmnt": Result(0, stdout="ext4\n"),
-            "pgrep": Result(1),
+            "pgrep": Result(1), "ps": PS_QUIET,
         },
         seq={("getent", "passwd", "dev"): [Result(0), Result(2)]},  # there, then gone
     )

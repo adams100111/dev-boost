@@ -5,7 +5,6 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-
 #: Where devboost starts itself again: a directory only root can write, whatever
 #: directory the caller happened to be in.
 SAFE_CWD = Path("/")

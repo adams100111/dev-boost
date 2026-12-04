@@ -96,13 +96,13 @@ def box(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-unt
     from devboost.core.osinfo import OsInfo
     from devboost.exec.executor import Result
     from devboost.model import Ctx
-    from tests.scripted import Sequenced
+    from tests.scripted import PS_QUIET, Sequenced
 
     users = tmp_path / "users.toml"
     users.write_text(_MIXED, encoding="utf-8")
     monkeypatch.setenv("DEVBOOST_USERS_PATH", str(users))
     ex = Sequenced(scripts={
-        "id": Result(0, stdout="1005\n"), "grep": Result(1), "pgrep": Result(1),
+        "id": Result(0, stdout="1005\n"), "grep": Result(1), "pgrep": Result(1), "ps": PS_QUIET,
     })
     ctx = Ctx(os=OsInfo("fedora", "fedora", "x86_64"), ex=ex)
     monkeypatch.setattr("devboost.cli.accounts._ctx", lambda: ctx)

@@ -10,7 +10,7 @@ from devboost.core.osinfo import OsInfo
 from devboost.exec.executor import FakeExecutor, Result
 from devboost.exec.primitives import usermgmt as um
 from devboost.model import Ctx
-from tests.scripted import Sequenced
+from tests.scripted import PS_QUIET, Sequenced
 
 FEDORA = OsInfo("fedora", "fedora", "x86_64")
 GONE, YES = Result(1), Result(0)
@@ -80,9 +80,29 @@ def test_an_answer_that_cannot_be_read_is_not_taken_for_no_rights() -> None:
 # --- processes (items 1, 3) --------------------------------------------------------------
 
 
+def _ps(*rows: str) -> Result:
+    return Result(0, stdout="".join(f"{row}\n" for row in ("1 0 0 0::/init.scope", *rows)))
+
+
+def _quiet(**seq: list[Result]) -> Sequenced:
+    """An account with no process: pgrep finds none and ps lists only init."""
+    answers: dict[tuple[str, ...], list[Result]] = {("pgrep",): [GONE], ("ps",): [PS_QUIET]}
+    answers.update({tuple(k.split()): v for k, v in seq.items()})
+    return Sequenced(seq=answers)
+
+
+def _end(ex: FakeExecutor, **kw: object) -> None:
+    um.end_processes(_ctx(ex), "dev", 1005, sleep=lambda s: None, **kw)  # type: ignore[arg-type]
+
+
+def _ticking() -> dict[str, object]:
+    ticks = iter(range(1000))
+    return {"timeout": 3, "clock": lambda: float(next(ticks))}
+
+
 def test_processes_are_killed_by_uid_until_none_is_left() -> None:
-    ex = Sequenced(seq={("pgrep", "-u", "1005"): [YES, YES, GONE], ("pgrep", "-U", "1005"): [GONE]})
-    um.end_processes(_ctx(ex), "dev", 1005, sleep=lambda s: None)
+    ex = _quiet(**{"pgrep -u 1005": [YES, YES, GONE]})
+    _end(ex)
     assert ex.calls[0] == ["sudo", "loginctl", "terminate-user", "dev"]
     kills = [c for c in ex.calls if c[:3] == ["sudo", "pkill", "-KILL"]]
     assert ["sudo", "pkill", "-KILL", "-u", "1005"] in kills
@@ -91,19 +111,87 @@ def test_processes_are_killed_by_uid_until_none_is_left() -> None:
 
 
 def test_a_process_that_survives_the_deadline_is_an_error() -> None:
-    ticks = iter(range(1000))
     with pytest.raises(AccountsError, match="still has processes"):
-        um.end_processes(
-            _ctx(FakeExecutor()), "dev", 1005, timeout=3, sleep=lambda s: None,
-            clock=lambda: float(next(ticks)),
-        )
+        _end(_quiet(pgrep=[YES]), **_ticking())
 
 
 def test_a_process_listing_that_fails_is_an_error() -> None:
     with pytest.raises(AccountsError, match="list"):
-        um.end_processes(
-            _ctx(FakeExecutor(scripts={"pgrep": Result(3)})), "dev", 1005, sleep=lambda s: None
-        )
+        _end(_quiet(pgrep=[Result(3)]))
+
+
+def test_the_listing_is_roots_own_so_a_hidden_proc_cannot_say_none() -> None:
+    """With hidepid on /proc an unprivileged pgrep sees only its own processes."""
+    ex = _quiet()
+    _end(ex)
+    assert ["sudo", "pgrep", "-u", "1005"] in ex.calls and ["pgrep", "-u", "1005"] not in ex.calls
+    assert ["sudo", "ps", "-e", "-o", "pid=", "-o", "euid=", "-o", "ruid=", "-o", "cgroup="] \
+        in ex.calls
+
+
+def test_the_accounts_whole_slice_is_killed_every_round() -> None:
+    ex = _quiet(**{"pgrep -u 1005": [YES, GONE]})
+    _end(ex)
+    slice_kill = ["sudo", "systemctl", "kill", "--signal=SIGKILL", "user-1005.slice"]
+    assert ex.calls.count(slice_kill) == 2
+
+
+SUBUID = Result(0, stdout="other:200000:65536\ndev:100000:65536\n1005:300000:10\n")
+
+
+def test_a_process_under_a_subordinate_uid_is_the_accounts_and_is_killed() -> None:
+    """A rootless container runs under uids of the account's /etc/subuid range."""
+    ex = _quiet(
+        **{"cat /etc/subuid": [SUBUID]},
+        ps=[_ps("811 100123 100123 0::/system.slice/x.service", "812 0 300009 -"), PS_QUIET],
+    )
+    _end(ex)
+    assert ["sudo", "cat", "/etc/subuid"] in ex.calls
+    for sub in ("100123", "300009"):
+        assert ["sudo", "pkill", "-KILL", "-u", sub] in ex.calls
+        assert ["sudo", "pkill", "-KILL", "-U", sub] in ex.calls
+    assert len([c for c in ex.calls if c[:2] == ["sudo", "ps"]]) == 2  # asked again
+
+
+def test_another_accounts_subordinate_uids_are_left_alone() -> None:
+    ex = _quiet(**{"cat /etc/subuid": [SUBUID]}, ps=[_ps("900 200001 200001 -", "901 165536 0 -")])
+    _end(ex)
+    assert not [c for c in ex.calls if c[:3] == ["sudo", "pkill", "-KILL"] and c[-1] != "1005"]
+
+
+def test_a_subordinate_process_that_survives_is_an_error() -> None:
+    ex = _quiet(**{"cat /etc/subuid": [SUBUID]}, ps=[_ps("811 100123 100123 -")])
+    with pytest.raises(AccountsError, match="subordinate"):
+        _end(ex, **_ticking())
+
+
+def test_a_root_process_left_in_the_accounts_slice_is_not_taken_for_quiet() -> None:
+    """What the account started through sudo before the right was removed runs as root,
+    in the account's session."""
+    in_slice = "77 0 0 0::/user.slice/user-1005.slice/session-3.scope"
+    ex = _quiet(ps=[_ps(in_slice)], systemctl=[Result(1)])
+    with pytest.raises(AccountsError, match=r"user-1005\.slice.*systemctl kill exit 1"):
+        _end(ex, **_ticking())
+    _end(_quiet(ps=[_ps(in_slice), PS_QUIET]))  # gone on the second look
+    _end(_quiet(ps=[_ps("78 0 0 0::/user.slice/user-10050.slice/session-9.scope")]))
+
+
+@pytest.mark.parametrize("ps", [Result(1), Result(0, stdout=""), Result(0, stdout="x y z\n")])
+def test_a_process_table_that_cannot_be_read_is_an_error(ps: Result) -> None:
+    with pytest.raises(AccountsError, match="process table"):
+        _end(_quiet(ps=[ps]))
+
+
+def test_no_subuid_file_means_no_subordinate_uids() -> None:
+    ex = _quiet(**{"cat /etc/subuid": [Result(1)], "test -e /etc/subuid": [Result(1)]})
+    _end(ex)
+
+
+@pytest.mark.parametrize("cat", [Result(1), Result(0, stdout="dev:100000\n"),
+                                 Result(0, stdout="1005:x:5\n")])
+def test_a_subuid_file_that_cannot_be_read_is_an_error(cat: Result) -> None:
+    with pytest.raises(AccountsError, match="/etc/subuid"):
+        _end(_quiet(**{"cat /etc/subuid": [cat]}))
 
 
 # --- delete (item 3) ---------------------------------------------------------------------

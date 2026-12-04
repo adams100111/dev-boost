@@ -140,16 +140,21 @@ _END_TIMEOUT = 30.0
 #: pgrep(1) selects by effective (``-u``) and by real (``-U``) user id; a set-user-ID
 #: program the account started has only the real one. Both are asked and both are killed.
 _BY_UID = ("-u", "-U")
+_SUBUID = "/etc/subuid"
 
 
 def has_processes(ctx: Ctx, uid: int) -> bool:
     """Does any process run with *uid* as its effective or real user id?
 
+    Asked by root, on the system PATH: on a /proc mounted with ``hidepid`` a user sees
+    only its own processes, and an unprivileged pgrep would answer "none".
+
     pgrep(1), EXIT STATUS: "0 One or more processes matched the criteria ... 1 No
     processes matched". Any other status is an error here, never "none".
     """
+    root = system_scoped(ctx.ex)
     for by in _BY_UID:
-        res = ctx.ex.run(["pgrep", by, str(uid)])
+        res = root.run(["pgrep", by, str(uid)], sudo=True)
         if res.code == 0:
             return True
         if res.code != 1:
@@ -157,6 +162,62 @@ def has_processes(ctx: Ctx, uid: int) -> bool:
                 f"could not list the processes of uid {uid} (pgrep exit {res.code})"
             )
     return False
+
+
+def subuid_ranges(ctx: Ctx, user: str, uid: int) -> list[range]:
+    """The subordinate uids of the account: what its rootless containers run under.
+
+    subuid(5) (its wording as remembered, not fetched): each line of /etc/subuid has
+    three fields delimited by colons, "login name or UID", "numerical subordinate user
+    ID", "numerical subordinate user ID count". An account can have several lines, by
+    name or by uid. Read by root. No file means no range; a file or a line of the
+    account that cannot be read raises, it is never taken for "no range".
+    """
+    root = system_scoped(ctx.ex)
+    res = root.run(["cat", _SUBUID], sudo=True)
+    if not res.ok:
+        if root.run(["test", "-e", _SUBUID], sudo=True).ok:
+            raise AccountsError(f"could not read {_SUBUID} (cat exit {res.code})")
+        return []
+    ranges: list[range] = []
+    for line in res.stdout.splitlines():
+        fields = line.strip().split(":")
+        if fields[0] not in (user, str(uid)):
+            continue
+        if len(fields) != 3 or not (fields[1].isdigit() and fields[2].isdigit()):
+            raise AccountsError(f"could not read the line of {user!r} in {_SUBUID}")
+        ranges.append(range(int(fields[1]), int(fields[1]) + int(fields[2])))
+    return ranges
+
+
+def _others_of(ctx: Ctx, uid: int, ranges: list[range]) -> tuple[set[int], int]:
+    """What the account still runs under an id that is not its own: the subordinate
+    uids in use, and the number of processes in its slice under any other uid.
+
+    One listing by root. ps(1): "-e Select all processes"; "-o format User-defined
+    format ... If all column headers are empty (ps -o pid= -o comm=) then the header
+    line will not be output ... Use multiple -o options when in doubt"; ``euid``,
+    ``ruid`` and ``cgroup`` are standard format specifiers. A listing that fails, is
+    empty (ps lists at least itself) or has a line that cannot be read raises.
+    """
+    res = system_scoped(ctx.ex).run(
+        ["ps", "-e", "-o", "pid=", "-o", "euid=", "-o", "ruid=", "-o", "cgroup="], sudo=True
+    )
+    lines = [line.split(None, 3) for line in res.stdout.splitlines() if line.strip()]
+    if not res.ok or not lines or any(
+        len(f) < 3 or not (f[1].isdigit() and f[2].isdigit()) for f in lines
+    ):
+        raise AccountsError(f"could not read the process table (ps exit {res.code})")
+    subs: set[int] = set()
+    in_slice = 0
+    for fields in lines:
+        ids = {int(fields[1]), int(fields[2])}
+        mine = {i for i in ids if any(i in r for r in ranges)}
+        subs |= mine
+        cgroup = fields[3] if len(fields) == 4 else ""
+        if not mine and uid not in ids and f"user-{uid}.slice" in cgroup.split("/"):
+            in_slice += 1
+    return subs, in_slice
 
 
 def end_processes(
@@ -171,24 +232,58 @@ def end_processes(
     """End every session and process of *user*, and prove that none is left.
 
     ``loginctl terminate-user`` first (logind stops the sessions and the user manager);
-    its result is not relied on. Then SIGKILL by numeric uid, again and again, because a
-    process that forks between the listing and the signal survives one round, and
-    because processes outside the user slice (started through cron, ``at`` or a
-    container) are not logind's. Raises ``AccountsError`` when a process is still there
-    after *timeout* seconds: the caller must not go on as if the account were quiet.
+    its result is not relied on. Then, again and again, because a process that forks
+    between the listing and the signal survives one round:
+
+    - SIGKILL to the account's slice. systemctl(1), ``--kill-whom=``: "select whether
+      to kill only the main process, the control process, all processes in the unit's
+      control group or all processes of the unit ... If omitted, defaults to all". The
+      slice's control group holds the account's sessions and its user manager, whatever
+      uid a process there runs as: a root shell the account started through sudo before
+      the right was removed is in its session. A slice with no session is not loaded
+      and the command fails; that only matters when something is found there below.
+    - SIGKILL by numeric uid, effective and real: processes outside the slice (started
+      through cron, ``at`` or a container) are not logind's.
+    - SIGKILL by each subordinate uid in use (``subuid_ranges``), by uid like the rest:
+      a pid from a listing may belong to another process by the time it is signalled.
+
+    The proof is root's own listing: no process with the uid (``has_processes``), none
+    under a subordinate uid and none of any other uid in the slice (``_others_of``).
+    Raises ``AccountsError`` when something is still there after *timeout* seconds: the
+    caller must not go on as if the account were quiet.
     """
     timeout = _END_TIMEOUT if timeout is None else timeout
     sleep, clock = sleep or time.sleep, clock or time.monotonic
-    ctx.ex.run(["loginctl", "terminate-user", user], sudo=True)
+    root = system_scoped(ctx.ex)
+    root.run(["loginctl", "terminate-user", user], sudo=True)
+    ranges = subuid_ranges(ctx, user, uid)
     deadline = clock() + timeout
     while True:
+        slice_kill = root.run(
+            ["systemctl", "kill", "--signal=SIGKILL", f"user-{uid}.slice"], sudo=True
+        )
         for by in _BY_UID:
-            ctx.ex.run(["pkill", "-KILL", by, str(uid)], sudo=True)
-        if not has_processes(ctx, uid):
+            root.run(["pkill", "-KILL", by, str(uid)], sudo=True)
+        subs, in_slice = _others_of(ctx, uid, ranges)
+        for sub in sorted(subs):
+            for by in _BY_UID:
+                root.run(["pkill", "-KILL", by, str(sub)], sudo=True)
+        own = has_processes(ctx, uid)
+        if not (own or subs or in_slice):
             return
         if clock() >= deadline:
+            left = [
+                *(["under its own uid"] if own else []),
+                *([f"under {len(subs)} of its subordinate uids"] if subs else []),
+                *(
+                    [f"{in_slice} of other users in user-{uid}.slice "
+                     f"(systemctl kill exit {slice_kill.code})"]
+                    if in_slice else []
+                ),
+            ]
             raise AccountsError(
-                f"{user} (uid {uid}) still has processes after {timeout:.0f}s of SIGKILL"
+                f"{user} (uid {uid}) still has processes after {timeout:.0f}s of SIGKILL: "
+                + ", ".join(left)
             )
         sleep(0.2)
 

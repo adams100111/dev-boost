@@ -8,6 +8,9 @@ from pathlib import Path
 
 from devboost.exec.executor import FakeExecutor, Result
 
+#: What root's `ps -e` prints on a machine where the account under test runs nothing.
+PS_QUIET = Result(0, stdout="    1     0     0 0::/init.scope\n")
+
 
 @dataclass
 class Scripted(FakeExecutor):
