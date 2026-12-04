@@ -9,6 +9,7 @@ from typing import Literal
 from devboost.core import log
 from devboost.core.errors import NeedsUser, PresentUnmanaged
 from devboost.core.plan import PlannedModule
+from devboost.exec.executor import ModuleScoped
 from devboost.exec.primitives import tcc
 from devboost.model import Ctx, Module
 
@@ -32,6 +33,9 @@ def module_ctx(ctx: Ctx, name: str, forced: Collection[str] | None) -> Ctx:
     plan). ``devboost install --force ripgrep`` forces ripgrep, not the dependencies the
     plan added for it (xcode-clt, homebrew): reinstalling those was never asked for.
     """
+    if isinstance(ctx.ex, ModuleScoped):
+        # An executor that reports per module (the isolated account's) learns the name.
+        ctx = replace(ctx, ex=ctx.ex.for_module(name))
     if not ctx.force or forced is None or name in forced:
         return ctx
     return replace(ctx, force=False)

@@ -37,6 +37,22 @@ class InstallError(DevbootError):
         super().__init__(f"module {module!r}: command {shown!r} failed (exit {code})")
 
 
+class HostStepRequired(InstallError):
+    """A module asked for root inside an isolated account bootstrap, where there is none.
+
+    The process has become the account for good, so the command is not run at all."""
+
+    def __init__(self, module: str, command: str) -> None:
+        super().__init__(module, command, 1)
+        shown = printable(command, limit=_MAX_COMMAND, one_line=True)
+        self.args = (
+            f"module {module!r}: command {shown!r} needs root, and an isolated account "
+            "bootstrap runs as the account with no way back to root. It is a host-level "
+            f"step: an admin installs it on the host first (`sudo devboost install {module}`), "
+            "then re-runs the bootstrap",
+        )
+
+
 class UnsupportedOS(DevbootError):
     """No install path exists for the detected OS."""
 
