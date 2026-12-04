@@ -112,16 +112,21 @@ def _root(ctx: Ctx, *argv: str) -> None:
 
 
 def _hold(ctx: Ctx, user: ManagedUser) -> None:
-    """Write the marker, then lock the account: the start of every sequence that ends
-    its processes.
+    """Write the marker, then lock an enabled account: the start of the sequence that
+    ends its processes.
 
     The marker is there before the first right is removed and goes only when the whole
     sequence is over (``_release``). A run that fails or is interrupted anywhere in
     between leaves it, and the next apply or enable does the sequence again, whatever
-    that one removes.
+    that one removes. A marker that cannot be written stops the run with nothing
+    changed.
     """
-    _root(ctx, "touch", str(kill_marker(user.name)))
+    _mark(ctx, user)
     um.lock(ctx, user.name)
+
+
+def _mark(ctx: Ctx, user: ManagedUser) -> None:
+    _root(ctx, "touch", str(kill_marker(user.name)))
 
 
 def _release(ctx: Ctx, user: ManagedUser) -> None:
@@ -129,7 +134,7 @@ def _release(ctx: Ctx, user: ManagedUser) -> None:
 
 
 def _kill(ctx: Ctx, user: ManagedUser, uid: int) -> None:
-    """End what the account runs; the caller holds it (``_hold``)."""
+    """End what the account runs; the caller has locked it and written the marker."""
     try:
         um.end_processes(ctx, user.name, uid)
     except AccountsError as exc:
@@ -226,9 +231,11 @@ def disable_user(
 ) -> None:
     """Lock the account and leave none of its processes running.
 
-    Held first (``_hold``), so nothing new can log in while the rest is ended. Linger
-    is turned off: a lingering user's manager is started again at boot, with the
-    account's own units. ``enable`` re-applies the account, which turns linger back on.
+    Locked first, before anything that can fail, so nothing new can log in while the
+    rest is ended; then the marker (``_mark``), so a disable that does not finish is
+    finished by the next apply or enable. Linger is turned off: a lingering user's
+    manager is started again at boot, with the account's own units. ``enable``
+    re-applies the account, which turns linger back on.
 
     *tighten* (``apply_user``: the rights and the caps) runs on the locked account,
     before the kill, so a kill that fails leaves it without them. The kill is tried even
@@ -236,7 +243,8 @@ def disable_user(
     """
     if not um.exists(ctx, user.name):
         return
-    _hold(ctx, user)
+    um.lock(ctx, user.name)
+    _mark(ctx, user)
     um.disable_linger(ctx, user.name)
     uid = um.uid_of(ctx, user.name)
     try:
@@ -291,7 +299,14 @@ def delete_user(ctx: Ctx, user: ManagedUser, *, purge: bool = False) -> None:
         um.end_processes(ctx, user.name, uid)
         if not ctx.ex.run(["tee", marker], sudo=True, stdin=f"{uid}\n").ok:
             raise AccountsError(f"could not write {marker}; {user.name} was not removed")
-        um.delete(ctx, user.name)
+        try:
+            um.delete(ctx, user.name)
+        except AccountsError:
+            # The uid is there for the clean-up only, and its processes are ended: on
+            # an account that still exists the marker would have the next apply unlock
+            # what this delete locked.
+            ctx.ex.run(["rm", "-f", marker], sudo=True)
+            raise
     else:
         left = _left_uid(user.name)
         if left is not None and ctx.ex.run(["getent", "passwd", str(left)]).ok:

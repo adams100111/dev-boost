@@ -354,8 +354,8 @@ def test_a_disabled_account_has_lost_its_rights_and_is_capped_before_a_kill_that
         reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(enabled=False))
     marker = str(reconcile.kill_marker("dev"))
     order = [
-        _index(ex, "sudo", "touch", marker),
         _index(ex, "sudo", "usermod", "-L"),
+        _index(ex, "sudo", "touch", marker),
         _index(ex, "sudo", "gpasswd", "-d", "dev", "wheel"),
         _index(ex, "sudo", "systemctl", "set-property", "user-1005.slice"),
         _index(ex, "sudo", "pkill", "-KILL"),
@@ -440,3 +440,29 @@ def test_a_marker_without_a_uid_is_only_removed() -> None:
     ex = _ex(["dev"], **GONE)
     reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
     assert not _has(ex, *REVERT) and _has(ex, "sudo", "rm", "-f", marker)
+
+
+def test_a_disabled_account_is_locked_even_when_the_marker_cannot_be_written() -> None:
+    ex = _ex(["dev"], touch=[Result(1)])
+    with pytest.raises(AccountsError, match="touch"):
+        reconcile.disable_user(Ctx(os=FEDORA, ex=ex), _user(enabled=False))
+    assert _has(ex, "sudo", "usermod", "-L", "--expiredate", "1", "dev")
+
+
+def test_an_enabled_account_keeps_its_rights_when_the_marker_cannot_be_written() -> None:
+    """No marker, no removal: nothing would make the next apply end its processes."""
+    ex = _ex(["dev wheel", "dev"], touch=[Result(1)])
+    with pytest.raises(AccountsError, match="touch"):
+        reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert not _has(ex, "sudo", "gpasswd")
+
+
+def test_a_userdel_that_fails_does_not_leave_a_marker_on_the_live_account() -> None:
+    """The uid is in the marker for the clean-up only. Left on an account that still
+    exists, it would make the next apply unlock what a delete had locked."""
+    ex = _ex(["dev"], userdel=[Result(8)])
+    with pytest.raises(AccountsError, match="userdel"):
+        reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
+    marker = str(reconcile.kill_marker("dev"))
+    assert _index(ex, "sudo", "tee", marker) < _index(ex, "sudo", "userdel") \
+        < _index(ex, "sudo", "rm", "-f", marker)
