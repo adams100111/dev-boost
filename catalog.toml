@@ -125,3 +125,10 @@ sha256 = "275df56b1e9463d8c8888d208bcfae4ed2ab4cb5aa0177dbfc6044d4b8d3ae78"
 [runner-agents]
 claude-code = "2.1.332"
 codex = "0.174.0"
+
+# The Determinate Systems Nix installer `devboost runner` runs on a machine with no Nix.
+# Read 2026-12-05: the latest release of github.com/DeterminateSystems/nix-installer is
+# v3.24.5, and https://install.determinate.systems/nix redirects (307) to
+# /nix/tag/v3.24.5. The script fetched is https://install.determinate.systems/nix/tag/v<version>.
+[nix-installer]
+version = "3.24.5"

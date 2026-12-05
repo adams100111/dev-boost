@@ -345,3 +345,54 @@ def test_agent_cli_pins_in_the_live_catalog() -> None:
     pins = agent_cli_pins()
     assert set(pins) == {"claude-code", "codex"}
     assert tuple(int(p) for p in pins["claude-code"].split(".")) >= (2, 1, 259)
+
+
+# ---------------------------------------------------------------------------
+# nix-installer pin (the Determinate Systems installer `devboost runner` runs as root)
+# ---------------------------------------------------------------------------
+
+def _nix_pin_from(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block: str) -> str:
+    from devboost.media.catalog import nix_installer_pin
+
+    p = tmp_path / "catalog.toml"
+    p.write_text(_VALID + block, encoding="utf-8")
+
+    class _FakeSettings:
+        catalog_path = p
+
+    monkeypatch.setattr("devboost.media.catalog.settings", _FakeSettings())
+    nix_installer_pin.cache_clear()
+    try:
+        return nix_installer_pin()
+    finally:
+        nix_installer_pin.cache_clear()
+
+
+def test_nix_installer_pin_reads_the_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    block = '\n[nix-installer]\nversion = "3.24.5"\n'
+    assert _nix_pin_from(tmp_path, monkeypatch, block) == "3.24.5"
+    # the block is not an OS entry
+    assert "nix-installer" not in load_catalog(tmp_path / "catalog.toml")
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "",  # no block
+        '\n[nix-installer]\nversion = "latest"\n',
+        '\n[nix-installer]\nversion = "v3.24.5"\n',
+        '\n[nix-installer]\nversion = "3.24.5/../x"\n',  # it goes into a URL root runs
+        '\n[nix-installer]\nversion = "3.24.5"\nurl = "https://example.invalid/nix"\n',
+    ],
+)
+def test_nix_installer_pin_refuses_a_missing_or_malformed_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block: str
+) -> None:
+    with pytest.raises(MediaError, match="nix-installer"):
+        _nix_pin_from(tmp_path, monkeypatch, block)
+
+
+def test_nix_installer_pin_in_the_live_catalog() -> None:
+    from devboost.media.catalog import nix_installer_pin
+
+    assert re.fullmatch(r"\d+\.\d+\.\d+", nix_installer_pin())
