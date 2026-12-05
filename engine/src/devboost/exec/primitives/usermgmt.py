@@ -238,7 +238,9 @@ def _no_password(entry: tuple[str, str] | None) -> bool:
     """Does the entry say the account has no password: a field with something in it
     and no hash (`!`, `!!`, `*`, `!*`: what a key-only account has)? ``lock`` and
     ``unlock`` leave such a field exactly as it is. False for an entry that was not
-    read, and for an empty field, which is handled as it always was."""
+    read, and for an empty field: ``lock`` gives that one the password lock, and
+    ``unlock`` then finds the mark alone there and leaves it (an empty password is not
+    put back)."""
     return entry is not None and entry[0] != "" and entry[0].lstrip("!") in ("", "*")
 
 

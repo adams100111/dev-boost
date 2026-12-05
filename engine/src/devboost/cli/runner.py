@@ -856,6 +856,12 @@ def provision(
             uid = um.uid_of(ctx, name)
             dropin = "" if name in stale else um.read_sudoers(ctx, name)
         admin = um.admin_group(ctx) if looked and tier in ("full", "nopasswd") else ""
+        # The lock of a disable that this run opens, and what the record of it keeps. A
+        # row that stays disabled keeps its record, and nothing of it is opened.
+        reopen = ""
+        enabled = stored is None or stored.enabled
+        if looked and enabled and reconcile.disabled_note(name).exists():
+            reopen = reconcile.reopen_line(ctx, name, read=as_root)
     except AccountsError as exc:
         log.error(f"runner: {log.printable(str(exc), one_line=True)}. Nothing was changed.")
         raise typer.Exit(1) from None
@@ -910,9 +916,7 @@ def provision(
         more, notes = _would_change(
             stored, user, held, pending=reconcile.kill_marker(name).exists(),
             dropin=dropin, uid=uid, admin=admin, widen=widen, looked=looked,
-            join=join and looked,
-            reopen=reconcile.reopen_line(ctx, user, read=as_root)
-            if reconcile.disabled_note(name).exists() else "",
+            join=join and looked, reopen=reopen,
         )
         changed += more
     if applying:

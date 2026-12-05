@@ -2232,3 +2232,30 @@ def test_the_dry_run_says_what_opening_the_lock_of_a_disable_does(
     assert cli.invoke(app, ["runner"]).exit_code == 0
     said = f"runner: runner changes: {line}"
     assert spies.order.index(said) < spies.order.index("apply")
+
+
+@pytest.mark.parametrize("flags", [["--dry-run"], []])
+def test_a_lock_state_that_cannot_be_read_stops_a_run_that_would_open_a_disables_lock(
+    spies: Spies, flags: list[str]
+) -> None:
+    """What the owner locked cannot be told from the record alone: nothing is changed."""
+    _seed(spies, _runner())
+    spies.ex.scripts["getent"] = Result(2)
+    note = reconcile.disabled_note("runner")
+    note.touch()
+    spies.files[str(note)] = "kept - -\n"
+    result = cli.invoke(app, ["runner", *flags])
+    assert result.exit_code == 1 and "could not read the account's lock state" in result.output
+    assert not spies.apply and not spies.save
+
+
+def test_a_disabled_row_is_still_applied_when_its_lock_state_cannot_be_read(
+    spies: Spies,
+) -> None:
+    """Its record stays while it is disabled, and nothing of it is opened: the apply,
+    which locks the account all the same, is not held up by a read it has no use for."""
+    _seed(spies, replace(_runner(), enabled=False))
+    spies.ex.scripts["getent"] = Result(2)
+    reconcile.disabled_note("runner").touch()
+    cli.invoke(app, ["runner"])
+    assert [user.enabled for user in spies.apply] == [False]

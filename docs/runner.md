@@ -344,7 +344,8 @@ disable took is opened; this ends its sessions and jobs`. When you had locked th
 account yourself before the disable, the line adds that your own lock is kept and the
 account stays locked.
 If the account's lock state cannot be read when a sequence starts, the run stops with
-nothing changed. If a process survives for 30
+nothing changed, also when a marker or a `disabled-<name>` record is there: what it
+says is not put back without knowing what you changed since. If a process survives for 30
 seconds the command fails: the account stays locked, capped and without the rights, it
 stays in `users.toml`, and a marker next to `users.toml` (`kill-pending-<name>`, root's)
 makes the next `devboost runner` or `devboost accounts apply` kill again, even when that
