@@ -161,11 +161,16 @@ def _run(acct: Account, work: Any, **kw: Any) -> int:
     return iso.run_as_account(acct, work, env=iso.account_env(acct, {}), **kw)
 
 
-def test_without_a_scope_what_the_work_left_running_is_killed_after_the_reap(
+@pytest.mark.skipif(
+    not hasattr(os, "waitid"),
+    reason="without os.waitid the exit is learned by reaping, and no group is killed after",
+)
+def test_without_a_scope_what_the_work_left_running_is_killed_before_the_reap(
     acct: Account, tmp_path: Path
 ) -> None:
     """No systemd, so no scope: a helper the work started and did not wait for (blocked
-    on a FIFO, or made to fork) is in the child's process group, and goes with it."""
+    on a FIFO, or made to fork) is in the child's process group, and goes with it,
+    while the exited child still holds the group's id (``iso._reap``)."""
     import subprocess
     import time
 
