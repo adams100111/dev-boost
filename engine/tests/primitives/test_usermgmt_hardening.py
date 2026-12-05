@@ -132,6 +132,7 @@ def _as_root(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
 
     real = iso.run_as_account
     monkeypatch.setattr("os.geteuid", lambda: 0)
+    monkeypatch.setattr(iso, "slice_scope", lambda ex, acct, **kw: None)  # has its own tests
     monkeypatch.setattr(
         iso, "lookup", lambda name: iso.Account(name, 1001, 1001, str(home), "/bin/sh")
     )
@@ -151,6 +152,38 @@ def test_root_writes_the_keys_through_a_child_of_its_own_without_sudo(
     assert written.stat().st_mode & 0o777 == 0o600
     assert (tmp_path / ".ssh").stat().st_mode & 0o777 == 0o700
     assert ex.calls == []  # no sudo, and nothing else of root's
+
+
+def test_roots_key_write_runs_in_a_scope_of_the_accounts_slice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The shell and the helpers run as the account: they are held by its caps, and
+    whatever is left of them is killed with the scope. Each write has a name of its own."""
+    from devboost.accounts import isolated as iso
+
+    _as_root(monkeypatch, tmp_path)
+    asked: list[tuple[str, str]] = []
+    given: list[Any] = []
+
+    def scope(ex: Any, acct: iso.Account, *, unit_prefix: str) -> Any:
+        asked.append((type(ex).__name__, unit_prefix))
+        return None
+
+    real = iso.run_as_account
+
+    def spy(acct: iso.Account, work: Any, **kw: Any) -> int:
+        given.append(kw["scope"])  # the keyword is passed, whatever the host gives
+        return real(acct, work, **kw)
+
+    monkeypatch.setattr(iso, "slice_scope", scope)
+    monkeypatch.setattr(iso, "run_as_account", spy)
+    for _ in range(2):
+        um.set_authorized_keys(Ctx(os=FEDORA, ex=_NoSudo()), "dev", ("ssh-ed25519 AAAA one",))
+    assert [who for who, _ in asked] == ["RootExecutor", "RootExecutor"]
+    first, second = (prefix for _, prefix in asked)
+    assert first.startswith("devboost-keys-") and second.startswith("devboost-keys-")
+    assert first != second
+    assert given == [None, None]
 
 
 def test_roots_key_write_replaces_a_link_and_never_follows_it(

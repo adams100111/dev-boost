@@ -161,6 +161,34 @@ def _run(acct: Account, work: Any, **kw: Any) -> int:
     return iso.run_as_account(acct, work, env=iso.account_env(acct, {}), **kw)
 
 
+def test_without_a_scope_what_the_work_left_running_is_killed_after_the_reap(
+    acct: Account, tmp_path: Path
+) -> None:
+    """No systemd, so no scope: a helper the work started and did not wait for (blocked
+    on a FIFO, or made to fork) is in the child's process group, and goes with it."""
+    import subprocess
+    import time
+
+    left = tmp_path / "left.pid"
+
+    def work() -> int:
+        helper = subprocess.Popen(["sleep", "600"])  # noqa: S603, S607
+        left.write_text(str(helper.pid))
+        return 0
+
+    assert _run(acct, work) == 0
+    pid = int(left.read_text())
+    for _ in range(50):  # init reaps it; until then it is still a pid
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        os.kill(pid, 9)
+        pytest.fail("the helper outlived the work")
+
+
 def test_nothing_unwinds_out_of_the_fork_branch(
     acct: Account, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

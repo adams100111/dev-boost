@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import os
 import re
 import subprocess
@@ -14,6 +15,7 @@ from devboost.core import log
 from devboost.exec.executor import (
     DemotingExecutor,
     FakeExecutor,
+    RootExecutor,
     account_name_problem,
     system_scoped,
     system_sh,
@@ -129,7 +131,7 @@ def set_authorized_keys(ctx: Ctx, user: str, keys: tuple[str, ...]) -> None:
     """
     data = "".join(f"{key}\n" for key in keys)
     if _drops_itself(ctx):
-        code, said = _write_keys_dropped(user, data)
+        code, said = _write_keys_dropped(ctx, user, data)
     else:
         res = DemotingExecutor(ctx.ex, user).run_script(
             _WRITE_KEYS, stdin=data, timeout=_KEYS_TIMEOUT
@@ -158,14 +160,24 @@ def _drops_itself(ctx: Ctx) -> bool:
     return not (elsewhere and system_scoped(ctx.ex).which("sudo"))
 
 
-def _write_keys_dropped(user: str, data: str) -> tuple[int, str]:
+#: Numbers the key writes of this process: each one's scope has a name of its own (an
+#: earlier one's may not be gone yet, and systemd starts no second unit under its name).
+_KEY_WRITES = itertools.count(1)
+
+
+def _write_keys_dropped(ctx: Ctx, user: str, data: str) -> tuple[int, str]:
     """Run ``_WRITE_KEYS`` in a child that has become *user* for good
     (``isolated.run_as_account``); (its exit status, what it printed).
 
-    The same drop as the account's bootstrap and its git key: the kernel holds the
-    write to the account's rights, and no program of another package stands between
-    root and the account. No scope: the script starts the system's own tools only, so
-    nothing of the account's runs in it, and the time limit kills its process group.
+    The same drop and the same scope as the account's bootstrap and its git key: the
+    kernel holds the write to the account's rights, no program of another package
+    stands between root and the account, and the shell and its helpers run in a scope
+    of ``user-<uid>.slice``. They run as the account, so a process the account left
+    running may be able to attach to them (ptrace) and make them start others: in the
+    scope those are held by the account's caps, and all of them are killed with it when
+    the write is over. On a host without systemd the child's process group is killed
+    instead (``run_as_account``), which also ends a helper left blocked on a FIFO when
+    the time limit fired.
     """
     acct = iso.lookup(user)
     argv = system_sh(_WRITE_KEYS)
@@ -183,6 +195,9 @@ def _write_keys_dropped(user: str, data: str) -> tuple[int, str]:
     code = iso.run_as_account(
         acct, write, env=iso.account_env(acct, os.environ),
         timeout=_KEYS_TIMEOUT + 10, relay=said.append,
+        scope=iso.slice_scope(
+            RootExecutor(ctx.ex), acct, unit_prefix=f"devboost-keys-{next(_KEY_WRITES)}"
+        ),
     )
     return code, " ".join(said) or ("timed out" if code == 124 else "")
 

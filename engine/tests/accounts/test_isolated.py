@@ -3,6 +3,7 @@ fork with a drop that changes no privilege. No test needs root or creates a user
 
 from __future__ import annotations
 
+import contextlib
 import os
 import pwd
 import signal
@@ -347,7 +348,8 @@ def test_a_daemon_holding_the_pipe_does_not_keep_the_parent_waiting(
         assert _run(acct, work)[0] == 0
         assert time.monotonic() - started < 20
     finally:
-        os.kill(int(pidfile.read_text()), signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError):  # its group is killed after the reap
+            os.kill(int(pidfile.read_text()), signal.SIGKILL)
 
 
 def test_a_child_killed_by_a_signal_is_reported_as_one(acct: Account) -> None:
