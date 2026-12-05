@@ -231,6 +231,7 @@ def test_status_text_is_not_trusted_as_a_state(machine: Path) -> None:
     ex = Scripted(answers={(cli, "status", "--json"): _status("Running\x1b[2J")})
     step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex))
     assert step.state == "needed" and "\x1b" not in step.detail
+    assert ex.calls == [[cli, "status", "--json"]]
 
 
 # ── absent: installed, then signed in where that is possible ─────────────────
@@ -248,6 +249,19 @@ def test_absent_with_a_key_installs_and_joins_through_the_modules_key_file(
     assert not any("tskey-abc" in arg for c in ex.calls for arg in c)
     assert not Path(up[4].removeprefix("--auth-key=file:")).parent.exists()
     assert not ex.interactives[5]
+
+
+def test_a_second_run_after_an_install_changes_nothing(
+    machine: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _has_key(monkeypatch)
+    first = Scripted(answers={**MKTEMP, **_answers("tailscale", "Running")})
+    assert tailscale.ensure(Ctx(os=UBUNTU, ex=first)).state == "installed"
+    cli = _put(machine, "/usr/bin/tailscale")  # what the package put on the machine
+    _put(machine, "/usr/sbin/tailscaled")
+    ex = Scripted(answers=_answers(cli, "Running"))
+    assert tailscale.ensure(Ctx(os=UBUNTU, ex=ex)).state == "ready"
+    assert ex.calls == [[cli, "status", "--json"], [cli, "debug", "prefs"]]
 
 
 def test_the_install_script_runs_with_the_needrestart_hook_suspended() -> None:
