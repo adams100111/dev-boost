@@ -399,6 +399,7 @@ class SliceScope:
         ex: Executor,
         acct: Account,
         *,
+        unit_prefix: str = "devboost-bootstrap",
         cgroup_of: Callable[[int], str] = _cgroup_of,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -406,7 +407,7 @@ class SliceScope:
         self._cgroup_of = cgroup_of
         self._sleep = sleep
         self.slice = f"user-{acct.uid}.slice"
-        self.unit = f"devboost-bootstrap-{acct.uid}-{os.getpid()}.scope"
+        self.unit = f"{unit_prefix}-{acct.uid}-{os.getpid()}.scope"
 
     def adopt(self, pid: int) -> None:
         """Move *pid* into the scope, or raise ``AccountsError``: a bootstrap that
@@ -438,16 +439,20 @@ class SliceScope:
         self._ex.run(["systemctl", "kill", "--signal=SIGKILL", self.unit], sudo=True)
 
 
-def slice_scope(ex: Executor, acct: Account) -> SliceScope | None:
+def slice_scope(
+    ex: Executor, acct: Account, *, unit_prefix: str = "devboost-bootstrap"
+) -> SliceScope | None:
     """The scope for *acct*'s bootstrap; None, with a warning, on a host without systemd
-    (no slice exists there: caps do not apply and only the process group is killed)."""
+    (no slice exists there: caps do not apply and only the process group is killed).
+    *unit_prefix* starts the unit's name, for a caller whose scope must not share the
+    bootstrap's name."""
     if not _SYSTEMD_RUNNING.is_dir():
         log.warn(
             f"{acct.name}: this host does not run systemd — the bootstrap is not held "
             "by the account's caps, and only its process group is killed when it ends"
         )
         return None
-    return SliceScope(ex, acct)
+    return SliceScope(ex, acct, unit_prefix=unit_prefix)
 
 
 @contextlib.contextmanager

@@ -4,23 +4,32 @@ The account gets a key of its own on the machine and the owner adds the public h
 where the account should read from (for example a read-only deploy key per project). No
 credential is copied.
 
-The account is hostile after its first job, so root never opens a path in its home. A
-child that has dropped to the account (``accounts/isolated.run_as_account``, the same
-drop, scope and timeout as the bootstrap) makes the key when there is none and sends the
-public file back. The relay cleans what a child prints before root sees it (a control
-character becomes ``?``), which would hide exactly the bytes to refuse, so the child sends
-the file as one line of hex and root checks the bytes themselves (``parse``) before any
-of them is returned. What does not pass is never echoed.
+The account is hostile after its first job, so root never opens a path in its home and
+never tells the owner to run anything as the account. A child that has dropped to the
+account (``accounts/isolated.run_as_account``, the same drop and scope as the bootstrap,
+with a short limit of its own) makes the key when there is none and derives the public
+half from the private key (``ssh-keygen -y``); a public file in the home is never read.
+The relay cleans what a child prints before root sees it (a control character becomes
+``?``), which would hide exactly the bytes to refuse, so the child sends the line as hex
+and root checks the bytes themselves (``parse``). Root returns a line it built: the
+type, the checked key and its own comment. The status and the output are both the
+account's to choose, so a key is returned only when both agree; nothing that came back
+is ever echoed.
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
+import itertools
 import os
 import re
 import stat
+import sys
+import sysconfig
+import time
 from collections.abc import Sequence
+from pathlib import Path
 
 from devboost.accounts import isolated as iso
 from devboost.accounts.config import AccountsError
@@ -35,32 +44,44 @@ NAME = "git-key"
 
 #: Where root looks for ``ssh-keygen``: the system's directories, never the account's.
 KEYGEN_DIRS: tuple[str, ...] = tuple(SYSTEM_PATH.split(":"))
-#: The package that brings ``ssh-keygen`` (on Fedora through its ``openssh`` dependency).
-_OPENSSH = OsMap(fedora="openssh-clients", debian="openssh-client", arch="openssh")
+#: The package that ships ``ssh-keygen``. On Fedora that is ``openssh`` itself (its spec
+#: lists ``%{_bindir}/ssh-keygen`` under the main ``%files``), not ``openssh-clients``.
+_OPENSSH = OsMap(fedora="openssh", debian="openssh-client", arch="openssh")
 _OPENSSH_FIX = OsMap(
-    fedora="sudo dnf install -y openssh-clients",
+    fedora="sudo dnf install -y openssh",
     debian="sudo apt-get install -y openssh-client",
     arch="sudo pacman -S --needed openssh",
 )
 
-#: One line: the type, one base64 field of at most 128 characters, and an optional
-#: comment of 1 to 64 printable ASCII characters. Bytes, with explicit classes only.
-_LINE = re.compile(rb"ssh-ed25519 ([A-Za-z0-9+/]{1,126}={0,2})( [\x20-\x7e]{1,64})?\n?")
-#: What that field decodes to for an ed25519 key: the type name, then 32 key bytes.
+#: Seconds the whole step may take as the account. It is a one-second job; a leftover
+#: process of the account can stop the child, and must not hold root's run for long.
+STEP_TIMEOUT = 60.0
+#: Seconds each ``ssh-keygen`` call in the child may take (two calls, under the above).
+KEYGEN_TIMEOUT = 20.0
+
+#: What an ed25519 public key decodes to: the type name, then 32 key bytes (51 bytes,
+#: so exactly 68 base64 characters with no padding).
 _BLOB_HEAD = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"
-_BLOB_LEN = len(_BLOB_HEAD) + 32
+#: One line: the type, that field, and an optional tail of at most 64 printable ASCII
+#: characters after one space (a comment), which is dropped. Bytes, explicit classes.
+_LINE = re.compile(rb"ssh-ed25519 ([A-Za-z0-9+/]{68})(?: [\x20-\x7e]{0,64})?\n?")
 
-#: The most the child reads of the public file; the longest line ``parse`` takes is 206.
-_MAX_READ = 512
-_HEX = re.compile(rf"(?:[0-9a-f]{{2}}){{1,{_MAX_READ}}}")
+#: The most the child sends back; the longest line ``parse`` takes is 146 bytes.
+_MAX_SENT = 512
+_HEX = re.compile(rf"(?:[0-9a-f]{{2}}){{1,{_MAX_SENT}}}")
 
-#: The child's exit statuses (1 and 70 are ``run_as_account``'s own).
-_KEPT, _CREATED, _KEYGEN_FAILED, _NO_PUB = 0, 10, 11, 12
+#: The child's exit statuses (1 and 70 are ``run_as_account``'s own). The account can
+#: make the child exit with any of them: none is trusted by itself.
+_KEPT, _CREATED, _KEYGEN_FAILED, _UNUSABLE, _SSH_DIR, _STALLED = 0, 10, 11, 12, 13, 14
+
+#: Makes each call's scope name its own (see ``ensure``).
+_RUNS = itertools.count(1)
 
 
-def parse(raw: bytes) -> str:
-    """The public key in *raw*, without its newline; empty when *raw* is anything but
-    one well-formed ed25519 public key line."""
+def parse(raw: bytes, comment: str) -> str:
+    """The public key in *raw* as a line root builds itself: the type, the checked key
+    field, and *comment* (root's own). Empty when *raw* is anything but one well-formed
+    ed25519 public key line. Nothing after the key field is ever returned."""
     m = _LINE.fullmatch(raw)
     if m is None:
         return ""
@@ -68,9 +89,9 @@ def parse(raw: bytes) -> str:
         blob = base64.b64decode(m.group(1), validate=True)
     except binascii.Error:
         return ""
-    if len(blob) != _BLOB_LEN or not blob.startswith(_BLOB_HEAD):
+    if not blob.startswith(_BLOB_HEAD):
         return ""
-    return raw.rstrip(b"\n").decode("ascii")
+    return f"ssh-ed25519 {base64.b64encode(blob).decode('ascii')} {comment}"
 
 
 def _find_keygen(search: Sequence[str]) -> str | None:
@@ -81,42 +102,80 @@ def _find_keygen(search: Sequence[str]) -> str | None:
     return None
 
 
-def _in_account(keygen: str, account: str, home: str) -> int:
-    """Runs as the account: make the key when there is none, print the public file as
-    hex. Everything it touches is the account's own to break."""
+def _in_account(keygen: str, account: str, home: str, limit: float) -> int:
+    """Runs as the account: make the key when there is none, then print the public half
+    of the private key as hex. Everything it touches is the account's own to break; an
+    existing key file is never deleted or written over."""
+    ex = AccountExecutor()
     ssh = os.path.join(home, ".ssh")
     key = os.path.join(ssh, "id_ed25519")
-    os.makedirs(ssh, mode=0o700, exist_ok=True)
+    try:
+        os.makedirs(ssh, mode=0o700, exist_ok=True)
+    except OSError:  # a file, a dangling link, a home it cannot write
+        return _SSH_DIR
     code = _KEPT
     if not os.path.lexists(key):  # a dangling link counts as a key: never written through
-        made = AccountExecutor().run(
-            [keygen, "-q", "-t", "ed25519", "-N", "", "-C", f"{account}@runner", "-f", key]
+        made = ex.run(
+            [keygen, "-q", "-t", "ed25519", "-N", "", "-C", f"{account}@runner", "-f", key],
+            timeout=limit,
         )
+        if made.code == 124:
+            return _STALLED
         if not made.ok:
             return _KEYGEN_FAILED
         code = _CREATED
     try:
-        # No link is followed, and a FIFO put there cannot hold the read.
-        fd = os.open(f"{key}.pub", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        if not stat.S_ISREG(os.stat(key).st_mode):  # a directory, a FIFO (would block)
+            return _UNUSABLE
     except OSError:
-        return _NO_PUB
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return _NO_PUB
-        data = os.read(fd, _MAX_READ)
-    finally:
-        os.close(fd)
-    print(data.hex())
+        return _UNUSABLE
+    # ssh-keygen(1): "-y  This option will read a private OpenSSH format file and print
+    # an OpenSSH public key to stdout." It asks for a passphrase when the key has one;
+    # here it has no terminal (setsid), stdin is /dev/null and the environment names no
+    # askpass program, so it fails instead. The time limit covers what is left.
+    shown = ex.run([keygen, "-y", "-f", key], timeout=limit)
+    if shown.code == 124:
+        return _STALLED
+    fields = shown.stdout.split("\n", 1)[0].split(" ")
+    if not shown.ok or len(fields) < 2 or fields[0] != "ssh-ed25519":
+        return _UNUSABLE
+    # Only the type and the key: the comment in the key file is not root's to show.
+    print(" ".join(fields[:2]).encode("utf-8", "replace")[:_MAX_SENT].hex())
     return code
 
 
-def _needed(account: str, why: str, fix: str | None = None) -> tuple[Step, str]:
-    if fix is None:
-        fix = (
-            f"sudo -u {account} -H sh -c 'rm -f ~/.ssh/id_ed25519.pub && ssh-keygen -y "
-            "-f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub', then run devboost runner again"
-        )
+def _needed(why: str, fix: str = "") -> tuple[Step, str]:
+    """No ``fix`` here ever runs anything as the account or touches its home: a process
+    of the account on the owner's terminal is what this module refuses for itself."""
     return Step(NAME, "needed", why, fix), ""
+
+
+def _caller_problem() -> str | None:
+    """Why this process may not start a child that becomes an account, or None. The
+    same conditions as the account bootstrap (``accounts/bootstrap``): root, and when
+    frozen, the root-owned staged copy. A failure is the caller's bug."""
+    if os.geteuid() != 0:
+        return "the git key step must run as root (it was started without root)"
+    if getattr(sys, "_MEIPASS", None) is not None:
+        if not iso.runs_staged():
+            return f"the git key step must run from the copy of devboost in {iso.STAGE_DIR}"
+        try:
+            iso.require_rooted(Path(sys.executable).resolve())
+        except AccountsError as exc:
+            return str(exc)
+    return None
+
+
+def _code_paths() -> list[Path]:
+    """What the child may still load after the drop: the code part of
+    ``iso.bundle_paths`` (this step reads no profile and no bundled data)."""
+    unpack = getattr(sys, "_MEIPASS", None)
+    if unpack is not None:
+        return [Path(unpack), Path(sys.executable).resolve()]
+    return [
+        Path(iso.__file__).resolve().parent.parent,
+        *(Path(sysconfig.get_paths()[k]) for k in ("purelib", "stdlib")),
+    ]
 
 
 def ensure(
@@ -127,6 +186,9 @@ def ensure(
     looked for."""
     if ctx.dry_run:
         return Step(NAME, "would-install", f"an SSH key for {account}, if it has none"), ""
+    problem = _caller_problem()
+    if problem is not None:
+        return _needed(problem)  # before anything is installed or forked
     host = Ctx(os=ctx.os, ex=RootExecutor(ctx.ex), force=ctx.force)
     keygen = _find_keygen(search)
     if keygen is None:
@@ -138,46 +200,64 @@ def ensure(
         keygen = _find_keygen(search)
     if keygen is None:
         return _needed(
-            account, "ssh-keygen is not on this machine and could not be installed",
+            "ssh-keygen is not on this machine and could not be installed",
             _OPENSSH_FIX.get(ctx.os) or "",
         )
+    limit, each = STEP_TIMEOUT, KEYGEN_TIMEOUT
+    lines: list[str] = []
+    started = time.monotonic()
     try:
         acct = iso.lookup(account)
-        lines: list[str] = []
-        scope = iso.slice_scope(host.ex, acct)
-        if scope is not None:
-            # A name of its own: the bootstrap's scope of this same process and account
-            # may not be gone yet, and systemd refuses a second unit of one name.
-            scope.unit = f"devboost-gitkey-{acct.uid}-{os.getpid()}.scope"
+        env = iso.account_env(acct, os.environ)
+        iso.open_unpack_dir()
+        iso.require_readable(acct, _code_paths(), env=env)
         code = iso.run_as_account(
-            acct, lambda: _in_account(keygen, acct.name, acct.home),
-            env=iso.account_env(acct, os.environ), timeout=iso.phase_timeout(),
+            acct, lambda: _in_account(keygen, acct.name, acct.home, each),
+            env=env, timeout=limit,
             relay=lines.append,  # kept, never logged: the account's bytes
-            scope=scope,
+            # A name of its own. The bootstrap's scope of this process and account, or
+            # an earlier call's, may not be gone yet (its kill is not waited for), and
+            # systemd refuses to start a second unit under a name still in use; the
+            # pid in the name does not tell two calls of one process apart.
+            scope=iso.slice_scope(
+                host.ex, acct, unit_prefix=f"devboost-gitkey-{next(_RUNS)}"
+            ),
         )
     except AccountsError as exc:
-        return _needed(account, str(exc), f"sudo devboost runner --name {account}")
-    if code == _KEYGEN_FAILED:
-        return _needed(
-            account, f"ssh-keygen could not make a key in {account}'s ~/.ssh",
-            f"sudo -u {account} -H ssh-keygen -t ed25519 -N '' -C {account}@runner "
-            "-f ~/.ssh/id_ed25519",
-        )
-    if code == _NO_PUB:
-        return _needed(account, f"{account} has a key but no readable ~/.ssh/id_ed25519.pub")
+        if time.monotonic() - started >= limit:
+            code = _STALLED
+        else:
+            return _needed(str(exc))
+    stalled = (
+        f"{account}'s own processes stalled the key step (it was stopped after "
+        f"{limit:.0f}s); nothing was returned"
+    )
+    unusable = (
+        f"{account}'s ~/.ssh/id_ed25519 is not a usable key (an ed25519 private key "
+        "without a passphrase) and was left as it is. A new key needs that file gone: "
+        f"remove it from a job running as {account}, or delete and recreate the "
+        "account with `devboost accounts delete`"
+    )
+    failures = {
+        _STALLED: stalled,
+        _UNUSABLE: unusable,
+        _SSH_DIR: (
+            f"{account}'s ~/.ssh is not a directory it can use (a file, a link to "
+            "nothing, or a home it cannot write) and was left as it is"
+        ),
+        _KEYGEN_FAILED: f"ssh-keygen could not make a key in {account}'s ~/.ssh",
+    }
+    if code in failures:
+        return _needed(failures[code])
     if code not in (_KEPT, _CREATED):
-        return _needed(
-            account, f"could not work as {account} (status {code})",
-            f"sudo devboost runner --name {account}",
-        )
+        return _needed(f"could not work as {account} (status {code})")
     key = ""
     if len(lines) == 1 and _HEX.fullmatch(lines[0]):
-        key = parse(bytes.fromhex(lines[0]))
+        key = parse(bytes.fromhex(lines[0]), f"{account}@runner")
     if not key:
         return _needed(
-            account,
-            f"{account}'s ~/.ssh/id_ed25519.pub is not one ed25519 public key line "
-            "(its content is not shown)",
+            f"what the key step sent back as {account} is not one ed25519 public key "
+            "line (it is not shown)"
         )
     if code == _CREATED:
         return Step(NAME, "installed", f"made a key for {account}"), key

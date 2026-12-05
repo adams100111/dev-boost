@@ -275,6 +275,25 @@ def test_the_scope_is_made_in_the_accounts_slice_with_the_childs_pid() -> None:
     assert ex.calls[-1] == ["sudo", "systemctl", "kill", "--signal=SIGKILL", unit]
 
 
+def test_a_scope_can_be_given_another_name_than_the_bootstraps() -> None:
+    ex = FakeExecutor()
+    unit = f"devboost-other-4242-{os.getpid()}.scope"
+    scope = iso.SliceScope(
+        ex, ACCT, unit_prefix="devboost-other", sleep=lambda s: None,
+        cgroup_of=lambda pid: f"0::/user.slice/user-4242.slice/{unit}\n",
+    )
+    assert scope.unit == unit
+    scope.adopt(777)
+    scope.kill()
+    assert unit in ex.calls[0] and ex.calls[-1][-1] == unit
+
+
+def test_slice_scope_passes_the_name_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(iso, "_SYSTEMD_RUNNING", tmp_path)
+    scope = iso.slice_scope(FakeExecutor(), ACCT, unit_prefix="devboost-other")
+    assert scope is not None and scope.unit == f"devboost-other-4242-{os.getpid()}.scope"
+
+
 @pytest.mark.parametrize(
     ("answer", "cgroup"),
     [
