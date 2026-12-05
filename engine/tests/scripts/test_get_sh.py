@@ -533,6 +533,106 @@ def test_darwin_none_installs_only(stub_path: StubPath, tmp_path: Path) -> None:
     assert h.exec_lines() == []
 
 
+# --------------------------------------------------------------------------- runner
+
+
+def _real_sudo(stub: StubPath, h: Harness) -> None:
+    """A sudo that logs its argv and then runs it, the way the real one does. `-n` calls
+    (the best-effort /usr/local/bin link) are only logged."""
+    stub.add(
+        "sudo",
+        f'printf "sudo %s\\n" "$*" >> "{h.order_log}"\n'
+        'case "${1:-}" in -*) exit 0 ;; esac\n'
+        'exec "$@"',
+    )
+
+
+def test_linux_runner_runs_the_runner_command_through_sudo(
+    stub_path: StubPath, tmp_path: Path
+) -> None:
+    """`runner` is not a profile: the binary is run as `devboost runner`, by absolute
+    path (sudo's secure_path has no ~/.local/bin), never as `devboost install runner`."""
+    h = _make_harness(stub_path, tmp_path, system="Linux", machine="x86_64")
+    _real_sudo(stub_path, h)
+    proc = _run_get_sh(h, "runner")
+    assert proc.returncode == 0, _stderr(proc)
+    assert h.exec_lines()[0] == "args=runner"
+    assert h.order()[-1] == f"sudo {h.installed} runner"
+    assert h.installed.is_file()
+    assert (h.installed.parent / "devboost-x86_64.tar.gz").is_file()
+    assert h.leaked_temp_dirs() == []
+
+
+def test_linux_runner_passes_its_flags_through_unchanged(
+    stub_path: StubPath, tmp_path: Path
+) -> None:
+    """Everything after `runner` reaches `devboost runner` as it was given: one word stays
+    one word (a public key has spaces), and a later `runner` is not dropped."""
+    h = _make_harness(stub_path, tmp_path, system="Linux", machine="aarch64")
+    argv_log = tmp_path / "logs" / "argv.log"
+    (h.canned / "devboost-aarch64").write_text(
+        f'#!/bin/sh\nfor a in "$@"; do printf "[%s]\\n" "$a"; done > "{argv_log}"\n',
+        encoding="utf-8",
+    )
+    lines = [
+        f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}"
+        for p in sorted(h.canned.glob("devboost-*"))
+    ]
+    (h.canned / "checksums.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _real_sudo(stub_path, h)
+    key = "ssh-ed25519 AAAAC3Nza faisal@laptop"
+    proc = _run_get_sh(h, "runner", "--name", "runner", "--ssh-key", key, "--no-apply")
+    assert proc.returncode == 0, _stderr(proc)
+    assert argv_log.read_text(encoding="utf-8").splitlines() == [
+        "[runner]", "[--name]", "[runner]", "[--ssh-key]", f"[{key}]", "[--no-apply]",
+    ]
+
+
+def test_linux_runner_as_root_uses_no_sudo(stub_path: StubPath, tmp_path: Path) -> None:
+    h = _make_harness(stub_path, tmp_path, system="Linux", machine="x86_64", uid="0")
+    _real_sudo(stub_path, h)
+    proc = _run_get_sh(h, "runner", "--dry-run")
+    assert proc.returncode == 0, _stderr(proc)
+    assert h.exec_lines()[0] == "args=runner --dry-run"
+    assert not [line for line in h.order() if f"{h.installed} runner" in line]
+
+
+def test_linux_runner_keeps_stdin_for_the_password_prompt(
+    stub_path: StubPath, tmp_path: Path
+) -> None:
+    """sudo asks for the password on the terminal itself, so its stdin is left alone."""
+    h = _make_harness(
+        stub_path, tmp_path, system="Linux", machine="x86_64", GS_TEST_READ_STDIN="1"
+    )
+    _real_sudo(stub_path, h)
+    h.tty.write_text("FROM-TTY\n", encoding="utf-8")
+    proc = _run_get_sh(h, "runner", stdin=b"FROM-PIPE\n")
+    assert proc.returncode == 0, _stderr(proc)
+    assert h.exec_lines()[0] == "args=runner"
+    assert "stdin=FROM-PIPE" in h.exec_lines()
+
+
+def test_linux_runner_reports_a_failed_runner_command(
+    stub_path: StubPath, tmp_path: Path
+) -> None:
+    """get.sh ends as `devboost runner`: its exit code is the script's."""
+    h = _make_harness(stub_path, tmp_path, system="Linux", machine="x86_64")
+    stub_path.add("sudo", 'case "${1:-}" in -*) exit 0 ;; esac\nexit 7')
+    proc = _run_get_sh(h, "runner")
+    assert proc.returncode == 7
+
+
+def test_darwin_runner_refused_before_any_download(stub_path: StubPath, tmp_path: Path) -> None:
+    h = _make_harness(stub_path, tmp_path, brew=False)
+    proc = _run_get_sh(h, "runner", "--name", "runner")
+    assert proc.returncode == 1
+    assert "get.sh: a runner is a Linux machine" in _stderr(proc)
+    assert h.urls() == []
+    assert h.order() == []
+    assert h.exec_lines() == []
+    assert not (h.home / ".local").exists()
+
+
 # --------------------------------------------------------------------------- base override
 
 
