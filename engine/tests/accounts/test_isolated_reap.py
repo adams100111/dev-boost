@@ -22,9 +22,10 @@ class FakeOs:
 
     WNOHANG, WEXITED, WNOWAIT, P_PID = os.WNOHANG, 4, 0x01000000, 1
 
-    def __init__(self, *, waitid: bool, running: int = 0) -> None:
+    def __init__(self, *, waitid: bool, running: int = 0, interrupt: bool = False) -> None:
         self.events: list[str] = []
         self.reaped = False
+        self.interrupt = interrupt  # Ctrl-C lands as the reaping waitpid returns
         self.running = running  # polls that still find the child running
         if waitid:
             self.waitid = self._waitid
@@ -37,6 +38,8 @@ class FakeOs:
     def _waitid(self, idtype: int, pid: int, options: int) -> object | None:
         assert (idtype, pid) == (self.P_PID, PID)
         assert options == self.WEXITED | self.WNOWAIT | self.WNOHANG  # never blocks, never reaps
+        if self.reaped:
+            raise ChildProcessError
         self.events.append("waitid")
         if self.running:
             self.running -= 1
@@ -53,12 +56,16 @@ class FakeOs:
         self.events.append("kill")
 
     def waitpid(self, pid: int, options: int) -> tuple[int, int]:
-        assert pid == PID and not self.reaped
+        assert pid == PID
+        if self.reaped:
+            raise ChildProcessError
         if options == self.WNOHANG and self.running:
             self.running -= 1
             return 0, 0
         self.events.append("waitpid")
         self.reaped = True
+        if self.interrupt:
+            raise KeyboardInterrupt
         return PID, 0
 
     def waitstatus_to_exitcode(self, status: int) -> int:
@@ -95,6 +102,36 @@ def test_a_child_that_runs_too_long_is_killed_with_its_group_before_it_is_reaped
     fake = FakeOs(waitid=waitid, running=10**6)
     assert _supervise(monkeypatch, fake, timeout=0.0) is None
     assert fake.events == ["killpg", "kill", "waitpid"]
+
+
+@pytest.mark.parametrize(
+    ("waitid", "events"), [(True, ["waitid", "killpg", "kill", "waitpid"]), (False, ["waitpid"])]
+)
+def test_an_interrupt_right_after_the_reap_signals_nothing(
+    monkeypatch: pytest.MonkeyPatch, waitid: bool, events: list[str]
+) -> None:
+    """The child is reaped and its status is not yet kept: its pid may be another
+    process's by now, so what cleans up asks first and finds no child."""
+    fake = FakeOs(waitid=waitid, interrupt=True)
+    with pytest.raises(KeyboardInterrupt):
+        _supervise(monkeypatch, fake)
+    assert fake.events == events
+
+
+@pytest.mark.parametrize("waitid", [True, False])
+def test_an_interrupt_while_the_child_runs_still_kills_its_group_and_reaps_it(
+    monkeypatch: pytest.MonkeyPatch, waitid: bool
+) -> None:
+    fake = FakeOs(waitid=waitid, running=10**6)
+    monkeypatch.setattr(iso, "os", fake)
+
+    def interrupted(*args: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(select, "select", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        iso._supervise(PID, 7, 60.0, iso._Relay(lambda line: None))
+    assert fake.events[-3:] == ["killpg", "kill", "waitpid"]
 
 
 def test_run_as_account_signals_nothing_once_the_child_is_reaped() -> None:

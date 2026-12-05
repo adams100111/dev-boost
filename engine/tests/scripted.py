@@ -55,7 +55,8 @@ class Sequenced(FakeExecutor):
     The longest matching prefix wins, then ``scripts`` (by argv[0]), then Result(0).
 
     Two things are as on a machine unless a test scripts them: a `cat` of a file a `tee`
-    wrote answers what was written (a scripted answer is what the file held before), and
+    wrote answers what was written, also after a `mv` of that file (a scripted answer is
+    what the file held before), and
     `getent shadow <name>` answers an account that is not locked. ``stdin_of`` keeps what
     each command was given on standard input, by argv."""
 
@@ -80,6 +81,8 @@ class Sequenced(FakeExecutor):
         self.stdin_of[tuple(argv)] = stdin
         if argv[0] == "tee" and res.ok:
             self._written[argv[1]] = stdin or ""
+        if argv[0] == "mv" and res.ok and argv[-2] in self._written:
+            self._written[argv[-1]] = self._written.pop(argv[-2])
         return res
 
     def _answer(self, key: tuple[str, ...], default: Result) -> Result:

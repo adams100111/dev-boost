@@ -323,8 +323,11 @@ kind) and its caps are set, and only then are its processes killed:
 Root then lists the processes itself and goes on only when none of these is left. The
 account is unlocked after that, and only if it is enabled. The unlock opens the lock
 this sequence took and no more: an enabled account that you had locked yourself
-(`usermod -L`, an expiry date) is left as locked as it was found. What was found is
-written in the marker below by the run that starts the sequence, so a later run that
+(`usermod -L`, an expiry date) is left as locked as it was found. A locked password
+is one with a hash behind the `!`. An account with no password at all (key-only: `!`,
+`!!` or `*` in its shadow entry) is not one you locked: the sequence sets and clears
+only its expiry date, leaves that field as it is, and says nothing about a lock.
+What was found is written in the marker below by the run that starts the sequence, so a later run that
 finishes it puts the same state back, except for what you changed by hand in the
 meantime: a password you unlocked stays open, and an expiry date other than the one
 this sequence sets is kept as it is. Whenever a lock or an expiry date is kept, the
@@ -334,10 +337,15 @@ stays locked and the command names `devboost accounts enable <name>`, which open
 account whatever was found. The lock of `devboost accounts disable` is dev-boost's own:
 what the account had before it is kept next to `users.toml` (`disabled-<name>`), so
 that lock is never taken for yours. When you enable the row again by hand in
-`users.toml`, the next apply or re-run opens that lock (and only that one) and says so
-first: `it was disabled by dev-boost and its row says enabled: it is unlocked again`.
+`users.toml`, the next apply or re-run opens that lock (and only that one) with the
+same sequence, so it ends the account's sessions and jobs, and says so first, as a
+warning: `it was disabled by dev-boost and its row says enabled: the lock dev-boost's
+disable took is opened; this ends its sessions and jobs`. When you had locked the
+account yourself before the disable, the line adds that your own lock is kept and the
+account stays locked.
 If the account's lock state cannot be read when a sequence starts, the run stops with
-nothing changed. If a process survives for 30
+nothing changed, also when a marker or a `disabled-<name>` record is there: what it
+says is not put back without knowing what you changed since. If a process survives for 30
 seconds the command fails: the account stays locked, capped and without the rights, it
 stays in `users.toml`, and a marker next to `users.toml` (`kill-pending-<name>`, root's)
 makes the next `devboost runner` or `devboost accounts apply` kill again, even when that
@@ -416,6 +424,10 @@ a second line, another user, host or run-as user, or anything else is never read
 "what the account already has": a line you commented out is not written back as a live
 rule. A run without the flag leaves such a file untouched. For an account without a
 sudo tier, the run still reports what sudo itself says the account may run.
+A drop-in that already holds exactly the line to write is not written again. One that
+grants the same commands in another form (by name, in another order) is written in the
+current form, and the run says so first: `sudo rule rewritten in its current form;
+same rights`. Nothing is ended for it.
 
 Whether the account "has been in the group" is kept in its row (`docker_group_added`),
 written when a run adds it to the `docker` group or finds it there. A row from before
@@ -432,7 +444,10 @@ that may have gone and ends the account's sessions and jobs.
 
 A sudoers file `devboost-<name>` that names a uid its account no longer has is removed
 before the account is applied (the uid may be given to another account). The dry run
-and the real run say so with a line of its own; nothing is ended for it.
+and the real run say so with a line of its own; nothing is ended for it. Only a file
+that is dev-boost's own line for that uid, and nothing else, is removed: one that
+starts with such a uid and holds anything more (a second rule, a comment) is left as it
+is, and the real run names it for you to check.
 
 A re-run can take a right away without a flag: an account whose stored mode is
 `containers = "none"` and that somebody added to the `docker` group by hand is taken

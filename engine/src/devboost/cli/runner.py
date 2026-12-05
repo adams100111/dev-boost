@@ -650,7 +650,7 @@ def _would_change(
     widen: bool,
     looked: bool,
     join: bool = False,
-    reopen: bool = False,
+    reopen: str = "",
 ) -> tuple[list[str], list[str]]:
     """(what applying *user* changes for an account that exists, besides its caps;
     what it leaves narrower than stored, or could not read).
@@ -659,7 +659,9 @@ def _would_change(
     sudo rules and the groups from the machine, as ``apply_user`` decides them: *held*
     are the account's groups now, *dropin* the text of its sudoers drop-in (None when
     it was not read), *uid* its uid, *join* whether the run adds it to the docker
-    group. Every right the apply takes away is said with what that ends.
+    group, *reopen* what opening the lock of a disable is said to do
+    (``reconcile.reopen_line``), empty when there is none. Every right the apply
+    takes away is said with what that ends.
     Without *looked* (`--no-apply`: the machine is not read, and nothing is applied)
     only what the saved row changes is said: the key list and the sudo commands.
     Reads nothing: one answer for the dry run's row and for the lines a real run
@@ -701,7 +703,7 @@ def _would_change(
         out.append(f"an earlier run could not end its processes; {_ENDS}")
     elif reopen and user.enabled:
         # `accounts disable`, then the row enabled by hand: that lock is dev-boost's.
-        out.append(f"it was disabled by dev-boost and its row says enabled: {reconcile.REOPENS}")
+        out.append(reopen)
     return out, notes
 
 
@@ -854,6 +856,12 @@ def provision(
             uid = um.uid_of(ctx, name)
             dropin = "" if name in stale else um.read_sudoers(ctx, name)
         admin = um.admin_group(ctx) if looked and tier in ("full", "nopasswd") else ""
+        # The lock of a disable that this run opens, and what the record of it keeps. A
+        # row that stays disabled keeps its record, and nothing of it is opened.
+        reopen = ""
+        enabled = stored is None or stored.enabled
+        if looked and enabled and reconcile.disabled_note(name).exists():
+            reopen = reconcile.reopen_line(ctx, name, read=as_root)
     except AccountsError as exc:
         log.error(f"runner: {log.printable(str(exc), one_line=True)}. Nothing was changed.")
         raise typer.Exit(1) from None
@@ -908,7 +916,7 @@ def provision(
         more, notes = _would_change(
             stored, user, held, pending=reconcile.kill_marker(name).exists(),
             dropin=dropin, uid=uid, admin=admin, widen=widen, looked=looked,
-            join=join and looked, reopen=reconcile.disabled_note(name).exists(),
+            join=join and looked, reopen=reopen,
         )
         changed += more
     if applying:

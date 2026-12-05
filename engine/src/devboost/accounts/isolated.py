@@ -531,8 +531,12 @@ def _supervise(pid: int, read_end: int, timeout: float, relay: _Relay) -> int | 
             status = _reap(pid)
     finally:
         if status is None:  # interrupted (Ctrl-C) or an error here: leave nothing behind
+            # Asked first: an interrupt can land when the child is reaped and its status
+            # is not yet kept. Then there is no child (ChildProcessError), its pid may be
+            # another process's, and nothing is signalled.
             with contextlib.suppress(ChildProcessError):
-                _reap(pid)
+                if _ended(pid)[1] is None:
+                    _reap(pid)
         relay.close()
     return None if timed_out else os.waitstatus_to_exitcode(status)
 

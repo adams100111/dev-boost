@@ -11,7 +11,6 @@ from devboost.accounts.config import (
     AccountsError,
     ManagedUser,
     dump_users_toml,
-    sudo_command_problem,
     users_path,
 )
 from devboost.core import log
@@ -25,41 +24,13 @@ def home_of(user: ManagedUser) -> str:
     return f"/home/{user.name}"
 
 
-#: A name sudoers reads as an alias, never as a user (sudoers(5), "NAME ::=
-#: [A-Z]([A-Z][0-9]_)*"): a line that starts with it grants the account nothing.
-_ALIAS = re.compile(r"[A-Z][A-Z0-9_]*")
-
-
-def own_grant(dropin: str, uid: int, name: str) -> tuple[str, ...] | None:
-    """The commands *dropin* grants the account, read only from dev-boost's own format:
-    ``()`` for no text at all, None for any other text (what it grants is not known).
-
-    The whole text has to be the one line ``sudoers_content`` writes, for this account:
-    ``#<uid> ALL=(ALL) NOPASSWD: <commands>``, or the same line with the account's name
-    (what 1.4.0 wrote), then at most one line break. The commands are ``ALL`` alone, or
-    commands that could be stored (``sudo_command_problem``) joined by ", " and without
-    a ``#``, which starts a comment in sudoers. A comment, a second line, another user,
-    host or run-as user, or anything else is not read as a grant.
-    """
-    if not dropin:
-        return ()
-    for who in (f"#{uid}", *(() if _ALIAS.fullmatch(name) else (name,))):
-        line = dropin.removeprefix(f"{who} ALL=(ALL) NOPASSWD: ")
-        if line == dropin:
-            continue
-        commands = tuple(line.removesuffix("\n").split(", "))
-        if commands == ("ALL",) or not any(
-            "#" in c or sudo_command_problem(c) for c in commands
-        ):
-            return commands
-    return None
+#: What a drop-in grants, read only from dev-boost's own format.
+own_grant = um.own_grant
 
 
 #: Said with every change that makes root lock the account and end what it runs: a
 #: right that is removed stays in every process the account already runs.
 ENDS = "this ends its sessions and jobs"
-#: Said when an apply opens the lock a disable took (``disabled_note``).
-REOPENS = "it is unlocked again"
 
 
 @dataclass(frozen=True)
@@ -72,6 +43,8 @@ class DropinChange:
     the ones stored for it that the machine does not have and this apply does not put
     back. ``unread``: the drop-in is not in dev-boost's own format (``own_grant``), so
     what it grants, and what the account loses or gets with it, is not known.
+    ``text`` is what is written there: None when nothing is (no grant, a file that is
+    left, or one that already holds exactly this text).
     """
 
     grant: tuple[str, ...] | None
@@ -79,6 +52,7 @@ class DropinChange:
     gained: tuple[str, ...]
     withheld: tuple[str, ...]
     unread: bool = False
+    text: str | None = None
 
 
 def dropin_change(user: ManagedUser, dropin: str, *, uid: int, widen: bool) -> DropinChange:
@@ -96,10 +70,16 @@ def dropin_change(user: ManagedUser, dropin: str, *, uid: int, widen: bool) -> D
     """
     wanted = {"nopasswd": ("ALL",), "allowlist": user.sudo_commands}.get(user.privilege, ())
     own = own_grant(dropin, uid, user.name)
+    def text(grant: tuple[str, ...] | None) -> str | None:
+        # By uid: sudoers reads an upper-case name as an alias and ``ALL`` as every user.
+        new = um.sudoers_content(f"#{uid}", user.privilege, grant) if grant else None
+        return None if new == dropin else new
+
     if own is None:
         return DropinChange(
             grant=wanted if widen else None, gone=(), gained=wanted if widen else (),
             withheld=() if widen else wanted, unread=True,
+            text=text(wanted) if widen else None,
         )
     had = set(own)
     grant: tuple[str, ...] | None = wanted
@@ -114,6 +94,7 @@ def dropin_change(user: ManagedUser, dropin: str, *, uid: int, widen: bool) -> D
         gone=() if "ALL" in after else tuple(sorted(had - after)),
         gained=() if "ALL" in had else tuple(sorted(after - had)),
         withheld=tuple(c for c in wanted if c not in after and "ALL" not in after),
+        text=text(grant),
     )
 
 
@@ -172,6 +153,9 @@ def rights_preview(
         changes.append(f"sudo rules change: loses {without} {', '.join(change.gone)}; {ENDS}")
     if change.gained:
         changes.append(f"sudo rules change: gains {without} {', '.join(change.gained)}")
+    if change.text is not None and not (change.unread or change.gone or change.gained):
+        # The same commands in another form: by name (1.4.0), in another order.
+        changes.append("sudo rule rewritten in its current form; same rights")
     if "ALL" in change.withheld:
         state = "grants less" if dropin else "is gone"
         notes.append(
@@ -207,11 +191,9 @@ def _apply_privilege(
     replaced = change.unread and change.grant is not None
     if change.gone or replaced:
         hold()
-    if change.grant:
-        content = um.sudoers_content(f"#{uid}", user.privilege, change.grant)
-        assert content is not None  # a grant is only ever for nopasswd or allowlist
-        um.write_sudoers(ctx, user.name, content)
-    elif change.grant is not None:
+    if change.text is not None:
+        um.write_sudoers(ctx, user.name, change.text)
+    elif change.grant is not None and not change.grant:
         um.remove_sudoers(ctx, user.name)
     if change.gone:
         lost.append("sudo without a password for " + ", ".join(change.gone))
@@ -293,8 +275,9 @@ def disabled_note(name: str) -> Path:
 #: (is the password locked, the expiry date field): ``um.lock_state``.
 Lock = tuple[bool, str]
 #: What the marker and ``disabled_note`` hold: the lock the account had before
-#: dev-boost locked it, after the uid when a delete wrote it. One line, one write.
-_NOTE = re.compile(r"(?:uid (\d+) )?kept (L|-) (\d+|-)")
+#: dev-boost locked it, after the uid when a delete wrote it. One line, one write: the
+#: line break is its end, so a note that was cut short does not read as one.
+_NOTE = re.compile(r"(?:uid ([0-9]+) )?kept (L|-) ([0-9]+|-)\n")
 _UNCHANGED = "nothing was changed"
 
 
@@ -307,19 +290,21 @@ def _read_note(ctx: Ctx, path: Path) -> tuple[int | None, Lock] | None:
     """(the uid, the lock) *path* holds, read by root as it is written; None when it
     holds anything else, nothing, or cannot be read."""
     res = ctx.ex.run(["cat", str(path)], sudo=True)
-    note = _NOTE.fullmatch(res.stdout.removesuffix("\n")) if res.ok else None
+    note = _NOTE.fullmatch(res.stdout) if res.ok else None
     if note is None:
         return None
     return (int(note[1]) if note[1] else None), (note[2] == "L", note[3].strip("-"))
 
 
 def _write_note(ctx: Ctx, path: Path, text: str) -> None:
-    """One write of the whole note. One that fails leaves no file it made: a file with
-    nothing in it would later be read as "locked before" (``_lock_before``)."""
-    fresh = not path.exists()
-    if not ctx.ex.run(["tee", str(path)], sudo=True, stdin=text).ok:
-        if fresh:
-            ctx.ex.run(["rm", "-f", str(path)], sudo=True)
+    """Put the whole note at *path*, or leave what is there: it is written beside it,
+    in the same root-owned directory, and moved into place (as ``um.write_sudoers``
+    does). A write that fails or is cut short never leaves a note with nothing or half
+    a line in it, and never touches one that was there; only what it wrote goes."""
+    new = path.with_name(f".{path.name}.new")
+    wrote = ctx.ex.run(["tee", str(new)], sudo=True, stdin=text).ok
+    if not (wrote and ctx.ex.run(["mv", "-f", str(new), str(path)], sudo=True).ok):
+        ctx.ex.run(["rm", "-f", str(new)], sudo=True)
         raise AccountsError(f"could not write {path}; {_UNCHANGED}")
 
 
@@ -327,36 +312,61 @@ def _stays_locked(name: str) -> str:
     return f"it stays locked; `devboost accounts enable {name}` opens it"
 
 
-def _lock_before(ctx: Ctx, user: ManagedUser) -> Lock:
-    """The lock *user* had before dev-boost locked it: what is restored after the kill.
+def _reopens(name: str, kept: Lock | None) -> str:
+    """What is said of an apply that opens the lock a disable took. *kept* is what the
+    account's owner had locked before the disable and is left with (``_lock_before``);
+    None when that was not read. Opening it is a hold too: it ends what the account runs."""
+    line = (
+        "it was disabled by dev-boost and its row says enabled: the lock dev-boost's "
+        f"disable took is opened; {ENDS}"
+    )
+    if kept is None:
+        return f"{line}; a lock its owner took before the disable, if there is one, is kept"
+    if kept[0] or kept[1]:
+        return (
+            f"{line}; its owner's own lock from before the disable is kept: "
+            f"{_stays_locked(name)}"
+        )
+    return line
 
-    With no marker and no ``disabled_note`` it is the account's shadow entry as it is
-    now; one that cannot be read, or whose expiry is not a number, raises before
-    anything is changed. With one of them, the lock on the account may be dev-boost's
-    own (``um.lock``: a ``!`` password, expiry ``1``), so the note says what was there
-    before, except for a field its owner has changed since: a password that is no
-    longer locked stays open, and an expiry that is no longer ``1`` is kept as it is
-    now. A note that says nothing readable (written by an older build, or cut short)
-    fails closed: the account counts as locked before.
+
+def reopen_line(ctx: Ctx, name: str, *, read: bool) -> str:
+    """``_reopens`` for the account *name*, before the apply: from the same reads the
+    apply decides on, and raising as it does when the lock state cannot be read.
+    Without *read* (no root: the record is root's) what the record keeps is not known,
+    and the line says so."""
+    return _reopens(name, _lock_before(ctx, name) if read else None)
+
+
+def _lock_before(ctx: Ctx, name: str) -> Lock:
+    """The lock the account *name* had before dev-boost locked it: what is restored
+    after the kill.
+
+    The account's shadow entry as it is now is read first; one that cannot be read, or
+    whose expiry is not a number, raises before anything is changed, with or without a
+    note: a note alone does not say what its owner changed since. With no marker and no
+    ``disabled_note`` that entry is the answer. With one of them, the lock on the
+    account may be dev-boost's own (``um.lock``: a ``!`` password, expiry ``1``), so
+    the note says what was there before, except for a field its owner has changed
+    since: a password that is no longer locked stays open, and an expiry that is no
+    longer ``1`` is kept as it is now. A note that says nothing readable (written by an
+    older build, or cut short) fails closed: the account counts as locked before.
     """
-    found = um.lock_state(ctx, user.name)
-    now = None if found is None or not re.fullmatch(r"\d*", found[1]) else found
-    for path in (kill_marker(user.name), disabled_note(user.name)):
+    now = um.lock_state(ctx, name)
+    if now is None or not re.fullmatch(r"[0-9]*", now[1]):
+        raise AccountsError(f"could not read the account's lock state; {_UNCHANGED}")
+    for path in (kill_marker(name), disabled_note(name)):
         if not path.exists():
             continue
         note = _read_note(ctx, path)
         if note is None:
             log.warn(
-                f"{user.name}: {path} does not say whether it was locked before "
-                f"dev-boost locked it, so {_stays_locked(user.name)}"
+                f"{name}: {path} does not say whether it was locked before "
+                f"dev-boost locked it, so {_stays_locked(name)}"
             )
             return True, "1"
         was = note[1]
-        if now is None:
-            return was
         return was[0] and now[0], was[1] if now[1] == "1" else now[1]
-    if now is None:
-        raise AccountsError(f"could not read the account's lock state; {_UNCHANGED}")
     return now
 
 
@@ -379,7 +389,7 @@ def _hold(
     it once the name is gone. With *disabling* the same note is kept in
     ``disabled_note`` first, for the run that enables the account again.
     """
-    before = _lock_before(ctx, user)
+    before = _lock_before(ctx, user.name)
     if disabling:
         _write_note(ctx, disabled_note(user.name), _note(before))
     _write_note(ctx, kill_marker(user.name), _note(before, uid))
@@ -425,7 +435,8 @@ def _end_processes(
         )
     locked, expire = note[1]
     um.unlock(ctx, user.name, password=not locked, expire=expire)
-    if locked or expire:
+    reopening = not lost and not pending  # only the lock of a disable was there to open
+    if (locked or expire) and not reopening:
         kept = [
             *(["its password lock"] if locked else []),
             *([f"its expiry date (day {expire} since 1970)"] if expire else []),
@@ -435,9 +446,8 @@ def _end_processes(
             f"account its owner locked is not opened here; {_stays_locked(user.name)}"
         )
     _release(ctx, user)
-    if not lost and not pending:
-        # Only the lock of a disable was there to open (``disabled_note``).
-        log.info(f"{user.name}: it was disabled by dev-boost and its row says enabled: {REOPENS}")
+    if reopening:
+        log.warn(f"{user.name}: {_reopens(user.name, (locked, expire))}")
         return
     why = f"lost {', '.join(lost)}" if lost else "an earlier run could not end its processes"
     log.warn(
@@ -594,28 +604,29 @@ def enable_user(ctx: Ctx, user: ManagedUser) -> None:
 
 def _left_uid(ctx: Ctx, name: str) -> int | None:
     """The uid ``delete_user`` wrote in *name*'s marker, None when it holds none (a
-    hold's note, or nothing). A bare number is a uid too: what a build before the note
-    wrote. The name is gone by now, so there is no lock this could open.
+    hold's note). A bare number is a uid too: what a build before the note wrote. The
+    name is gone by now, so there is no lock this could open.
 
     Read by root, as it is written (`sudo tee`, under root's umask): the caller may be
     an admin who cannot open it. A marker that is there and cannot be read, or holds
-    something else, raises: it is never taken for "no uid", which would end the
-    clean-up with nothing removed.
+    something else or nothing at all (a write that was cut short), raises: it is never
+    taken for "no uid", which would end the clean-up with nothing removed.
     """
     marker = kill_marker(name)
     if not marker.exists():
         return None
     res = ctx.ex.run(["cat", str(marker)], sudo=True)
-    text = res.stdout.strip()
-    note = _NOTE.fullmatch(text) if res.ok else None
+    note = _NOTE.fullmatch(res.stdout) if res.ok else None
     if note is not None:
         return int(note[1]) if note[1] else None
-    if not res.ok or (text and not text.isdigit()):
+    bare = re.fullmatch(r"([0-9]+)\n?", res.stdout) if res.ok else None
+    if bare is None:
         raise AccountsError(
             f"could not read the uid in {marker} (cat exit {res.code}); nothing was "
-            f"removed for {name}"
+            f"removed for {name}. Once nothing of {name}'s is left on the machine, "
+            f"remove {marker} by hand"
         )
-    return int(text) if text else None
+    return int(bare[1])
 
 
 def delete_user(ctx: Ctx, user: ManagedUser, *, purge: bool = False) -> None:
