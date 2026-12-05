@@ -66,7 +66,7 @@ _BLOB_HEAD = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"
 #: characters after one space (a comment), which is dropped. Bytes, explicit classes.
 _LINE = re.compile(rb"ssh-ed25519 ([A-Za-z0-9+/]{68})(?: [\x20-\x7e]{0,64})?\n?")
 
-#: The most the child sends back; the longest line ``parse`` takes is 147 bytes.
+#: The most the child sends back; the longest line ``parse`` takes is 146 bytes.
 _MAX_SENT = 512
 _HEX = re.compile(rf"(?:[0-9a-f]{{2}}){{1,{_MAX_SENT}}}")
 
