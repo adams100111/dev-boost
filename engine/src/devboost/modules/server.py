@@ -34,7 +34,7 @@ from devboost.modules.macos import Homebrew
 from devboost.modules.secrets import age_key, bundle_path
 
 
-def _secret(ctx: Ctx, field: str) -> str | None:
+def secret(ctx: Ctx, field: str) -> str | None:
     """Read one field from the age secrets bundle, or None if unavailable.
 
     Server modules must not fail `devboost server` just because an optional secret
@@ -49,6 +49,12 @@ def _secret(ctx: Ctx, field: str) -> str | None:
         try:
             data = age.decrypt(ctx, bundle_path(), key)
         except SecretsError:
+            if bundle_path().exists():
+                # Fixed text: never the error's own, which may quote what `age` printed.
+                log.warn(
+                    f"secrets: the bundle at {bundle_path()} could not be decrypted "
+                    "with this machine's key; going on without it"
+                )
             return None
     return data.get(field)
 
@@ -166,7 +172,7 @@ class _TailscaleMac:
         state = _ts_state(ctx)
         if state == "Running":
             return
-        key = _secret(ctx, "TAILSCALE_AUTHKEY")
+        key = secret(ctx, "TAILSCALE_AUTHKEY")
         if key and state == "NeedsLogin":
             with _auth_key_file(key) as auth_arg:
                 joined = ctx.ex.run([str(cli), "up", auth_arg]).ok
@@ -206,9 +212,9 @@ class Tailscale(Module):
     per_os = OsMap(macos=_TailscaleMac())
     # The tailscale-app cask is a .pkg, which brew installs with sudo (C-R21).
     needs_sudo_on_macos: ClassVar[bool] = True
-    # No hard `requires = (Secrets,)`: these read secrets OPTIONALLY via _secret (which
+    # No hard `requires = (Secrets,)`: these read secrets OPTIONALLY via secret (which
     # degrades to None when the bundle is absent). A hard require would let a missing
-    # bundle *block* them entirely (defeating the graceful path) — see _secret's docstring.
+    # bundle *block* them entirely (defeating the graceful path) — see secret's docstring.
 
     def verify(self, ctx: Ctx) -> bool:
         if (s := self.os_strategy(ctx)) is not None:
@@ -235,7 +241,7 @@ class Tailscale(Module):
             ctx.ex.run(["sh", "-c", f"curl -fsSL {TS_INSTALL_URL} | sh"])
         # Bring the node up with Tailscale SSH when we have an auth key; otherwise leave
         # the one-time interactive `tailscale up` to the operator — never block install.
-        key = _secret(ctx, "TAILSCALE_AUTHKEY")
+        key = secret(ctx, "TAILSCALE_AUTHKEY")
         if key:
             up_with_key(ctx, key)
         else:
@@ -406,7 +412,7 @@ def _b2_prepare(ctx: Ctx, *, shell_quoted: bool = False) -> Path:
     """
     values: dict[str, str] = {}
     for field in _B2_FIELDS:
-        value = _secret(ctx, field)
+        value = secret(ctx, field)
         if not value:
             raise NeedsUser(
                 "restic-b2: restic is installed, but the B2/restic secrets are missing",
@@ -462,9 +468,9 @@ class ResticB2(Module):
     profiles = ("server",)
     requires = (Homebrew,)  # macOS brews restic (M4-D9); Linux plans drop Homebrew
     per_os = OsMap(macos=_MacResticB2())
-    # No hard `requires = (Secrets,)`: these read secrets OPTIONALLY via _secret (which
+    # No hard `requires = (Secrets,)`: these read secrets OPTIONALLY via secret (which
     # degrades to None when the bundle is absent). A hard require would let a missing
-    # bundle *block* them entirely (defeating the graceful path) — see _secret's docstring.
+    # bundle *block* them entirely (defeating the graceful path) — see secret's docstring.
 
     def verify(self, ctx: Ctx) -> bool:
         if (s := self.os_strategy(ctx)) is not None:

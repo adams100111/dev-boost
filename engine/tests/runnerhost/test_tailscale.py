@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -15,8 +17,22 @@ from tests.scripted import Scripted
 
 UBUNTU = OsInfo("ubuntu", "debian", "aarch64")
 
-MKTEMP: dict[tuple[str, ...], Result] = {("mktemp", "-d"): Result(0, stdout="/tmp/ts-install\n")}
-SCRIPT = "/tmp/ts-install/install.sh"
+TMP = "/tmp/ts-install"
+MKTEMP: dict[tuple[str, ...], Result] = {("mktemp", "-d"): Result(0, stdout=f"{TMP}\n")}
+SCRIPT = f"{TMP}/install.sh"
+#: The install, in full: download, then run, with apt's needrestart hook told not to run.
+INSTALL = [
+    ["mktemp", "-d"],
+    ["curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "-o", SCRIPT,
+     "https://tailscale.com/install.sh"],
+    ["test", "-s", SCRIPT],
+    ["sh", SCRIPT],
+    ["rm", "-rf", TMP],
+]
+STATUS = ["tailscale", "status", "--json"]
+PREFS = ["tailscale", "debug", "prefs"]
+UP = ["sudo", "tailscale", "up", "--ssh", "--timeout=15m"]
+SIGN_IN = "sudo tailscale up --ssh"
 
 
 def _status(state: str) -> Result:
@@ -35,11 +51,11 @@ def _answers(cli: str, state: str, *, ssh: bool = True) -> dict[tuple[str, ...],
 @pytest.fixture(autouse=True)
 def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """An empty machine under tmp_path, no terminal, no secrets bundle."""
-    for name in ("CLI_BINS", "DAEMON_BINS", "UNIT_DIRS"):
+    for name in ("CLI_BINS", "DAEMON_BINS", "UNIT_DIRS", "STATE_PATHS"):
         rooted = tuple(f"{tmp_path}{p}" for p in getattr(tailscale, name))
         monkeypatch.setattr(tailscale, name, rooted)
     monkeypatch.setattr(tailscale, "_terminal", lambda: False)
-    monkeypatch.setattr(server, "_secret", lambda ctx, field: None)
+    monkeypatch.setattr(server, "secret", lambda ctx, field: None)
     return tmp_path
 
 
@@ -52,75 +68,162 @@ def _put(root: Path, path: str) -> str:
 
 def _has_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        server, "_secret",
+        server, "secret",
         lambda ctx, field: "tskey-abc" if field == "TAILSCALE_AUTHKEY" else None,
     )
 
 
-def _ups(ex: Scripted) -> list[list[str]]:
-    return [c for c in ex.calls if "up" in c]
+@dataclass
+class Interrupted(Scripted):
+    """The owner presses Ctrl-C while `tailscale up` waits for the sign-in."""
 
-
-def _downloads(ex: Scripted) -> list[list[str]]:
-    return [c for c in ex.calls if c[0] in ("curl", "sh", "mktemp")]
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        sudo: bool = False,
+        stdin: str | None = None,
+        env: Mapping[str, str] | None = None,
+        cwd: Path | None = None,
+        interactive: bool = False,
+        timeout: float | None = None,
+    ) -> Result:
+        res = super().run(
+            argv, sudo=sudo, stdin=stdin, env=env, cwd=cwd, interactive=interactive,
+            timeout=timeout,
+        )
+        if list(argv[:2]) == ["tailscale", "up"]:
+            raise KeyboardInterrupt
+        return res
 
 
 # ── present: reported, never changed ─────────────────────────────────────────
 @pytest.mark.parametrize("ssh", [True, False])
+@pytest.mark.parametrize("dry_run", [False, True])
 def test_present_and_running_is_ready_and_says_whether_ssh_is_on(
-    machine: Path, ssh: bool
+    machine: Path, ssh: bool, dry_run: bool
 ) -> None:
     cli = _put(machine, "/usr/bin/tailscale")
     ex = Scripted(answers=_answers(cli, "Running", ssh=ssh))  # PATH is empty
-    ctx = Ctx(os=UBUNTU, ex=ex)
+    ctx = Ctx(os=UBUNTU, ex=ex, dry_run=dry_run)
     step = tailscale.ensure(ctx)
     assert (step.name, step.state) == ("tailscale", "ready")
     assert ("SSH is on" in step.detail) is ssh
     assert ("SSH is off" in step.detail) is not ssh
+    assert ex.calls == [[cli, "status", "--json"], [cli, "debug", "prefs"]]
     assert tailscale.ssh_ready(ctx) is ssh
-    assert _ups(ex) == [] and _downloads(ex) == []
+    assert tailscale.ssh_state(ctx) == ("on" if ssh else "off")
+
+
+@pytest.mark.parametrize(
+    "prefs",
+    [
+        Result(1, stderr="access denied"),
+        Result(1, stdout=json.dumps({"RunSSH": True})),  # a failed call is not an answer
+        Result(0, stdout=json.dumps({"WantRunning": True})),  # no RunSSH
+        Result(0, stdout="not json"),
+    ],
+)
+def test_ssh_that_cannot_be_read_is_unknown_not_off(machine: Path, prefs: Result) -> None:
+    cli = _put(machine, "/usr/bin/tailscale")
+    ex = Scripted(answers={
+        (cli, "status", "--json"): _status("Running"), (cli, "debug", "prefs"): prefs,
+    })
+    ctx = Ctx(os=UBUNTU, ex=ex)
+    step = tailscale.ensure(ctx)
+    assert step.state == "ready"
+    assert "could not read whether Tailscale SSH is on" in step.detail
+    assert "tailscale debug prefs" in step.detail and "SSH is off" not in step.detail
+    assert ex.calls == [[cli, "status", "--json"], [cli, "debug", "prefs"]]
+    assert tailscale.ssh_state(ctx) == "unknown"
+    assert tailscale.ssh_ready(ctx) is False
 
 
 def test_tailscale_on_path_alone_is_present() -> None:
     ex = Scripted(present={"tailscale"}, answers=_answers("tailscale", "Running"))
     assert tailscale.ensure(Ctx(os=UBUNTU, ex=ex)).state == "ready"
-    assert _downloads(ex) == []
+    assert ex.calls == [STATUS, PREFS]
 
 
-@pytest.mark.parametrize("state", ["NeedsLogin", "Stopped", "NoState"])
-def test_present_but_signed_out_is_reported_and_up_is_not_run(
-    machine: Path, monkeypatch: pytest.MonkeyPatch, state: str
+@pytest.mark.parametrize(
+    ("state", "fix"),
+    [
+        ("NeedsLogin", SIGN_IN),
+        # `tailscale up --ssh` is refused on a node with other non-default settings.
+        ("Stopped", "sudo tailscale up"),
+        ("NeedsMachineAuth", ""),  # an admin approves it: no command here does
+        ("Starting", "tailscale status"),
+        ("NoState", "tailscale status"),
+    ],
+)
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_present_but_not_running_is_reported_and_up_is_not_run(
+    machine: Path, monkeypatch: pytest.MonkeyPatch, state: str, fix: str, dry_run: bool
 ) -> None:
     """Even with a key in the bundle and a terminal: this run did not install it."""
     _has_key(monkeypatch)
     monkeypatch.setattr(tailscale, "_terminal", lambda: True)
     cli = _put(machine, "/usr/bin/tailscale")
     ex = Scripted(answers=_answers(cli, state))
-    ctx = Ctx(os=UBUNTU, ex=ex)
+    ctx = Ctx(os=UBUNTU, ex=ex, dry_run=dry_run)
     step = tailscale.ensure(ctx)
-    assert (step.state, step.fix) == ("needed", "sudo tailscale up --ssh")
+    assert (step.state, step.fix) == ("needed", fix)
     assert state in step.detail
+    assert ex.calls == [[cli, "status", "--json"]]
     assert tailscale.ssh_ready(ctx) is False  # RunSSH set, but not running
-    assert _ups(ex) == [] and _downloads(ex) == []
+
+
+def test_a_stopped_node_is_told_how_to_turn_ssh_on_afterwards(machine: Path) -> None:
+    cli = _put(machine, "/usr/bin/tailscale")
+    step = tailscale.ensure(Ctx(os=UBUNTU, ex=Scripted(answers=_answers(cli, "Stopped"))))
+    assert "sudo tailscale set --ssh" in step.detail
 
 
 @pytest.mark.parametrize(
-    "signal", ["/usr/sbin/tailscaled", "/usr/lib/systemd/system/tailscaled.service"]
+    "signal",
+    [
+        "/usr/sbin/tailscaled",
+        "/usr/lib/systemd/system/tailscaled.service",
+        "/etc/systemd/system/snap.tailscale.tailscaled.service",
+        "/var/lib/tailscale",
+        "/run/tailscale/tailscaled.sock",
+        "/sys/class/net/tailscale0",
+    ],
 )
-def test_a_daemon_or_unit_alone_blocks_the_install(machine: Path, signal: str) -> None:
-    _put(machine, signal)
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_trace_of_tailscale_without_its_cli_blocks_the_install(
+    machine: Path, signal: str, dry_run: bool
+) -> None:
+    where = _put(machine, signal)
     ex = Scripted()
-    ctx = Ctx(os=UBUNTU, ex=ex)
-    assert tailscale.ensure(ctx).state == "needed"
+    ctx = Ctx(os=UBUNTU, ex=ex, dry_run=dry_run)
+    step = tailscale.ensure(ctx)
+    assert (step.state, step.fix) == ("needed", "")  # no CLI: no command to hand over
+    assert where in step.detail and "nothing was installed" in step.detail
     assert tailscale.ssh_ready(ctx) is False
+    assert tailscale.ssh_state(ctx) == "unknown"
     assert ex.calls == []
+
+
+def test_a_daemon_on_path_alone_blocks_the_install() -> None:
+    ex = Scripted(present={"tailscaled"})
+    assert tailscale.ensure(Ctx(os=UBUNTU, ex=ex)).state == "needed"
+    assert ex.calls == []
+
+
+def test_a_snap_tailscale_is_asked_by_its_own_path(machine: Path) -> None:
+    cli = _put(machine, "/var/lib/snapd/snap/bin/tailscale")
+    ex = Scripted(answers=_answers(cli, "Running"))
+    assert tailscale.ensure(Ctx(os=UBUNTU, ex=ex)).state == "ready"
+    assert ex.calls == [[cli, "status", "--json"], [cli, "debug", "prefs"]]
 
 
 def test_a_daemon_that_does_not_answer_is_needed(machine: Path) -> None:
     cli = _put(machine, "/usr/bin/tailscale")
     ex = Scripted(answers={(cli, "status", "--json"): Result(1, stderr="is tailscaled running?")})
-    assert tailscale.ensure(Ctx(os=UBUNTU, ex=ex)).state == "needed"
-    assert _ups(ex) == []
+    step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex))
+    assert (step.state, step.fix) == ("needed", "tailscale status")
+    assert ex.calls == [[cli, "status", "--json"]]
 
 
 def test_status_text_is_not_trusted_as_a_state(machine: Path) -> None:
@@ -131,29 +234,28 @@ def test_status_text_is_not_trusted_as_a_state(machine: Path) -> None:
 
 
 # ── absent: installed, then signed in where that is possible ─────────────────
-def test_absent_downloads_then_runs_the_install_script(monkeypatch: pytest.MonkeyPatch) -> None:
-    _has_key(monkeypatch)
-    ex = Scripted(answers={**MKTEMP, **_answers("tailscale", "Running")})
-    step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex))
-    assert step.state == "installed"
-    download = next(c for c in ex.calls if c[0] == "curl")
-    assert download[-2:] == [SCRIPT, "https://tailscale.com/install.sh"]
-    assert ex.calls.index(download) < ex.calls.index(["sh", SCRIPT])
-    assert not any("|" in arg for c in ex.calls for arg in c)  # never curl | sh
-
-
-def test_absent_with_a_key_joins_through_the_modules_key_file(
+def test_absent_with_a_key_installs_and_joins_through_the_modules_key_file(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _has_key(monkeypatch)
     ex = Scripted(answers={**MKTEMP, **_answers("tailscale", "Running")})
-    tailscale.ensure(Ctx(os=UBUNTU, ex=ex))
-    [up] = _ups(ex)
+    step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex))
+    assert step.state == "installed" and "SSH is on" in step.detail
+    up = ex.calls[5]
+    assert ex.calls == [*INSTALL, up, STATUS, PREFS]  # download, then run: never curl | sh
     assert up[:4] == ["sudo", "tailscale", "up", "--ssh"]
     assert len(up) == 5 and up[4].startswith("--auth-key=file:")
     assert not any("tskey-abc" in arg for c in ex.calls for arg in c)
     assert not Path(up[4].removeprefix("--auth-key=file:")).parent.exists()
-    assert not ex.interactives[ex.calls.index(up)]
+    assert not ex.interactives[5]
+
+
+def test_the_install_script_runs_with_the_needrestart_hook_suspended() -> None:
+    """As root the script calls apt-get itself (no sudo), so it inherits this."""
+    ex = Scripted(answers={**MKTEMP, **_answers("tailscale", "NeedsLogin")})
+    tailscale.ensure(Ctx(os=UBUNTU, ex=ex))
+    env = ex.envs[ex.calls.index(["sh", SCRIPT])]
+    assert env is not None and env["NEEDRESTART_SUSPEND"] == "1"
 
 
 def test_a_rejected_key_fails_the_step(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -164,39 +266,75 @@ def test_a_rejected_key_fails_the_step(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "tskey-abc" not in str(err.value)
 
 
+def test_a_key_join_that_does_not_end_running_is_needed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The tailnet wants an admin to approve new machines: joined, not connected."""
+    _has_key(monkeypatch)
+    ex = Scripted(answers={**MKTEMP, **_answers("tailscale", "NeedsMachineAuth")})
+    step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex))
+    assert (step.state, step.fix) == ("needed", "")
+    assert step.detail.startswith("installed") and "NeedsMachineAuth" in step.detail
+    assert ex.calls[6:] == [STATUS]
+
+
 def test_absent_without_a_key_runs_up_on_the_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The sign-in link goes to the owner's terminal: the call is not captured."""
+    """The sign-in link goes to the owner's terminal: the call is not captured, and it
+    gives up after 15 minutes instead of waiting for ever."""
     monkeypatch.setattr(tailscale, "_terminal", lambda: True)
     ex = Scripted(answers={**MKTEMP, **_answers("tailscale", "Running")})
     step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex))
-    [up] = _ups(ex)
-    assert up == ["sudo", "tailscale", "up", "--ssh"]
-    assert ex.interactives[ex.calls.index(up)] is True
+    assert ex.calls == [*INSTALL, UP, STATUS, PREFS]
+    assert ex.interactives[5] is True
     assert step.state == "installed" and "SSH is on" in step.detail
 
 
-def test_a_sign_in_that_was_not_finished_is_needed(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("code", [1, 130])  # the timeout, a refusal, a killed child
+def test_a_sign_in_that_was_not_finished_is_needed(
+    monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
     monkeypatch.setattr(tailscale, "_terminal", lambda: True)
     ex = Scripted(answers={
-        **MKTEMP, **_answers("tailscale", "NeedsLogin"), ("tailscale", "up"): Result(130),
+        **MKTEMP, **_answers("tailscale", "NeedsLogin"), ("tailscale", "up"): Result(code),
     })
     step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex))
-    assert (step.state, step.fix) == ("needed", "sudo tailscale up --ssh")
+    assert (step.state, step.fix) == ("needed", SIGN_IN)
+    assert ex.calls == [*INSTALL, UP]
+
+
+def test_ctrl_c_during_the_sign_in_ends_the_step_not_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tailscale, "_terminal", lambda: True)
+    ex = Interrupted(answers={**MKTEMP, **_answers("tailscale", "NeedsLogin")})
+    step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex))  # no KeyboardInterrupt comes out
+    assert (step.state, step.fix) == ("needed", SIGN_IN)
+    assert "interrupted" in step.detail
+    assert ex.calls == [*INSTALL, UP]
+
+
+def test_a_sign_in_that_exits_zero_but_is_not_running_is_needed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tailscale, "_terminal", lambda: True)
+    ex = Scripted(answers={**MKTEMP, **_answers("tailscale", "NeedsLogin")})
+    step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex))
+    assert (step.state, step.fix) == ("needed", SIGN_IN)
+    assert ex.calls == [*INSTALL, UP, STATUS]
 
 
 def test_absent_without_a_key_or_a_terminal_does_not_block() -> None:
     ex = Scripted(answers={**MKTEMP, **_answers("tailscale", "NeedsLogin")})
     step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex))
-    assert (step.state, step.fix) == ("needed", "sudo tailscale up --ssh")
-    assert ["sh", SCRIPT] in ex.calls  # installed
-    assert _ups(ex) == []  # but nothing waits on a sign-in nobody can do
+    assert (step.state, step.fix) == ("needed", SIGN_IN)
+    assert ex.calls == INSTALL  # installed, but nothing waits on a sign-in nobody can do
 
 
 def test_a_failed_install_script_fails_the_step() -> None:
     ex = Scripted(answers={**MKTEMP, ("sh", SCRIPT): Result(1)})
     with pytest.raises(InstallError):
         tailscale.ensure(Ctx(os=UBUNTU, ex=ex))
-    assert _ups(ex) == []
+    assert ex.calls == INSTALL
 
 
 def test_dry_run_installs_nothing() -> None:
@@ -208,7 +346,9 @@ def test_dry_run_installs_nothing() -> None:
 
 def test_ssh_ready_is_false_on_a_machine_without_tailscale() -> None:
     ex = Scripted()
-    assert tailscale.ssh_ready(Ctx(os=UBUNTU, ex=ex)) is False
+    ctx = Ctx(os=UBUNTU, ex=ex)
+    assert tailscale.ssh_ready(ctx) is False
+    assert tailscale.ssh_state(ctx) == "unknown"
     assert ex.calls == []
 
 
@@ -221,19 +361,21 @@ class _Stream:
 
 
 @pytest.mark.parametrize(
-    ("stdin", "stdout", "off", "seen"),
+    ("stdin", "stdout", "stderr", "off", "seen"),
     [
-        (False, True, "", True),  # curl … | bash: stdin is the pipe, stdout the terminal
-        (True, False, "", True),
-        (False, False, "", False),
-        (True, True, "1", False),  # DEVBOOST_NONINTERACTIVE
+        (False, False, True, "", True),  # curl … | bash … >log: the link still shows
+        (True, True, False, "", False),  # 2>log: `tailscale up` prints the link to stderr
+        (False, False, False, "", False),
+        (True, True, True, "1", False),  # DEVBOOST_NONINTERACTIVE
     ],
 )
-def test_a_terminal_on_either_side_can_show_the_sign_in_link(
-    monkeypatch: pytest.MonkeyPatch, stdin: bool, stdout: bool, off: str, seen: bool
+def test_the_sign_in_link_needs_a_terminal_on_stderr(
+    monkeypatch: pytest.MonkeyPatch, stdin: bool, stdout: bool, stderr: bool, off: str,
+    seen: bool,
 ) -> None:
     monkeypatch.undo()  # the real _terminal, not the fixture's
     monkeypatch.setattr("sys.stdin", _Stream(stdin))
     monkeypatch.setattr("sys.stdout", _Stream(stdout))
+    monkeypatch.setattr("sys.stderr", _Stream(stderr))
     monkeypatch.setenv("DEVBOOST_NONINTERACTIVE", off)
     assert tailscale._terminal() is seen
