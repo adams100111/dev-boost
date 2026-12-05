@@ -16,6 +16,7 @@ import stat
 from collections.abc import Collection, Sequence
 from pathlib import Path
 
+from devboost.core import log
 from devboost.core.errors import InstallError, UnsupportedOS
 from devboost.exec.primitives import tmpdir
 from devboost.exec.primitives.remote_script import DOWNLOAD
@@ -103,7 +104,8 @@ def _masked(path: Path) -> bool:
 def _units_step(units: dict[str, Path]) -> Step:
     """Units are there and the socket is not: the owner's command, never run here."""
     wanted = [u for u in _SOCKETS if u in units] or [u for u in _SERVICES if u in units]
-    masked = [u for u in wanted if _masked(units[u])]
+    # Any masked unit, not only the ones to enable: a socket cannot start a masked service.
+    masked = [u for u in units if _masked(units[u])]
     if masked:
         return Step(
             "nix", "needed",
@@ -116,18 +118,23 @@ def _units_step(units: dict[str, Path]) -> Step:
     )
 
 
-def _install_failed(command: str, code: int, why: str, nix_root: Path) -> InstallError:
+def _install_failed(
+    command: str, code: int, why: str, said: str, nix_root: Path
+) -> InstallError:
     """The installer's failure, with what the owner does next. With `--no-confirm` a
-    failed install is not reverted: its receipt and a copy of the installer stay in /nix."""
+    failed install is not reverted: its receipt and a copy of the installer stay in /nix.
+    Its output is captured, so the end of what it *said* is quoted."""
     err = InstallError("nix", command, code)
     uninstaller = nix_root / "nix-installer"
     remedy = (
         f"What it installed was left in place: run `sudo {uninstaller} uninstall`, then "
         "run this again"
         if os.path.lexists(uninstaller)
-        else "It left no uninstaller: read its output above before running this again"
+        else "It left no uninstaller in /nix, so there is nothing to uninstall"
     )
-    err.args = (f"module 'nix': the Nix installer {why} ({command}). {remedy}",)
+    last = log.quoted(said.strip()[-300:])
+    told = f" It said: {last!r}." if last else ""
+    err.args = (f"module 'nix': the Nix installer {why} ({command}).{told} {remedy}",)
     return err
 
 
@@ -155,11 +162,13 @@ def _install(ctx: Ctx, arch: str, sha256: str, nix_root: Path) -> None:
         res = ctx.ex.run(run)
         command = " ".join(run)
         if not res.ok:
-            raise _install_failed(command, res.code, f"failed (exit {res.code})", nix_root)
+            raise _install_failed(
+                command, res.code, f"failed (exit {res.code})", res.stderr, nix_root
+            )
         if not _daemon_socket(nix_root):
             raise _install_failed(
                 command, 1, f"exited 0 but left no daemon socket at {nix_root / _SOCKET}",
-                nix_root,
+                res.stderr, nix_root,
             )
 
 

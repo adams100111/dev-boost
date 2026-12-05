@@ -210,19 +210,22 @@ def test_units_without_a_socket_name_the_units_that_exist(
     assert (step.state, step.fix) == ("needed", fix)
 
 
+@pytest.mark.parametrize("masked", ["nix-daemon.socket", "nix-daemon.service"])
 def test_a_masked_unit_is_said_to_be_masked_and_gets_no_enable_command(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, masked: str
 ) -> None:
+    """Enabling the socket cannot bring up a daemon whose service is masked."""
     ex = _machine(tmp_path, monkeypatch)
     _put(tmp_path, "usr-lib-systemd/nix-daemon.socket")
+    _put(tmp_path, "usr-lib-systemd/nix-daemon.service")
     (tmp_path / "etc-systemd").mkdir()
-    (tmp_path / "etc-systemd/nix-daemon.socket").symlink_to("/dev/null")  # /etc wins
+    (tmp_path / "etc-systemd" / masked).symlink_to("/dev/null")  # /etc wins
 
     step = _ensure(ex, tmp_path)
 
     assert ex.calls == []
     assert (step.state, step.fix) == ("needed", "")
-    assert "nix-daemon.socket is masked" in step.detail
+    assert f"{masked} is masked" in step.detail
 
 
 @pytest.mark.parametrize(
@@ -458,10 +461,13 @@ def test_installer_that_exits_non_zero_fails_with_the_remedy_and_cleans_up(
     ex = _machine(
         tmp_path, monkeypatch, installs=False, leaves=("nix-installer", "receipt.json")
     )
-    ex.answers[("env",)] = Result(3)
+    ex.answers[("env",)] = Result(3, stderr="info: planning\nerror: \x1b[31mgroup nixbld exists\n")
 
     with pytest.raises(InstallError) as caught:
         _ensure(ex, tmp_path)
+
+    assert "group nixbld exists" in str(caught.value)  # its output is captured: quote it
+    assert "\x1b" not in str(caught.value)
 
     assert (caught.value.command, caught.value.code) == (" ".join(INSTALL), 3)
     assert f"sudo {tmp_path}/nix/nix-installer uninstall" in str(caught.value)
@@ -484,7 +490,7 @@ def test_installer_that_fails_before_it_leaves_an_uninstaller_names_none(
         _ensure(ex, tmp_path)
 
     assert "nix-installer uninstall" not in str(caught.value)
-    assert "left no uninstaller" in str(caught.value)
+    assert "nothing to uninstall" in str(caught.value)
 
 
 def test_dry_run_on_a_machine_without_nix_runs_nothing(
