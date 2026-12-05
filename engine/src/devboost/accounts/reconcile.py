@@ -7,7 +7,13 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from devboost.accounts.config import AccountsError, ManagedUser, dump_users_toml, users_path
+from devboost.accounts.config import (
+    AccountsError,
+    ManagedUser,
+    dump_users_toml,
+    sudo_command_problem,
+    users_path,
+)
 from devboost.core import log
 from devboost.exec.primitives import usermgmt as um
 from devboost.model import Ctx
@@ -19,16 +25,41 @@ def home_of(user: ManagedUser) -> str:
     return f"/home/{user.name}"
 
 
-def _sudo_commands(content: str | None) -> set[str]:
-    """The commands one drop-in line grants (``sudoers_content``'s own format)."""
-    if not content or "NOPASSWD:" not in content:
-        return set()
-    return {c.strip() for c in content.split("NOPASSWD:", 1)[1].split(",") if c.strip()}
+#: A name sudoers reads as an alias, never as a user (sudoers(5), "NAME ::=
+#: [A-Z]([A-Z][0-9]_)*"): a line that starts with it grants the account nothing.
+_ALIAS = re.compile(r"[A-Z][A-Z0-9_]*")
+
+
+def own_grant(dropin: str, uid: int, name: str) -> tuple[str, ...] | None:
+    """The commands *dropin* grants the account, read only from dev-boost's own format:
+    ``()`` for no text at all, None for any other text (what it grants is not known).
+
+    The whole text has to be the one line ``sudoers_content`` writes, for this account:
+    ``#<uid> ALL=(ALL) NOPASSWD: <commands>``, or the same line with the account's name
+    (what 1.4.0 wrote), then at most one line break. The commands are ``ALL`` alone, or
+    commands that could be stored (``sudo_command_problem``) joined by ", " and without
+    a ``#``, which starts a comment in sudoers. A comment, a second line, another user,
+    host or run-as user, or anything else is not read as a grant.
+    """
+    if not dropin:
+        return ()
+    for who in (f"#{uid}", *(() if _ALIAS.fullmatch(name) else (name,))):
+        line = dropin.removeprefix(f"{who} ALL=(ALL) NOPASSWD: ")
+        if line == dropin:
+            continue
+        commands = tuple(line.removesuffix("\n").split(", "))
+        if commands == ("ALL",) or not any(
+            "#" in c or sudo_command_problem(c) for c in commands
+        ):
+            return commands
+    return None
 
 
 #: Said with every change that makes root lock the account and end what it runs: a
 #: right that is removed stays in every process the account already runs.
 ENDS = "this ends its sessions and jobs"
+#: Said when an apply opens the lock a disable took (``disabled_note``).
+REOPENS = "it is unlocked again"
 
 
 @dataclass(frozen=True)
@@ -39,32 +70,42 @@ class DropinChange:
     every command), ``()`` for no drop-in, None when the file is left exactly as it is.
     ``gone`` and ``gained`` are the commands the account loses and gets; ``withheld``
     the ones stored for it that the machine does not have and this apply does not put
-    back.
+    back. ``unread``: the drop-in is not in dev-boost's own format (``own_grant``), so
+    what it grants, and what the account loses or gets with it, is not known.
     """
 
     grant: tuple[str, ...] | None
     gone: tuple[str, ...]
     gained: tuple[str, ...]
     withheld: tuple[str, ...]
+    unread: bool = False
 
 
-def dropin_change(user: ManagedUser, dropin: str, *, widen: bool) -> DropinChange:
-    """The change from *dropin* (the text on disk, empty for none) to *user*'s tier.
+def dropin_change(user: ManagedUser, dropin: str, *, uid: int, widen: bool) -> DropinChange:
+    """The change from *dropin* (the text on disk, empty for none) to *user*'s tier;
+    *uid* is the account's.
 
     With *widen* the stored tier is written, whatever is there. Without it the account
     never gets more than the drop-in on disk grants: a command that is stored but not
     there is left out, and a file that grants less than a stored ``nopasswd`` stays as
-    it is. So does a file with no command in dev-boost's own format (its owner wrote
-    something else there) under a tier that has a drop-in: what it grants is not known
-    to be more. What is written is always built from the stored commands, never from
-    the text on disk. One function for the apply and for what is announced before it.
+    it is. A file that is not in dev-boost's own format (its owner wrote something else
+    there) is left exactly as it is without *widen*, under every tier: what it grants
+    is not known, so it is neither written again as a grant nor taken away. What is
+    written is always built from the stored commands, never from the text on disk. One
+    function for the apply and for what is announced before it.
     """
     wanted = {"nopasswd": ("ALL",), "allowlist": user.sudo_commands}.get(user.privilege, ())
-    had = _sudo_commands(dropin)
+    own = own_grant(dropin, uid, user.name)
+    if own is None:
+        return DropinChange(
+            grant=wanted if widen else None, gone=(), gained=wanted if widen else (),
+            withheld=() if widen else wanted, unread=True,
+        )
+    had = set(own)
     grant: tuple[str, ...] | None = wanted
     if not widen and "ALL" not in had:
         if "ALL" in wanted or (wanted and not had):
-            grant = None if dropin.strip() else ()  # as it is; one that is gone stays gone
+            grant = None if had else ()  # as it is; one that is gone stays gone
         else:
             grant = tuple(c for c in wanted if c in had)
     after = had if grant is None else set(grant)
@@ -76,11 +117,16 @@ def dropin_change(user: ManagedUser, dropin: str, *, widen: bool) -> DropinChang
     )
 
 
+#: How the two messages name a drop-in that ``own_grant`` does not read.
+_UNREAD = "not in dev-boost's own format"
+
+
 def rights_preview(
     user: ManagedUser,
     groups: Collection[str],
     dropin: str | None,
     *,
+    uid: int,
     admin: str,
     widen: bool,
 ) -> tuple[list[str], list[str]]:
@@ -89,7 +135,8 @@ def rights_preview(
 
     From the machine's state, as the apply decides it (``_apply_privilege``): *groups*
     are the account's groups now, *dropin* its drop-in's text (None when it could not
-    be read), *admin* the group a ``full`` or ``nopasswd`` account is added to.
+    be read), *uid* its uid, *admin* the group a ``full`` or ``nopasswd`` account is
+    added to.
     """
     changes: list[str] = []
     notes: list[str] = []
@@ -106,23 +153,27 @@ def rights_preview(
     if dropin is None:
         notes.append("sudo rules could not be read without root")
         return changes, notes
-    change = dropin_change(user, dropin, widen=widen)
+    change = dropin_change(user, dropin, uid=uid, widen=widen)
     without = "sudo without a password for"
+    if change.unread and change.grant is None:
+        notes.append(
+            f"its sudoers drop-in is {_UNREAD}, so what it grants is not known: left as "
+            f"it is (pass --privilege {tier} to "
+            f"{'remove' if tier in ('none', 'full') else 'replace'} it)"
+        )
+        return changes, notes
+    if change.unread:
+        # It may have granted anything: the apply ends what may still carry that.
+        changes.append(
+            f"sudo rules change: its drop-in, which is {_UNREAD}, is "
+            f"{'replaced' if change.grant else 'removed'}; {ENDS}"
+        )
     if change.gone:
         changes.append(f"sudo rules change: loses {without} {', '.join(change.gone)}; {ENDS}")
     if change.gained:
         changes.append(f"sudo rules change: gains {without} {', '.join(change.gained)}")
-    if dropin.strip() and not _sudo_commands(dropin) and change.grant is not None:
-        changes.append(
-            "sudo rules change: its drop-in, which grants nothing dev-boost can read, is "
-            + ("replaced" if change.grant else "removed")
-        )
     if "ALL" in change.withheld:
-        state = (
-            "grants less" if _sudo_commands(dropin)
-            else "is gone" if not dropin.strip()
-            else "grants nothing dev-boost can read"
-        )
+        state = "grants less" if dropin else "is gone"
         notes.append(
             f"privilege {tier} is stored for it, but its sudoers drop-in {state}: left as "
             f"it is (pass --privilege {tier} to put it back)"
@@ -143,7 +194,8 @@ def _apply_privilege(
     to act on: they are still held by whatever the account is running). *hold* is
     called before the first of them goes. Without *widen* nothing is given that the
     account does not have now: no admin group is added, and the drop-in only ever gets
-    narrower (``dropin_change``)."""
+    narrower (``dropin_change``). A drop-in that is not in dev-boost's own format is
+    left without *widen*; with it, it is replaced or removed like a right that goes."""
     lost: list[str] = []
     if user.privilege in ("full", "nopasswd"):
         if widen:  # else: in it already, or taken out by its owner and left out
@@ -151,8 +203,9 @@ def _apply_privilege(
     else:
         groups = um.remove_admin_group(ctx, user.name, hold=hold)
         lost += [f"the {group} group" for group in groups]
-    change = dropin_change(user, um.read_sudoers(ctx, user.name), widen=widen)
-    if change.gone:
+    change = dropin_change(user, um.read_sudoers(ctx, user.name), uid=uid, widen=widen)
+    replaced = change.unread and change.grant is not None
+    if change.gone or replaced:
         hold()
     if change.grant:
         content = um.sudoers_content(f"#{uid}", user.privilege, change.grant)
@@ -162,6 +215,8 @@ def _apply_privilege(
         um.remove_sudoers(ctx, user.name)
     if change.gone:
         lost.append("sudo without a password for " + ", ".join(change.gone))
+    if replaced:
+        lost.append(f"a sudoers drop-in that was {_UNREAD}, which may have given it sudo")
     return lost
 
 
@@ -227,14 +282,89 @@ def _root(ctx: Ctx, *argv: str) -> None:
         raise AccountsError(f"{' '.join(argv)} failed (exit {res.code})")
 
 
-#: What ``_hold`` writes in the marker of an account it found locked: whether its
-#: password was locked, and its expiry date field (``um.lock_state``).
-_KEPT = re.compile(r"kept (L|-) (\d+|-)")
+def disabled_note(name: str) -> Path:
+    """The file in which ``disable_user`` keeps the lock *name* had before it was
+    disabled. It stays while the account is disabled, next to ``kill_marker``: the lock
+    of a disable is dev-boost's own, and without this file a later run would read it as
+    one the account's owner took."""
+    return users_path().parent / f"disabled-{name}"
 
 
-def _hold(ctx: Ctx, user: ManagedUser) -> None:
-    """Write the marker, then lock an enabled account: the start of the sequence that
-    ends its processes.
+#: (is the password locked, the expiry date field): ``um.lock_state``.
+Lock = tuple[bool, str]
+#: What the marker and ``disabled_note`` hold: the lock the account had before
+#: dev-boost locked it, after the uid when a delete wrote it. One line, one write.
+_NOTE = re.compile(r"(?:uid (\d+) )?kept (L|-) (\d+|-)")
+_UNCHANGED = "nothing was changed"
+
+
+def _note(found: Lock, uid: int | None = None) -> str:
+    who = "" if uid is None else f"uid {uid} "
+    return f"{who}kept {'L' if found[0] else '-'} {found[1] or '-'}\n"
+
+
+def _read_note(ctx: Ctx, path: Path) -> tuple[int | None, Lock] | None:
+    """(the uid, the lock) *path* holds, read by root as it is written; None when it
+    holds anything else, nothing, or cannot be read."""
+    res = ctx.ex.run(["cat", str(path)], sudo=True)
+    note = _NOTE.fullmatch(res.stdout.removesuffix("\n")) if res.ok else None
+    if note is None:
+        return None
+    return (int(note[1]) if note[1] else None), (note[2] == "L", note[3].strip("-"))
+
+
+def _write_note(ctx: Ctx, path: Path, text: str) -> None:
+    """One write of the whole note. One that fails leaves no file it made: a file with
+    nothing in it would later be read as "locked before" (``_lock_before``)."""
+    fresh = not path.exists()
+    if not ctx.ex.run(["tee", str(path)], sudo=True, stdin=text).ok:
+        if fresh:
+            ctx.ex.run(["rm", "-f", str(path)], sudo=True)
+        raise AccountsError(f"could not write {path}; {_UNCHANGED}")
+
+
+def _stays_locked(name: str) -> str:
+    return f"it stays locked; `devboost accounts enable {name}` opens it"
+
+
+def _lock_before(ctx: Ctx, user: ManagedUser) -> Lock:
+    """The lock *user* had before dev-boost locked it: what is restored after the kill.
+
+    With no marker and no ``disabled_note`` it is the account's shadow entry as it is
+    now; one that cannot be read, or whose expiry is not a number, raises before
+    anything is changed. With one of them, the lock on the account may be dev-boost's
+    own (``um.lock``: a ``!`` password, expiry ``1``), so the note says what was there
+    before, except for a field its owner has changed since: a password that is no
+    longer locked stays open, and an expiry that is no longer ``1`` is kept as it is
+    now. A note that says nothing readable (written by an older build, or cut short)
+    fails closed: the account counts as locked before.
+    """
+    found = um.lock_state(ctx, user.name)
+    now = None if found is None or not re.fullmatch(r"\d*", found[1]) else found
+    for path in (kill_marker(user.name), disabled_note(user.name)):
+        if not path.exists():
+            continue
+        note = _read_note(ctx, path)
+        if note is None:
+            log.warn(
+                f"{user.name}: {path} does not say whether it was locked before "
+                f"dev-boost locked it, so {_stays_locked(user.name)}"
+            )
+            return True, "1"
+        was = note[1]
+        if now is None:
+            return was
+        return was[0] and now[0], was[1] if now[1] == "1" else now[1]
+    if now is None:
+        raise AccountsError(f"could not read the account's lock state; {_UNCHANGED}")
+    return now
+
+
+def _hold(
+    ctx: Ctx, user: ManagedUser, *, uid: int | None = None, disabling: bool = False
+) -> None:
+    """Write the marker, then lock the account: the start of the sequence that ends
+    its processes.
 
     The marker is there before the first right is removed and goes only when the whole
     sequence is over (``_release``). A run that fails or is interrupted anywhere in
@@ -243,36 +373,23 @@ def _hold(ctx: Ctx, user: ManagedUser) -> None:
     changed.
 
     The lock is this sequence's own, and ``_end_processes`` opens it again. So what the
-    account's owner had locked before (its password, an expiry date) is written in the
-    marker first, and only by the run that makes the marker: a later run would read the
-    lock an earlier one took. A marker without it means the account was open.
+    account's owner had locked before (its password, an expiry date) is read first
+    (``_lock_before``) and is what the marker holds, in the one write that makes it: a
+    marker is never there without it. *uid* is written with it by a delete, which needs
+    it once the name is gone. With *disabling* the same note is kept in
+    ``disabled_note`` first, for the run that enables the account again.
     """
-    marker = kill_marker(user.name)
-    found = None if marker.exists() else um.lock_state(ctx, user.name)
-    _mark(ctx, user)
-    if found is not None and (found[0] or found[1]):
-        kept = f"kept {'L' if found[0] else '-'} {found[1] or '-'}\n"
-        if not ctx.ex.run(["tee", str(marker)], sudo=True, stdin=kept).ok:
-            raise AccountsError(f"could not write {marker}; {user.name} was not changed")
+    before = _lock_before(ctx, user)
+    if disabling:
+        _write_note(ctx, disabled_note(user.name), _note(before))
+    _write_note(ctx, kill_marker(user.name), _note(before, uid))
     um.lock(ctx, user.name)
 
 
-def _kept_lock(ctx: Ctx, user: ManagedUser) -> tuple[bool, str] | None:
-    """What ``_hold`` found locked and wrote in the marker: (the password, the expiry
-    date field). None when the marker holds none: the account was open."""
-    res = ctx.ex.run(["cat", str(kill_marker(user.name))], sudo=True)
-    kept = _KEPT.fullmatch(res.stdout.strip()) if res.ok else None
-    if kept is None:
-        return None
-    return kept.group(1) == "L", kept.group(2).strip("-")
-
-
-def _mark(ctx: Ctx, user: ManagedUser) -> None:
-    _root(ctx, "touch", str(kill_marker(user.name)))
-
-
-def _release(ctx: Ctx, user: ManagedUser) -> None:
-    _root(ctx, "rm", "-f", str(kill_marker(user.name)))
+def _release(ctx: Ctx, user: ManagedUser, *, disabled: bool = False) -> None:
+    """Remove the marker; ``disabled_note`` too unless the account stays *disabled*."""
+    paths = [kill_marker(user.name), *(() if disabled else (disabled_note(user.name),))]
+    _root(ctx, "rm", "-f", *(str(path) for path in paths))
 
 
 def _kill(ctx: Ctx, user: ManagedUser, uid: int) -> None:
@@ -286,28 +403,42 @@ def _kill(ctx: Ctx, user: ManagedUser, uid: int) -> None:
         ) from exc
 
 
-def _end_processes(ctx: Ctx, user: ManagedUser, uid: int, lost: list[str]) -> None:
+def _end_processes(
+    ctx: Ctx, user: ManagedUser, uid: int, lost: list[str], *, pending: bool = True
+) -> None:
     """End what an enabled account runs, with the account already locked and capped.
 
     A group or a sudo rule that is removed stays in every process the account already
     runs (credentials are read when a process starts). The account is unlocked only
     after a clean kill, and the marker goes last: an unlock that fails is tried again.
     The unlock opens the lock ``_hold`` took, no more: a password or an expiry date
-    that was locked before it (``_kept_lock``) is left, or put back, as it was found.
+    that was locked before it (the marker's note) is left, or put back, as it was
+    found, and that is said. A marker that cannot be read now opens nothing.
     """
     _kill(ctx, user, uid)
-    kept = _kept_lock(ctx, user)
-    if kept is None:
-        um.unlock(ctx, user.name)
-    else:
-        um.unlock(ctx, user.name, password=not kept[0], expire=kept[1])
-        if kept[1]:
-            log.warn(
-                f"{user.name}: it had an expiry date before this run (day {kept[1]} "
-                "since 1970), which was put back: an account its owner locked is not "
-                "opened here"
-            )
+    marker = kill_marker(user.name)
+    note = _read_note(ctx, marker)
+    if note is None:
+        raise AccountsError(
+            f"could not read in {marker} whether {user.name} was locked before this "
+            f"run: {_stays_locked(user.name)}"
+        )
+    locked, expire = note[1]
+    um.unlock(ctx, user.name, password=not locked, expire=expire)
+    if locked or expire:
+        kept = [
+            *(["its password lock"] if locked else []),
+            *([f"its expiry date (day {expire} since 1970)"] if expire else []),
+        ]
+        log.warn(
+            f"{user.name}: {' and '.join(kept)} from before this run was kept: an "
+            f"account its owner locked is not opened here; {_stays_locked(user.name)}"
+        )
     _release(ctx, user)
+    if not lost and not pending:
+        # Only the lock of a disable was there to open (``disabled_note``).
+        log.info(f"{user.name}: it was disabled by dev-boost and its row says enabled: {REOPENS}")
+        return
     why = f"lost {', '.join(lost)}" if lost else "an earlier run could not end its processes"
     log.warn(
         f"{user.name}: {why}; its sessions and processes were ended, because a running "
@@ -332,7 +463,8 @@ def apply_user(
     the account. The key write raises ``AccountsError`` when the account blocks it.
 
     When a right is about to be removed, or an earlier sequence did not finish
-    (``kill_marker``), the account is held (``_hold``: marker, lock) before anything is
+    (``kill_marker``), the account is held (``_hold``: its lock is read, then the
+    marker is written, then it is locked) before anything is
     taken from it, and its processes are ended. Before that kill it is locked, without
     the rights and capped, so a kill that fails leaves it that way (``_end_processes``).
     When a step in between fails, the kill is still tried and the step's error is raised
@@ -343,6 +475,9 @@ def apply_user(
     way, and its processes are ended whatever the tightening did (``disable_user``).
     *check_sudo* has the account's remaining sudo rights checked and reported even when
     nothing was removed (a create, an adoption, every `runner` run).
+    An enabled account that a disable locked (``disabled_note`` is there: its row was
+    enabled again by hand) goes through the same sequence, which ends in the unlock:
+    that lock is dev-boost's own, and the row says it is not wanted.
     Without *widen* (a `runner` run on an account that exists, with no sudo flag typed)
     the account's sudo rights are only ever narrowed: what is stored for it but not on
     the machine is not put back (``dropin_change``).
@@ -382,7 +517,7 @@ def apply_user(
             _hold(ctx, user)
             held = True
 
-    if pending:
+    if pending or disabled_note(user.name).exists():
         hold()
     tightened = False
     try:
@@ -395,7 +530,7 @@ def apply_user(
             # works. The account stays locked and the marker stays, for the next apply.
             _kill(ctx, user, uid)
     if held:
-        _end_processes(ctx, user, uid, lost)
+        _end_processes(ctx, user, uid, lost, pending=pending)
     if user.disk is not None:
         status = um.set_quota(ctx, user.name, home, user.disk)
         (log.ok if status == "enforced" else log.warn)(f"{user.name}: disk quota {status}")
@@ -411,9 +546,11 @@ def disable_user(
 ) -> None:
     """Lock the account and leave none of its processes running.
 
-    Locked first, before anything that can fail, so nothing new can log in while the
-    rest is ended; then the marker (``_mark``), so a disable that does not finish is
-    finished by the next apply or enable. Linger is turned off: a lingering user's
+    Held first (``_hold``: the lock it had before is written down, then the marker,
+    then the lock), so nothing new can log in while the rest is ended, and a disable
+    that does not finish is finished by the next apply or enable. When that cannot be
+    written, or the lock it had cannot be read, the account is locked all the same:
+    its row says disabled. Linger is turned off: a lingering user's
     manager is started again at boot, with the account's own units. ``enable``
     re-applies the account, which turns linger back on.
 
@@ -423,8 +560,12 @@ def disable_user(
     """
     if not um.exists(ctx, user.name):
         return
-    um.lock(ctx, user.name)
-    _mark(ctx, user)
+    try:
+        _hold(ctx, user, disabling=True)
+    except AccountsError as exc:
+        um.lock(ctx, user.name)
+        locked = f"{user.name} was locked all the same, because it is disabled"
+        raise AccountsError(str(exc).replace(_UNCHANGED, locked)) from exc
     um.disable_linger(ctx, user.name)
     uid = um.uid_of(ctx, user.name)
     try:
@@ -432,25 +573,29 @@ def disable_user(
             tighten(uid)
     finally:
         _kill(ctx, user, uid)
-    _release(ctx, user)
+    _release(ctx, user, disabled=True)
 
 
 def enable_user(ctx: Ctx, user: ManagedUser) -> None:
     """Unlock and re-apply. With a kill still pending (a disable or an apply whose kill
     did not finish) the account stays locked until ``apply_user`` has ended its
     processes; it is unlocked there, after the proof."""
+    # Enabling is the owner asking for it open: no lock that was found before is kept,
+    # whatever a hold or a disable wrote down, and whatever a marker fails to say.
+    _root(ctx, "rm", "-f", str(disabled_note(user.name)))
     marker = kill_marker(user.name)
     if not marker.exists():
         um.unlock(ctx, user.name)
-    elif _kept_lock(ctx, user) is not None:
-        # Enabling is the owner asking for it open: the lock a hold found is not kept.
-        if not ctx.ex.run(["tee", str(marker)], sudo=True, stdin="").ok:
-            raise AccountsError(f"could not write {marker}; {user.name} was not enabled")
+    elif um.exists(ctx, user.name):  # else the marker holds a delete's uid: left
+        _write_note(ctx, marker, _note((False, "")))
+        um.lock(ctx, user.name)  # so the hold reads its own lock, not one to keep
     apply_user(ctx, user)
 
 
 def _left_uid(ctx: Ctx, name: str) -> int | None:
-    """The uid ``delete_user`` wrote in *name*'s marker, None when it holds none.
+    """The uid ``delete_user`` wrote in *name*'s marker, None when it holds none (a
+    hold's note, or nothing). A bare number is a uid too: what a build before the note
+    wrote. The name is gone by now, so there is no lock this could open.
 
     Read by root, as it is written (`sudo tee`, under root's umask): the caller may be
     an admin who cannot open it. A marker that is there and cannot be read, or holds
@@ -462,8 +607,9 @@ def _left_uid(ctx: Ctx, name: str) -> int | None:
         return None
     res = ctx.ex.run(["cat", str(marker)], sudo=True)
     text = res.stdout.strip()
-    if res.ok and _KEPT.fullmatch(text):
-        return None  # a hold's own note (``_hold``), not a delete's uid
+    note = _NOTE.fullmatch(text) if res.ok else None
+    if note is not None:
+        return int(note[1]) if note[1] else None
     if not res.ok or (text and not text.isdigit()):
         raise AccountsError(
             f"could not read the uid in {marker} (cat exit {res.code}); nothing was "
@@ -490,22 +636,21 @@ def delete_user(ctx: Ctx, user: ManagedUser, *, purge: bool = False) -> None:
     groups it started with until it is killed, whenever the membership is removed.
 
     The marker holds the uid: after ``userdel`` no name leads to it, and a clean-up
-    that failed could not be run again. Everything of the clean-up is tried; the marker
+    that failed could not be run again. It holds the lock the account had before, in
+    the same write: a delete that fails leaves an account its owner locked locked.
+    Everything of the clean-up is tried; the marker
     goes last, and only when nothing failed. Left on an account ``userdel`` did not
     remove (it failed, or the run was interrupted), it is an ordinary pending kill: the
     next apply ends the processes and unlocks an enabled account. Left for a uid whose
     name is gone, it is finished by the next delete, or by ``apply_user`` before it
     makes the name again (``_finish_delete``).
     """
-    marker = str(kill_marker(user.name))
     if not um.exists(ctx, user.name):
         um.remove_sudoers(ctx, user.name)
         _finish_delete(ctx, user, purge=purge)
         return
     uid = um.uid_of(ctx, user.name)
-    if not ctx.ex.run(["tee", marker], sudo=True, stdin=f"{uid}\n").ok:
-        raise AccountsError(f"could not write {marker}; {user.name} was not removed")
-    um.lock(ctx, user.name)
+    _hold(ctx, user, uid=uid)
     um.remove_sudoers(ctx, user.name)
     um.remove_admin_group(ctx, user.name)
     um.disable_linger(ctx, user.name)

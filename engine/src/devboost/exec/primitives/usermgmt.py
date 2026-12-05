@@ -237,9 +237,9 @@ def unlock(ctx: Ctx, user: str, *, password: bool = True, expire: str = "") -> N
 
     The defaults open the account. A caller that locked an account it found locked
     (``lock_state``) passes what it found: *password* False leaves the password
-    locked, and *expire* is the expiry date to put back. usermod(8), ``-e``: "Integers
-    as input are interpreted as days after 1970-01-01. An input of -1 or an empty
-    string will blank the account expiration field".
+    locked, and *expire* is the expiry date to put back. What is relied on of
+    ``usermod -e``: a number is taken as a count of days since 1970-01-01 (the form the
+    shadow entry holds), and an empty string clears the expiry.
     """
     if password:
         ctx.ex.run(["usermod", "-U", user], sudo=True)
@@ -603,40 +603,59 @@ def remove_sudoers(ctx: Ctx, user: str) -> None:
 
 
 def read_sudoers(ctx: Ctx, user: str) -> str:
-    """The text of *user*'s drop-in, empty when there is none."""
-    res = ctx.ex.run(["cat", sudoers_path(user)], sudo=True)
-    return res.stdout if res.ok else ""
+    """The text of *user*'s drop-in, empty when there is none. A file that is there and
+    cannot be read raises: it is never taken for "no drop-in", which callers go on to
+    remove or to leave unwritten."""
+    path = sudoers_path(user)
+    res = ctx.ex.run(["cat", path], sudo=True)
+    if res.ok:
+        return res.stdout
+    if ctx.ex.run(["test", "-e", path], sudo=True).ok:
+        raise AccountsError(f"could not read {path} (cat exit {res.code})")
+    return ""
 
 
 _SUDOERS_UID = re.compile(r"#(\d+)\s")
 
 
-def prune_stale_sudoers(ctx: Ctx) -> list[str]:
-    """Remove dev-boost drop-ins whose ``#uid`` is no longer their account's uid.
+def stale_sudoers(ctx: Ctx) -> list[str]:
+    """The names whose dev-boost drop-in starts with a ``#uid`` that is no longer their
+    account's uid. Only reads: what ``prune_stale_sudoers`` removes, and what a run
+    says before it does.
 
     A drop-in names its account by uid (``sudoers_content``). When the account was
     removed outside dev-boost, the file stays, and the next user to get that uid gets
-    its sudo. A file whose name is not an account name, or that does not start with a
-    ``#uid``, is not dev-boost's to judge and is left alone. Returns the names removed.
+    its sudo. A file whose name is not an account name, that does not start with a
+    ``#uid``, or that cannot be read is not dev-boost's to judge and is left alone.
     """
     found = ctx.ex.run(
         ["find", "/etc/sudoers.d", "-maxdepth", "1", "-type", "f", "-name", "devboost-*"],
         sudo=True,
     )
-    removed: list[str] = []
+    stale: list[str] = []
     for path in found.stdout.splitlines():
         name = path.rsplit("/", 1)[-1].removeprefix("devboost-").replace("%2E", ".")
         if account_name_problem(name) or path != sudoers_path(name):
             continue
-        uid = _SUDOERS_UID.match(read_sudoers(ctx, name))
+        try:
+            uid = _SUDOERS_UID.match(read_sudoers(ctx, name))
+        except AccountsError:
+            continue
         if uid is None:
             continue
         now = ctx.ex.run(["id", "-u", name])
         if now.ok and now.stdout.strip() == uid.group(1):
             continue
+        stale.append(name)
+    return stale
+
+
+def prune_stale_sudoers(ctx: Ctx) -> list[str]:
+    """Remove the drop-ins ``stale_sudoers`` finds. Returns the names removed."""
+    stale = stale_sudoers(ctx)
+    for name in stale:
         remove_sudoers(ctx, name)
-        removed.append(name)
-    return removed
+    return stale
 
 
 # ---------------------------------------------------------------------------
