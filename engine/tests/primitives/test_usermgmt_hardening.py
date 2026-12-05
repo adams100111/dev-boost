@@ -88,9 +88,25 @@ def test_a_machine_without_sudo_gives_no_account_sudo_rights(
     not "could not check"."""
     said: list[str] = []
     monkeypatch.setattr("devboost.core.log.info", said.append)
+    monkeypatch.setattr(um, "_SUDOERS", "/nonexistent/sudoers")  # this machine may have one
     ex = FakeExecutor(scripts={"sudo": Result(127, stderr="sudo: No such file or directory")})
     assert um.sudo_rights(_ctx(ex), "dev") == []
     assert "no sudo" in said[0] and "dev" in said[0]
+
+
+def test_a_machine_with_sudo_rs_or_a_sudoers_file_is_not_a_machine_without_sudo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`sudo` is not on the system PATH, but a sudo there is under another name, or
+    the rules a sudo would read are: that is "could not check", never "no rights"."""
+    gone = Result(127, stderr="sudo: No such file or directory")
+    monkeypatch.setattr(um, "_SUDOERS", "/nonexistent/sudoers")
+    ex = FakeExecutor(scripts={"sudo": gone}, present={"sudo-rs"})
+    assert um.sudo_rights(_ctx(ex), "dev") is None
+    rules = tmp_path / "sudoers"
+    rules.write_text("root ALL=(ALL) ALL\n")
+    monkeypatch.setattr(um, "_SUDOERS", str(rules))
+    assert um.sudo_rights(_ctx(FakeExecutor(scripts={"sudo": gone})), "dev") is None
 
 
 def test_a_sudo_that_is_there_and_could_not_be_started_is_still_unread() -> None:

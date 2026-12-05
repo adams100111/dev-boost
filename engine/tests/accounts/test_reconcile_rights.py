@@ -740,3 +740,71 @@ def test_a_narrower_file_under_a_stored_nopasswd_is_left_as_it_is() -> None:
     reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(privilege="nopasswd"), widen=False)
     assert not _has(ex, "sudo", "tee", STAGE_FILE)
     assert not _has(ex, "sudo", "rm", "-f", "/etc/sudoers.d/devboost-dev")
+
+
+# --- the lock of a hold is opened again only as far as the hold closed it -----------------
+
+SHADOW = "getent shadow dev"
+MARKER_TEXT = "kept L 20000\n"
+
+
+def _shadow(password: str, expire: str) -> list[Result]:
+    return [Result(0, stdout=f"dev:{password}:19900:0:99999:7::{expire}:\n")]
+
+
+def test_an_account_its_owner_locked_by_hand_stays_locked_after_a_right_is_removed() -> None:
+    """Enabled in users.toml, locked by its owner (`usermod -L`, an expiry date): the
+    hold locks it again, and must not open afterwards what it did not close."""
+    ex = _ex(["dev wheel", "dev"], **{SHADOW: _shadow("!$6$salt$hash", "20000")})
+    marker = str(reconcile.kill_marker("dev"))
+    ex.seq[("cat", marker)] = [Result(0, stdout=MARKER_TEXT)]  # what the hold wrote
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert _index(ex, "sudo", "getent", "shadow", "dev") < _index(ex, "sudo", "tee", marker) \
+        < _index(ex, "sudo", "usermod", "-L") < _index(ex, "sudo", "pkill", "-KILL")
+    assert not _has(ex, "sudo", "usermod", "-U")
+    assert ["sudo", "usermod", "-e", "20000", "dev"] in ex.calls
+    assert ["sudo", "usermod", "-e", "", "dev"] not in ex.calls
+    assert _has(ex, "sudo", "rm", "-f", marker)
+
+
+def test_an_account_that_was_open_is_opened_again_as_before() -> None:
+    ex = _ex(["dev wheel", "dev"], **{SHADOW: _shadow("$6$salt$hash", "")})
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert not _has(ex, "sudo", "tee", str(reconcile.kill_marker("dev")))
+    assert ["sudo", "usermod", "-U", "dev"] in ex.calls
+    assert ["sudo", "usermod", "-e", "", "dev"] in ex.calls
+
+
+def test_the_state_found_survives_a_run_that_was_interrupted() -> None:
+    """The second run finds the lock the first one took. What it restores is what the
+    first run wrote down, never what it reads now."""
+    marker = reconcile.kill_marker("dev")
+    marker.parent.mkdir(parents=True)
+    marker.write_text(MARKER_TEXT)
+    ex = _ex(["dev"], **{SHADOW: _shadow("!$6$salt$hash", "1")})
+    ex.seq[("cat", str(marker))] = [Result(0, stdout=MARKER_TEXT)]
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert not _has(ex, "sudo", "getent", "shadow") and not _has(ex, "sudo", "tee", str(marker))
+    assert _killed(ex) and not _has(ex, "sudo", "usermod", "-U")
+    assert ["sudo", "usermod", "-e", "20000", "dev"] in ex.calls
+
+
+def test_enable_opens_an_account_whatever_an_unfinished_hold_wrote_down() -> None:
+    marker = reconcile.kill_marker("dev")
+    marker.parent.mkdir(parents=True)
+    marker.write_text(MARKER_TEXT)
+    ex = _ex(["dev"])
+    ex.seq[("cat", str(marker))] = [Result(0, stdout=MARKER_TEXT), Result(0, stdout="")]
+    reconcile.enable_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert _index(ex, "sudo", "pkill", "-KILL") < _index(ex, "sudo", "usermod", "-U", "dev")
+    assert ["sudo", "usermod", "-e", "", "dev"] in ex.calls
+
+
+def test_a_marker_that_holds_a_lock_state_is_no_uid_of_a_delete() -> None:
+    marker = reconcile.kill_marker("dev")
+    marker.parent.mkdir(parents=True)
+    marker.write_text(MARKER_TEXT)
+    ex = _ex(["dev"], **{"getent passwd dev": [Result(2)]})
+    ex.seq[("cat", str(marker))] = [Result(0, stdout=MARKER_TEXT)]
+    reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())  # the name is gone already
+    assert _has(ex, "sudo", "rm", "-f", str(marker))

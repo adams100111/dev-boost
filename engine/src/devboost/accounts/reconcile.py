@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -220,6 +221,11 @@ def _root(ctx: Ctx, *argv: str) -> None:
         raise AccountsError(f"{' '.join(argv)} failed (exit {res.code})")
 
 
+#: What ``_hold`` writes in the marker of an account it found locked: whether its
+#: password was locked, and its expiry date field (``um.lock_state``).
+_KEPT = re.compile(r"kept (L|-) (\d+|-)")
+
+
 def _hold(ctx: Ctx, user: ManagedUser) -> None:
     """Write the marker, then lock an enabled account: the start of the sequence that
     ends its processes.
@@ -229,9 +235,30 @@ def _hold(ctx: Ctx, user: ManagedUser) -> None:
     between leaves it, and the next apply or enable does the sequence again, whatever
     that one removes. A marker that cannot be written stops the run with nothing
     changed.
+
+    The lock is this sequence's own, and ``_end_processes`` opens it again. So what the
+    account's owner had locked before (its password, an expiry date) is written in the
+    marker first, and only by the run that makes the marker: a later run would read the
+    lock an earlier one took. A marker without it means the account was open.
     """
+    marker = kill_marker(user.name)
+    found = None if marker.exists() else um.lock_state(ctx, user.name)
     _mark(ctx, user)
+    if found is not None and (found[0] or found[1]):
+        kept = f"kept {'L' if found[0] else '-'} {found[1] or '-'}\n"
+        if not ctx.ex.run(["tee", str(marker)], sudo=True, stdin=kept).ok:
+            raise AccountsError(f"could not write {marker}; {user.name} was not changed")
     um.lock(ctx, user.name)
+
+
+def _kept_lock(ctx: Ctx, user: ManagedUser) -> tuple[bool, str] | None:
+    """What ``_hold`` found locked and wrote in the marker: (the password, the expiry
+    date field). None when the marker holds none: the account was open."""
+    res = ctx.ex.run(["cat", str(kill_marker(user.name))], sudo=True)
+    kept = _KEPT.fullmatch(res.stdout.strip()) if res.ok else None
+    if kept is None:
+        return None
+    return kept.group(1) == "L", kept.group(2).strip("-")
 
 
 def _mark(ctx: Ctx, user: ManagedUser) -> None:
@@ -259,9 +286,21 @@ def _end_processes(ctx: Ctx, user: ManagedUser, uid: int, lost: list[str]) -> No
     A group or a sudo rule that is removed stays in every process the account already
     runs (credentials are read when a process starts). The account is unlocked only
     after a clean kill, and the marker goes last: an unlock that fails is tried again.
+    The unlock opens the lock ``_hold`` took, no more: a password or an expiry date
+    that was locked before it (``_kept_lock``) is left, or put back, as it was found.
     """
     _kill(ctx, user, uid)
-    um.unlock(ctx, user.name)
+    kept = _kept_lock(ctx, user)
+    if kept is None:
+        um.unlock(ctx, user.name)
+    else:
+        um.unlock(ctx, user.name, password=not kept[0], expire=kept[1])
+        if kept[1]:
+            log.warn(
+                f"{user.name}: it had an expiry date before this run (day {kept[1]} "
+                "since 1970), which was put back: an account its owner locked is not "
+                "opened here"
+            )
     _release(ctx, user)
     why = f"lost {', '.join(lost)}" if lost else "an earlier run could not end its processes"
     log.warn(
@@ -394,8 +433,13 @@ def enable_user(ctx: Ctx, user: ManagedUser) -> None:
     """Unlock and re-apply. With a kill still pending (a disable or an apply whose kill
     did not finish) the account stays locked until ``apply_user`` has ended its
     processes; it is unlocked there, after the proof."""
-    if not kill_marker(user.name).exists():
+    marker = kill_marker(user.name)
+    if not marker.exists():
         um.unlock(ctx, user.name)
+    elif _kept_lock(ctx, user) is not None:
+        # Enabling is the owner asking for it open: the lock a hold found is not kept.
+        if not ctx.ex.run(["tee", str(marker)], sudo=True, stdin="").ok:
+            raise AccountsError(f"could not write {marker}; {user.name} was not enabled")
     apply_user(ctx, user)
 
 
@@ -412,6 +456,8 @@ def _left_uid(ctx: Ctx, name: str) -> int | None:
         return None
     res = ctx.ex.run(["cat", str(marker)], sudo=True)
     text = res.stdout.strip()
+    if res.ok and _KEPT.fullmatch(text):
+        return None  # a hold's own note (``_hold``), not a delete's uid
     if not res.ok or (text and not text.isdigit()):
         raise AccountsError(
             f"could not read the uid in {marker} (cat exit {res.code}); nothing was "
