@@ -779,7 +779,12 @@ def test_a_path_that_cannot_be_examined_counts_as_present(
             raise OSError(code, os.strerror(code))
         return real(path, *a, **kw)
 
+    def stat(path: Any, *a: Any, **kw: Any) -> os.stat_result:  # pathlib's way in
+        return lstat(path) if kw.get("follow_symlinks") is False else real_stat(path, *a, **kw)
+
+    real_stat = os.stat
     monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(os, "stat", stat)
 
     step = _ensure(ex, tmp_path)
 

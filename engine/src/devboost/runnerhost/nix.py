@@ -221,7 +221,8 @@ def _recorded(nix_root: Path, units: dict[str, Path]) -> Step | None:
 
 
 def _links_into(path: Path, root: Path) -> bool:
-    return path.is_symlink() and Path(os.path.realpath(path)).is_relative_to(
+    # os.path.islink: False on any error. Path.is_symlink raises on EIO, EACCES, ….
+    return os.path.islink(path) and Path(os.path.realpath(path)).is_relative_to(
         os.path.realpath(root)
     )
 
