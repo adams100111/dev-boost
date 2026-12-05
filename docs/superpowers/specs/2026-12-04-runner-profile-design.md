@@ -44,7 +44,7 @@ one-command way to get there for someone who uses dev-boost.
 |---|---|
 | D1 | A **`runner` profile**: `git`, `jq`, the agent CLIs alone (`claude-code`, `codex-code`, with `mise`, which both require), and the owner's agent rules and skills. No plugins, no MCP servers, no language servers, no editors, no prompt or shell extras, no multiplexer. |
 | D2 | The agent rules and skills reach a runner account **without** the workstation dotfiles: a runner-only apply of the chezmoi source limited to the agent directories, so the `Starship`/`Atuin`/`Zoxide`/`Direnv` chain of F4 is not pulled in. |
-| D3 | Nix and devenv are **not** in the profile. `runners add` installs them itself at user level and that stays the one place. |
+| D3 | Nix and devenv are **not** in the profile. `runners add` does not install Nix: it needs a multi-user Nix that is already there, and installs flakes, devenv, git and jq through it at user level. `devboost runner` installs that Nix at host level when the machine has none (corrected 2026-12-05). |
 | D4 | No shell config. runners sets the PATH of its own jobs and, per its spec, adds `~/.local/bin` there; the profile only has to install the CLIs where they already install themselves (F6). |
 | D5 | A **`devboost runner`** command modelled on `brain`: creates the account (default name `runner`, `privilege="none"`, caps, the owner's keys, linger) and bootstraps the `runner` profile into it. Idempotent like `brain`. |
 | D6 | Caps default from the machine's size and are flags (`--ram`, `--cpu`, `--disk`, `--tasks`), with the same closing reminder `brain` prints to review them on a machine that hosts production. |

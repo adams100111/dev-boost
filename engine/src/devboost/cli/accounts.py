@@ -173,7 +173,11 @@ def list_() -> None:
 def edit(name: str) -> None:
     """Edit a managed user via a prefilled form, then re-apply."""
     users = load_registry()
-    updated = run_form(default=_require(users, name))
+    try:
+        updated = run_form(default=_require(users, name))
+    except AccountsError as exc:  # what the form was given is not a usable row
+        log.error(f"{name}: {_said(exc)}; nothing was changed")
+        raise typer.Exit(2) from exc
     users[name] = updated
     _save_local(users)
     if not apply_one(_ctx(), updated):
@@ -310,6 +314,7 @@ def apply_one(
     bootstrap: reconcile.Bootstrap | None = None,
     drop_groups: tuple[str, ...] = (),
     check_sudo: bool = False,
+    widen: bool = True,
 ) -> bool:
     """Apply one user; a failed step is reported for that user, never raised.
 
@@ -319,7 +324,8 @@ def apply_one(
     """
     try:
         reconcile.apply_user(
-            ctx, user, bootstrap=bootstrap, drop_groups=drop_groups, check_sudo=check_sudo
+            ctx, user, bootstrap=bootstrap, drop_groups=drop_groups, check_sudo=check_sudo,
+            widen=widen,
         )
     except (DevbootError, OSError) as exc:
         log.error(f"{user.name}: {_said(exc)}")

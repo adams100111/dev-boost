@@ -24,6 +24,7 @@ from devboost.core.errors import NeedsUser, PresentUnmanaged, SecretsError, Unsu
 from devboost.core.osinfo import LINUX_FAMILIES, OsMap
 from devboost.core.registry import register
 from devboost.exec import invoker
+from devboost.exec.executor import Result
 from devboost.exec.primitives import age, pkg, systemd, usermgmt
 from devboost.model import Ctx, Module
 from devboost.modules._brew import BrewCask
@@ -32,8 +33,11 @@ from devboost.modules._launchd_jobs import job_scheduled, schedule_job
 from devboost.modules.macos import Homebrew
 from devboost.modules.secrets import age_key, bundle_path
 
+#: The undecryptable-bundle warning was given (one process is one run: once is enough).
+_undecryptable_said = False
 
-def _secret(ctx: Ctx, field: str) -> str | None:
+
+def secret(ctx: Ctx, field: str) -> str | None:
     """Read one field from the age secrets bundle, or None if unavailable.
 
     Server modules must not fail `devboost server` just because an optional secret
@@ -42,12 +46,20 @@ def _secret(ctx: Ctx, field: str) -> str | None:
     login keychain (M1), materialized 0600 only for the decrypt; off macOS it is exactly
     the configured key path, as before.
     """
+    global _undecryptable_said
     with age_key(ctx) as key:
         if key is None:
             return None
         try:
             data = age.decrypt(ctx, bundle_path(), key)
         except SecretsError:
+            if bundle_path().exists() and not _undecryptable_said:
+                _undecryptable_said = True
+                # Fixed text: never the error's own, which may quote what `age` printed.
+                log.warn(
+                    f"secrets: the bundle at {bundle_path()} could not be decrypted "
+                    "with this machine's key; going on without it"
+                )
             return None
     return data.get(field)
 
@@ -86,6 +98,21 @@ def _auth_key_file(key: str) -> Iterator[str]:
         yield f"--auth-key=file:{path}"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+#: Tailscale's official cross-distro installer (Linux).
+TS_INSTALL_URL = "https://tailscale.com/install.sh"
+
+
+def up_with_key(ctx: Ctx, key: str, *, timeout: str = "") -> Result:
+    """Linux: join the tailnet with Tailscale SSH on, the auth key kept off argv.
+
+    *timeout* (e.g. "2m") is `tailscale up --timeout` (up.go: "maximum amount of time to
+    wait for tailscaled to enter a Running state; default (0s) blocks forever"): a
+    tailnet that approves new machines by hand never reaches Running on its own."""
+    limit = [f"--timeout={timeout}"] if timeout else []
+    with _auth_key_file(key) as auth_arg:
+        return ctx.ex.run(["tailscale", "up", "--ssh", auth_arg, *limit], sudo=True)
 
 
 def _ts_app_running(ctx: Ctx) -> bool:
@@ -155,7 +182,7 @@ class _TailscaleMac:
         state = _ts_state(ctx)
         if state == "Running":
             return
-        key = _secret(ctx, "TAILSCALE_AUTHKEY")
+        key = secret(ctx, "TAILSCALE_AUTHKEY")
         if key and state == "NeedsLogin":
             with _auth_key_file(key) as auth_arg:
                 joined = ctx.ex.run([str(cli), "up", auth_arg]).ok
@@ -195,9 +222,9 @@ class Tailscale(Module):
     per_os = OsMap(macos=_TailscaleMac())
     # The tailscale-app cask is a .pkg, which brew installs with sudo (C-R21).
     needs_sudo_on_macos: ClassVar[bool] = True
-    # No hard `requires = (Secrets,)`: these read secrets OPTIONALLY via _secret (which
+    # No hard `requires = (Secrets,)`: these read secrets OPTIONALLY via secret (which
     # degrades to None when the bundle is absent). A hard require would let a missing
-    # bundle *block* them entirely (defeating the graceful path) — see _secret's docstring.
+    # bundle *block* them entirely (defeating the graceful path) — see secret's docstring.
 
     def verify(self, ctx: Ctx) -> bool:
         if (s := self.os_strategy(ctx)) is not None:
@@ -221,13 +248,12 @@ class Tailscale(Module):
             return
         # Official cross-distro installer (same curl|sh escape hatch as chezmoi/starship).
         if not ctx.ex.which("tailscale"):
-            ctx.ex.run(["sh", "-c", "curl -fsSL https://tailscale.com/install.sh | sh"])
+            ctx.ex.run(["sh", "-c", f"curl -fsSL {TS_INSTALL_URL} | sh"])
         # Bring the node up with Tailscale SSH when we have an auth key; otherwise leave
         # the one-time interactive `tailscale up` to the operator — never block install.
-        key = _secret(ctx, "TAILSCALE_AUTHKEY")
+        key = secret(ctx, "TAILSCALE_AUTHKEY")
         if key:
-            with _auth_key_file(key) as auth_arg:
-                ctx.ex.run(["tailscale", "up", "--ssh", auth_arg], sudo=True)
+            up_with_key(ctx, key)
         else:
             log.warn(
                 "tailscale: no TAILSCALE_AUTHKEY in secrets — "
@@ -396,7 +422,7 @@ def _b2_prepare(ctx: Ctx, *, shell_quoted: bool = False) -> Path:
     """
     values: dict[str, str] = {}
     for field in _B2_FIELDS:
-        value = _secret(ctx, field)
+        value = secret(ctx, field)
         if not value:
             raise NeedsUser(
                 "restic-b2: restic is installed, but the B2/restic secrets are missing",
@@ -452,9 +478,9 @@ class ResticB2(Module):
     profiles = ("server",)
     requires = (Homebrew,)  # macOS brews restic (M4-D9); Linux plans drop Homebrew
     per_os = OsMap(macos=_MacResticB2())
-    # No hard `requires = (Secrets,)`: these read secrets OPTIONALLY via _secret (which
+    # No hard `requires = (Secrets,)`: these read secrets OPTIONALLY via secret (which
     # degrades to None when the bundle is absent). A hard require would let a missing
-    # bundle *block* them entirely (defeating the graceful path) — see _secret's docstring.
+    # bundle *block* them entirely (defeating the graceful path) — see secret's docstring.
 
     def verify(self, ctx: Ctx) -> bool:
         if (s := self.os_strategy(ctx)) is not None:

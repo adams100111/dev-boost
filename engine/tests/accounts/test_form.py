@@ -48,3 +48,13 @@ def test_provisioning_hint_present_when_no_toolchains() -> None:
 
 def test_provisioning_hint_absent_when_toolchains_selected() -> None:
     assert provisioning_hint(("terminal",)) is None
+
+
+def test_merge_flags_carries_the_containers_mode() -> None:
+    kw: dict[str, object] = {
+        "ram": None, "cpu": None, "disk": None, "tasks": None, "privilege": "none",
+        "sudo_commands": (), "shell": "/bin/bash", "lock_shell": False, "linger": False,
+        "ssh_keys": (), "bootstrap_profiles": (),
+    }
+    assert merge_flags("dev", **kw).containers is None  # type: ignore[arg-type]
+    assert merge_flags("dev", **kw, containers="none").containers == "none"  # type: ignore[arg-type]

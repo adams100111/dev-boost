@@ -62,6 +62,10 @@ class Harness:
             return []
         return self.exec_log.read_text(encoding="utf-8").splitlines()
 
+    def exec_args(self) -> list[str]:
+        """The ``args=`` lines of the canned binary: one per time it ran."""
+        return [ln for ln in self.exec_lines() if ln.startswith("args=")]
+
     def curl_argvs(self) -> list[str]:
         """One line per curl invocation, holding that call's whole argv."""
         if not self.curl_args_log.exists():
@@ -531,6 +535,258 @@ def test_darwin_none_installs_only(stub_path: StubPath, tmp_path: Path) -> None:
     assert h.installed.is_file()
     assert h.link.is_symlink()
     assert h.exec_lines() == []
+
+
+# --------------------------------------------------------------------------- runner
+
+
+#: A sudo stub: log argv, answer `-n` probes with PROBE, else drop `--preserve-env=…` and
+#: `--` (as sudo does) and run the rest.
+_SUDO_RUNS = (
+    'printf "sudo %s\\n" "$*" >> "{log}"\n'
+    'case "${{1:-}}" in -n) {probe} ;; esac\n'
+    'case "${{1:-}}" in --preserve-env=*) shift ;; esac\n'
+    'case "${{1:-}}" in --) shift ;; esac\n'
+    'exec "$@"'
+)
+
+
+def _real_sudo(stub: StubPath, h: Harness) -> None:
+    """A sudo that logs its argv and then runs it, the way the real one does. `-n` calls
+    (the passwordless probe, the best-effort /usr/local/bin link) are only logged."""
+    stub.add("sudo", _SUDO_RUNS.format(log=h.order_log, probe="exit 0"))
+
+
+def test_linux_runner_runs_the_runner_command_through_sudo(
+    stub_path: StubPath, tmp_path: Path
+) -> None:
+    """`runner` is not a profile: the binary is run as `devboost runner`, by absolute
+    path (sudo's secure_path has no ~/.local/bin), never as `devboost install runner`."""
+    h = _make_harness(stub_path, tmp_path, system="Linux", machine="x86_64")
+    _real_sudo(stub_path, h)
+    proc = _run_get_sh(h, "runner")
+    assert proc.returncode == 0, _stderr(proc)
+    assert h.exec_args() == ["args=runner"]
+    assert h.order()[-1] == f"sudo -- {h.installed} runner"
+    assert h.installed.is_file()
+    assert (h.installed.parent / "devboost-x86_64.tar.gz").is_file()
+    assert h.leaked_temp_dirs() == []
+
+
+def test_linux_runner_passes_its_flags_through_unchanged(
+    stub_path: StubPath, tmp_path: Path
+) -> None:
+    """Everything after `runner` reaches `devboost runner` as it was given: one word stays
+    one word (a public key has spaces), and a later `runner` is not dropped."""
+    h = _make_harness(stub_path, tmp_path, system="Linux", machine="aarch64")
+    argv_log = tmp_path / "logs" / "argv.log"
+    (h.canned / "devboost-aarch64").write_text(
+        f'#!/bin/sh\nfor a in "$@"; do printf "[%s]\\n" "$a"; done > "{argv_log}"\n',
+        encoding="utf-8",
+    )
+    lines = [
+        f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}"
+        for p in sorted(h.canned.glob("devboost-*"))
+    ]
+    (h.canned / "checksums.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _real_sudo(stub_path, h)
+    key = "ssh-ed25519 AAAAC3Nza faisal@laptop"
+    proc = _run_get_sh(h, "runner", "--name", "runner", "--ssh-key", key, "--no-apply")
+    assert proc.returncode == 0, _stderr(proc)
+    assert argv_log.read_text(encoding="utf-8").splitlines() == [
+        "[runner]", "[--name]", "[runner]", "[--ssh-key]", f"[{key}]", "[--no-apply]",
+    ]
+
+
+def test_linux_runner_as_root_uses_no_sudo(stub_path: StubPath, tmp_path: Path) -> None:
+    h = _make_harness(stub_path, tmp_path, system="Linux", machine="x86_64", uid="0")
+    _real_sudo(stub_path, h)
+    proc = _run_get_sh(h, "runner", "--dry-run")
+    assert proc.returncode == 0, _stderr(proc)
+    assert h.exec_args() == ["args=runner --dry-run"]
+    assert not [line for line in h.order() if f"{h.installed} runner" in line]
+
+
+def test_linux_runner_keeps_stdin_for_the_password_prompt(
+    stub_path: StubPath, tmp_path: Path
+) -> None:
+    """sudo asks for the password on the terminal itself, so its stdin is left alone."""
+    h = _make_harness(
+        stub_path, tmp_path, system="Linux", machine="x86_64", GS_TEST_READ_STDIN="1"
+    )
+    _real_sudo(stub_path, h)
+    h.tty.write_text("FROM-TTY\n", encoding="utf-8")
+    proc = _run_get_sh(h, "runner", stdin=b"FROM-PIPE\n")
+    assert proc.returncode == 0, _stderr(proc)
+    assert h.exec_args() == ["args=runner"]
+    assert "stdin=FROM-PIPE" in h.exec_lines()
+
+
+def test_linux_runner_reports_a_failed_runner_command(
+    stub_path: StubPath, tmp_path: Path
+) -> None:
+    """get.sh ends as `devboost runner`: its exit code is the script's."""
+    h = _make_harness(stub_path, tmp_path, system="Linux", machine="x86_64")
+    stub_path.add("sudo", 'case "${1:-}" in -n) exit 0 ;; esac\nexit 7')
+    proc = _run_get_sh(h, "runner")
+    assert proc.returncode == 7
+
+
+def test_darwin_runner_refused_before_any_download(stub_path: StubPath, tmp_path: Path) -> None:
+    h = _make_harness(stub_path, tmp_path, brew=False)
+    proc = _run_get_sh(h, "runner", "--name", "runner")
+    assert proc.returncode == 1
+    assert "get.sh: a runner is a Linux machine" in _stderr(proc)
+    assert h.urls() == []
+    assert h.order() == []
+    assert h.exec_lines() == []
+    assert not (h.home / ".local").exists()
+
+
+def _linux_runner(stub: StubPath, tmp_path: Path, **kw: str | bool) -> Harness:
+    return _make_harness(stub, tmp_path, system="Linux", machine="x86_64", **kw)  # type: ignore[arg-type]
+
+
+def test_darwin_root_runner_hits_the_macos_refusal_first(
+    stub_path: StubPath, tmp_path: Path
+) -> None:
+    """Darwin + uid 0 + `runner`: the macOS refusal is the one said, not the root one."""
+    h = _make_harness(stub_path, tmp_path, uid="0")
+    proc = _run_get_sh(h, "runner")
+    assert proc.returncode == 1
+    err = _stderr(proc)
+    assert "get.sh: a runner is a Linux machine" in err
+    assert "as root" not in err
+    assert h.urls() == []
+
+
+def test_linux_runner_without_sudo_prints_the_su_command(
+    stub_path: StubPath, tmp_path: Path
+) -> None:
+    """A fresh machine with no sudo: say so, print the line to run as root (arguments
+    quoted so it pastes back), and fail without ever running `exec sudo`."""
+    h = _linux_runner(stub_path, tmp_path)
+    (tmp_path / "stubs" / "sudo").unlink()
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for d in ("/usr/bin", "/bin"):
+        for q in Path(d).iterdir():
+            if q.name != "sudo" and not (tools / q.name).exists():
+                (tools / q.name).symlink_to(q)
+    h.env["PATH"] = f"{tmp_path / 'stubs'}:{tools}"
+    proc = _run_get_sh(h, "runner", "--name", "my runner")
+    assert proc.returncode not in (0, 127)
+    err = _stderr(proc)
+    assert "get.sh: sudo is not installed" in err
+    assert f"  su -c '{h.installed} runner --name '\\''my runner'\\'''" in err
+    assert "not found" not in err
+    assert h.exec_lines() == []
+    assert h.leaked_temp_dirs() == []
+
+
+def test_the_su_line_is_read_back_unchanged_by_a_posix_shell(
+    stub_path: StubPath, tmp_path: Path
+) -> None:
+    # Root's shell on such a machine is often dash: single quotes only, never bash's
+    # `$'…'`. The printed line, run by sh with a `su` that does what su does with -c,
+    # starts devboost with exactly the arguments that were given.
+    h = _linux_runner(stub_path, tmp_path)
+    (tmp_path / "stubs" / "sudo").unlink()
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for d in ("/usr/bin", "/bin"):
+        for q in Path(d).iterdir():
+            if q.name != "sudo" and not (tools / q.name).exists():
+                (tools / q.name).symlink_to(q)
+    h.env["PATH"] = f"{tmp_path / 'stubs'}:{tools}"
+    args = ["--name", "my runner", "--ssh-key", "ssh-ed25519 AAAA it's $HOME `id` \\ *", ""]
+    proc = _run_get_sh(h, "runner", *args)
+    (line,) = [ln.split(": ", 1)[1] for ln in _stderr(proc).splitlines() if "  su -c " in ln]
+    assert "$'" not in line
+    seen = tmp_path / "seen"
+    shown = tmp_path / "show-args"
+    shown.write_text(f'#!/bin/sh\nfor a in "$@"; do printf "%s\\n" "$a"; done > {seen}\n')
+    shown.chmod(0o755)
+    su = tmp_path / "su-bin" / "su"
+    su.parent.mkdir()
+    su.write_text('#!/bin/sh\n[ "$1" = -c ] && exec /bin/sh -c "$2"\n')
+    su.chmod(0o755)
+    done = subprocess.run(  # noqa: S603
+        ["/bin/sh", "-c", line.replace(str(h.installed), str(shown))],
+        env={"PATH": f"{su.parent}:/usr/bin:/bin", "HOME": "/nowhere"},
+        capture_output=True, text=True, timeout=20, check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert seen.read_text().split("\n")[:-1] == ["runner", *args]
+
+
+def _password_sudo(stub: StubPath, h: Harness) -> None:
+    """A sudo that needs a password: the passwordless `-n` probe fails."""
+    stub.add("sudo", _SUDO_RUNS.format(log=h.order_log, probe="exit 1"))
+
+
+def test_linux_runner_needing_a_password_without_a_terminal_stops_clearly(
+    stub_path: StubPath, tmp_path: Path
+) -> None:
+    h = _linux_runner(stub_path, tmp_path, no_tty=True)
+    _password_sudo(stub_path, h)
+    proc = _run_get_sh(h, "runner")
+    assert proc.returncode != 0
+    err = _stderr(proc)
+    assert "needs your password and there is no terminal" in err
+    assert "ssh -t" in err
+    assert h.exec_lines() == []
+    assert not [ln for ln in h.order() if "runner" in ln]
+
+
+def test_linux_runner_with_a_password_and_a_tty_goes_on(
+    stub_path: StubPath, tmp_path: Path
+) -> None:
+    """GS_TTY opens, so sudo can ask there even though stdin is a pipe."""
+    h = _linux_runner(stub_path, tmp_path)
+    _password_sudo(stub_path, h)
+    proc = _run_get_sh(h, "runner")
+    assert proc.returncode == 0, _stderr(proc)
+    assert h.exec_args() == ["args=runner"]
+
+
+def test_linux_runner_passwordless_sudo_needs_no_terminal(
+    stub_path: StubPath, tmp_path: Path
+) -> None:
+    h = _linux_runner(stub_path, tmp_path, no_tty=True)
+    _real_sudo(stub_path, h)
+    proc = _run_get_sh(h, "runner")
+    assert proc.returncode == 0, _stderr(proc)
+    assert h.exec_args() == ["args=runner"]
+
+
+def test_linux_runner_sudo_keeps_the_devboost_settings_by_name(
+    stub_path: StubPath, tmp_path: Path
+) -> None:
+    """sudo's env_reset would drop DEVBOOST_*; they travel by name like accounts/bootstrap's
+    hand-off, and only those: nothing else of the environment is named."""
+    h = _linux_runner(
+        stub_path, tmp_path, DEVBOOST_TIMEOUT="5", DEVBOOST_RELEASE_BASE="file:///x",
+        SOME_SECRET="1",
+    )
+    _real_sudo(stub_path, h)
+    proc = _run_get_sh(h, "runner")
+    assert proc.returncode == 0, _stderr(proc)
+    assert h.order()[-1] == (
+        f"sudo --preserve-env=DEVBOOST_RELEASE_BASE,DEVBOOST_TIMEOUT -- {h.installed} runner"
+    )
+    assert "SOME_SECRET" not in "".join(h.order())
+
+
+@pytest.mark.parametrize(("uid", "prefix"), [("0", "devboost"), ("1000", "sudo devboost")])
+def test_linux_runner_running_line_pastes_back(
+    stub_path: StubPath, tmp_path: Path, uid: str, prefix: str
+) -> None:
+    h = _linux_runner(stub_path, tmp_path, uid=uid)
+    _real_sudo(stub_path, h)
+    proc = _run_get_sh(h, "runner", "--ssh-key", "ssh-ed25519 AAAA f@l")
+    assert proc.returncode == 0, _stderr(proc)
+    assert f"running: {prefix} runner --ssh-key 'ssh-ed25519 AAAA f@l'" in _stderr(proc)
 
 
 # --------------------------------------------------------------------------- base override

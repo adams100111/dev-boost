@@ -7,6 +7,10 @@
 # No data tarball for the engine — profiles + templates are bundled inside the binary
 # (resolved via devboost.exec.resources). Zero logic beyond fetch/verify/link/exec.
 #
+# First argument `runner` (Linux only): install the binary, then run `devboost runner`
+# with the rest of the arguments as root, to set this machine up as a runner:
+#   curl -fsSL …/scripts/get.sh | bash -s -- runner [devboost runner flags]
+#
 # macOS notes: only Apple Silicon in a native (arm64) shell — a Rosetta-translated shell is
 # refused, because Homebrew's own installer aborts under it — macOS 15+, never as root.
 # Order: every refusal, then fetch + verify the release binary, and only THEN bootstrap
@@ -249,8 +253,40 @@ gs_on_signal() {
   exit "$1"
 }
 
+# gs_quote WORD… — the words as one shell line that pastes back unchanged, in any POSIX
+# shell (root's is often dash): a word that needs it goes in single quotes, a quote
+# inside it as '\''. Never `printf %q`, whose $'…' form only bash reads.
+gs_quote() {
+  local out="" word sq="'" esc="'\\''"
+  for word in "$@"; do
+    case "$word" in
+      '' | *[!A-Za-z0-9_@%+=:,./-]*) word="'${word//$sq/$esc}'" ;;
+    esac
+    out="${out}${word} "
+  done
+  printf '%s' "${out% }"
+}
+
+# gs_runner_sudo_ready BIN ARG… — checked before `exec sudo`, so a machine that cannot
+# run it ends with a clear line instead of sudo's own error: no sudo at all (a fresh
+# Debian with a root password), or a sudo that needs a password and no terminal to ask on
+# (`ssh host 'curl … | bash -s -- runner'`).
+gs_runner_sudo_ready() {
+  if ! command -v sudo >/dev/null 2>&1; then
+    gs_err "sudo is not installed — as root, run:"
+    # The whole command line is one word for su's shell: quoted once more.
+    gs_err "  su -c $(gs_quote "$(gs_quote "$@")")"
+    return 1
+  fi
+  if ! sudo -n true 2>/dev/null && [ ! -t 0 ] && ! ( : <"$GS_TTY" ) 2>/dev/null; then
+    gs_err "sudo needs your password and there is no terminal to ask on — connect with" \
+      "ssh -t (or open a terminal) and re-run"
+    return 1
+  fi
+}
+
 gs_main() {
-  local os arch tmp profiles bindir link rc first
+  local os arch tmp profiles bindir link rc first names
   gs_check_base || return 1
   os="$(gs_os)" || return 1
 
@@ -264,6 +300,11 @@ gs_main() {
 
   # Every macOS refusal fires before any network call or any change to HOME.
   if [ "$os" = darwin ]; then
+    if [ "$first" = "runner" ]; then
+      gs_err "a runner is a Linux machine — run this on the Linux machine that will" \
+        "run the jobs"
+      return 1
+    fi
     if [ "$(id -u)" = 0 ]; then
       gs_err "don't run this as root on macOS — Homebrew refuses root. Run it as your user."
       return 1
@@ -375,6 +416,28 @@ gs_main() {
     gs_err "build a bootable USB on this machine:  sudo devboost installer"
     return 0
   fi
+  # `runner` is a command, not a profile (`devboost install runner` creates no account).
+  # Root's part: the account, its caps and its sudo rights. By absolute path, since sudo's
+  # secure_path has no ~/.local/bin. sudo itself keeps SUDO_UID, which is how `devboost
+  # runner` finds the admin's ~/.ssh/*.pub, and it reads the password from the terminal,
+  # not from stdin, so nothing is redirected under `curl … | bash`.
+  # (On Darwin `runner` was already refused, before any download.)
+  if [ "$first" = "runner" ]; then
+    shift
+    if [ "$(id -u)" = 0 ]; then
+      gs_err "running: devboost runner $(gs_quote "$@")"
+      exec "${GS_PREFIX}/bin/devboost" runner "$@"
+    fi
+    gs_runner_sudo_ready "${GS_PREFIX}/bin/devboost" runner "$@" || return 1
+    gs_err "running: sudo devboost runner $(gs_quote "$@")   (sudo may ask for your password)"
+    # env_reset drops DEVBOOST_*: pass those names (only the set ones), as accounts
+    # bootstrap's hand-off does, so this path reads the same settings as the root path.
+    names="$(compgen -e DEVBOOST_ | sort | paste -sd, - || true)"
+    if [ -n "$names" ]; then
+      exec sudo "--preserve-env=${names}" -- "${GS_PREFIX}/bin/devboost" runner "$@"
+    fi
+    exec sudo -- "${GS_PREFIX}/bin/devboost" runner "$@"
+  fi
   if [ "$#" -eq 0 ]; then
     gs_err "running: devboost install   (default profile for this OS)"
   else
@@ -398,3 +461,5 @@ gs_main() {
 if ! (return 0 2>/dev/null); then
   gs_main "$@"
 fi
+# Nothing may be appended after the final `fi`: under `curl | bash` the child sees EOF on
+# stdin only because bash has parsed the whole script before gs_main runs.

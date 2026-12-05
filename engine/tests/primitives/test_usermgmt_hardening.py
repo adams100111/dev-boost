@@ -3,6 +3,10 @@ processes really ended, the account really gone. Fakes only."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
 import pytest
 
 from devboost.accounts.config import AccountsError
@@ -75,6 +79,183 @@ def test_no_sudo_rights_is_an_empty_list(res: Result) -> None:
 def test_an_answer_that_cannot_be_read_is_not_taken_for_no_rights() -> None:
     ex = FakeExecutor(scripts={"sudo": Result(1, stderr="sudo: a password is required")})
     assert um.sudo_rights(_ctx(ex), "dev") is None
+
+
+def test_a_machine_without_sudo_gives_no_account_sudo_rights(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A root login on a minimal host: no sudo binary, so nobody has sudo. Said, and
+    not "could not check"."""
+    said: list[str] = []
+    monkeypatch.setattr("devboost.core.log.info", said.append)
+    monkeypatch.setattr(um, "_SUDOERS", "/nonexistent/sudoers")  # this machine may have one
+    ex = FakeExecutor(scripts={"sudo": Result(127, stderr="sudo: No such file or directory")})
+    assert um.sudo_rights(_ctx(ex), "dev") == []
+    assert "no sudo" in said[0] and "dev" in said[0]
+
+
+def test_a_machine_with_sudo_rs_or_a_sudoers_file_is_not_a_machine_without_sudo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`sudo` is not on the system PATH, but a sudo there is under another name, or
+    the rules a sudo would read are: that is "could not check", never "no rights"."""
+    gone = Result(127, stderr="sudo: No such file or directory")
+    monkeypatch.setattr(um, "_SUDOERS", "/nonexistent/sudoers")
+    ex = FakeExecutor(scripts={"sudo": gone}, present={"sudo-rs"})
+    assert um.sudo_rights(_ctx(ex), "dev") is None
+    rules = tmp_path / "sudoers"
+    rules.write_text("root ALL=(ALL) ALL\n")
+    monkeypatch.setattr(um, "_SUDOERS", str(rules))
+    assert um.sudo_rights(_ctx(FakeExecutor(scripts={"sudo": gone})), "dev") is None
+
+
+def test_a_sudo_that_is_there_and_could_not_be_started_is_still_unread() -> None:
+    ex = FakeExecutor(scripts={"sudo": Result(127)}, present={"sudo"})
+    assert um.sudo_rights(_ctx(ex), "dev") is None
+
+
+# --- the key write of a root process (no sudo binary needed) -----------------------------
+
+
+class _NoSudo:
+    """A machine without sudo: every command that starts with it is "not found"."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+
+    def system_scoped(self) -> _NoSudo:
+        return self
+
+    def run(self, argv: Sequence[str], **_kw: Any) -> Result:
+        self.calls.append(list(argv))
+        return Result(127, stderr="sudo: No such file or directory")
+
+    def which(self, cmd: str) -> bool:
+        return False
+
+
+def _as_root(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
+    """This process counts as root, and "becoming the account" changes no privilege: the
+    child takes the account's environment and goes to its home, as the real drop does."""
+    import os
+
+    from devboost.accounts import isolated as iso
+
+    def drop(acct: iso.Account, env: dict[str, str]) -> None:
+        os.environ.clear()
+        os.environ.update(env)
+        os.chdir(acct.home)
+
+    real = iso.run_as_account
+    monkeypatch.setattr("os.geteuid", lambda: 0)
+    monkeypatch.setattr(iso, "slice_scope", lambda ex, acct, **kw: None)  # has its own tests
+    monkeypatch.setattr(
+        iso, "lookup", lambda name: iso.Account(name, 1001, 1001, str(home), "/bin/sh")
+    )
+    monkeypatch.setattr(
+        iso, "run_as_account", lambda acct, work, **kw: real(acct, work, drop=drop, **kw)
+    )
+
+
+def test_root_writes_the_keys_through_a_child_of_its_own_without_sudo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _as_root(monkeypatch, tmp_path)
+    ex = _NoSudo()
+    um.set_authorized_keys(Ctx(os=FEDORA, ex=ex), "dev", ("ssh-ed25519 AAAA one", "ssh-rsa B two"))
+    written = tmp_path / ".ssh" / "authorized_keys"
+    assert written.read_text() == "ssh-ed25519 AAAA one\nssh-rsa B two\n"
+    assert written.stat().st_mode & 0o777 == 0o600
+    assert (tmp_path / ".ssh").stat().st_mode & 0o777 == 0o700
+    assert ex.calls == []  # no sudo, and nothing else of root's
+
+
+def test_roots_key_write_runs_in_a_scope_of_the_accounts_slice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The shell and the helpers run as the account: they are held by its caps, and
+    whatever is left of them is killed with the scope. Each write has a name of its own."""
+    from devboost.accounts import isolated as iso
+
+    _as_root(monkeypatch, tmp_path)
+    asked: list[tuple[str, str]] = []
+    given: list[Any] = []
+
+    def scope(ex: Any, acct: iso.Account, *, unit_prefix: str) -> Any:
+        asked.append((type(ex).__name__, unit_prefix))
+        return None
+
+    real = iso.run_as_account
+
+    def spy(acct: iso.Account, work: Any, **kw: Any) -> int:
+        given.append(kw["scope"])  # the keyword is passed, whatever the host gives
+        return real(acct, work, **kw)
+
+    monkeypatch.setattr(iso, "slice_scope", scope)
+    monkeypatch.setattr(iso, "run_as_account", spy)
+    for _ in range(2):
+        um.set_authorized_keys(Ctx(os=FEDORA, ex=_NoSudo()), "dev", ("ssh-ed25519 AAAA one",))
+    assert [who for who, _ in asked] == ["RootExecutor", "RootExecutor"]
+    first, second = (prefix for _, prefix in asked)
+    assert first.startswith("devboost-keys-") and second.startswith("devboost-keys-")
+    assert first != second
+    assert given == [None, None]
+
+
+def test_roots_key_write_replaces_a_link_and_never_follows_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _as_root(monkeypatch, tmp_path)
+    target = tmp_path / "elsewhere"
+    target.write_text("untouched\n")
+    (tmp_path / ".ssh").mkdir()
+    (tmp_path / ".ssh" / "authorized_keys").symlink_to(target)
+    um.set_authorized_keys(Ctx(os=FEDORA, ex=_NoSudo()), "dev", ())
+    assert target.read_text() == "untouched\n"
+    assert not (tmp_path / ".ssh" / "authorized_keys").is_symlink()
+    assert (tmp_path / ".ssh" / "authorized_keys").read_text() == ""
+
+
+def test_roots_key_write_that_the_account_blocks_is_an_error_with_what_was_said(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _as_root(monkeypatch, tmp_path)
+    (tmp_path / ".ssh" / "authorized_keys").mkdir(parents=True)
+    with pytest.raises(AccountsError, match="authorized_keys is a directory"):
+        um.set_authorized_keys(Ctx(os=FEDORA, ex=_NoSudo()), "dev", ("ssh-ed25519 AAAA one",))
+
+
+def test_a_recording_fake_starts_no_child_even_as_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("os.geteuid", lambda: 0)
+    ex = FakeExecutor()
+    um.set_authorized_keys(_ctx(ex), "dev", ())
+    assert ex.calls[0][:2] == ["sudo", "--user=dev"]
+
+
+def test_the_frozen_binary_in_an_admins_home_keeps_sudo_while_there_is_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The account cannot read that file, so a child that became it could load no code:
+    with a sudo on the machine the write goes through it, as before."""
+    import sys
+
+    class Sudo(_NoSudo):
+        def which(self, cmd: str) -> bool:
+            return cmd == "sudo"
+
+        def run(self, argv: Sequence[str], **_kw: Any) -> Result:
+            self.calls.append(list(argv))
+            return Result(0)
+
+    monkeypatch.setattr("os.geteuid", lambda: 0)
+    monkeypatch.setattr(sys, "_MEIPASS", "/tmp/_MEI", raising=False)
+    monkeypatch.setattr("devboost.accounts.isolated.runs_staged", lambda: False)
+    monkeypatch.setattr(
+        "devboost.accounts.isolated.lookup", lambda name: pytest.fail("no child here")
+    )
+    ex = Sudo()
+    um.set_authorized_keys(Ctx(os=FEDORA, ex=ex), "dev", ())
+    assert ex.calls[0][:2] == ["sudo", "--user=dev"]
 
 
 # --- processes (items 1, 3) --------------------------------------------------------------
@@ -317,3 +498,83 @@ def test_a_drop_in_whose_uid_is_no_longer_the_names_is_removed() -> None:
     assert um.prune_stale_sudoers(_ctx(ex)) == ["old", "gone"]
     removed = [c[-1] for c in ex.calls if c[:3] == ["sudo", "rm", "-f"]]
     assert removed == ["/etc/sudoers.d/devboost-old", "/etc/sudoers.d/devboost-gone"]
+
+
+def test_the_stale_drop_ins_are_found_without_removing_any() -> None:
+    """What a dry run announces is what the real run prunes: one decision."""
+    ex = Sequenced(
+        scripts={"find": Result(0, stdout="/etc/sudoers.d/devboost-old\n")},
+        seq={
+            ("cat", "/etc/sudoers.d/devboost-old"): [_rule("#1005")],
+            ("id", "-u", "old"): [Result(0, stdout="2000\n")],
+        },
+    )
+    assert um.stale_sudoers(_ctx(ex)) == ["old"]
+    assert not [c for c in ex.calls if c[:2] == ["sudo", "rm"]]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "#1005 ALL=(ALL) NOPASSWD: ALL\n#1005 ALL=(root) /usr/bin/x\n",  # a second rule
+        "#1005 was this account's uid\n",  # a comment
+        "#1005 ALL=(ALL) ALL\n",
+        "#1005 ALL=(ALL) NOPASSWD: ALL\n\n",
+    ],
+)
+def test_a_file_that_is_not_dev_boosts_own_line_is_left_and_named_whatever_uid_it_starts_with(
+    text: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from devboost.core import log
+
+    said: list[str] = []
+    monkeypatch.setattr(log, "warn", said.append)
+    ex = Sequenced(
+        scripts={"find": Result(0, stdout="/etc/sudoers.d/devboost-old\n")},
+        seq={
+            ("cat", "/etc/sudoers.d/devboost-old"): [Result(0, stdout=text)],
+            ("id", "-u", "old"): [Result(0, stdout="2000\n")],
+        },
+    )
+    assert um.stale_sudoers(_ctx(ex)) == [] and not said  # what only reads says nothing
+    assert um.prune_stale_sudoers(_ctx(ex)) == []
+    assert not [c for c in ex.calls if c[:2] == ["sudo", "rm"]]
+    assert len(said) == 1 and "/etc/sudoers.d/devboost-old" in said[0] and "left" in said[0]
+
+
+DROPIN = "/etc/sudoers.d/devboost-dev"
+
+
+def test_a_drop_in_that_is_not_there_reads_as_empty() -> None:
+    ex = Sequenced(seq={("cat", DROPIN): [Result(1)], ("test", "-e", DROPIN): [Result(1)]})
+    assert um.read_sudoers(_ctx(ex), "dev") == ""
+
+
+def test_a_drop_in_that_is_there_and_cannot_be_read_is_never_read_as_none() -> None:
+    ex = Sequenced(seq={("cat", DROPIN): [Result(1)], ("test", "-e", DROPIN): [Result(0)]})
+    with pytest.raises(AccountsError, match="could not read /etc/sudoers.d/devboost-dev"):
+        um.read_sudoers(_ctx(ex), "dev")
+
+
+def test_a_drop_in_that_cannot_be_read_is_not_pruned() -> None:
+    ex = Sequenced(
+        scripts={"find": Result(0, stdout=f"{DROPIN}\n")},
+        seq={("cat", DROPIN): [Result(1)], ("id", "-u", "dev"): [Result(1)]},
+    )
+    assert um.prune_stale_sudoers(_ctx(ex)) == []
+    assert not [c for c in ex.calls if c[:2] == ["sudo", "rm"]]
+
+
+@pytest.mark.parametrize(
+    ("field", "locked"),
+    [
+        ("!$6$salt$hash", True), ("!!$6$salt$hash", True), ("$6$salt$hash", False),
+        ("!", False), ("!!", False), ("*", False), ("!*", False), ("", False),
+    ],
+)
+def test_only_a_hash_behind_the_mark_is_a_locked_password(field: str, locked: bool) -> None:
+    """A key-only account has `!`, `!!` or `*` there: no password, nothing locked."""
+    ex = Sequenced(seq={("getent", "shadow", "dev"): [
+        Result(0, stdout=f"dev:{field}:19900:0:99999:7::20000:\n")
+    ]})
+    assert um.lock_state(_ctx(ex), "dev") == (locked, "20000")

@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import ClassVar
 
 from devboost.core import log
-from devboost.core.errors import PresentUnmanaged
-from devboost.core.osinfo import OsMap
+from devboost.core.errors import InstallError, PresentUnmanaged, UnsupportedOS
+from devboost.core.osinfo import OsInfo, OsMap
 from devboost.core.registry import register
 from devboost.exec import invoker
 from devboost.exec.primitives import config, pkg, systemd
@@ -38,15 +38,35 @@ _CE_PKGS = (
 
 
 def _docker_apt_source(ctx: Ctx) -> pkg.Source:
-    """Docker's official apt repo for the running Ubuntu release (suite = codename)."""
+    """Docker's official apt repo for this release (suite = codename).
+
+    Docker publishes Debian's suites under ``linux/debian`` and Ubuntu's under
+    ``linux/ubuntu`` (docs.docker.com/engine/install/debian and /ubuntu). An Ubuntu
+    derivative is served by the Ubuntu release it is built on: the docs take the suite
+    from ``${UBUNTU_CODENAME:-$VERSION_CODENAME}``. Everything else in the family is
+    Debian or built on it (Raspberry Pi OS 64-bit, Kali): for a derivative the Debian
+    page says to use "the codename of the corresponding Debian release", which
+    os-release gives as DEBIAN_CODENAME where it gives it at all. A suite Docker does
+    not publish fails `apt-get update`, and the source is taken back (``Apt.add_repo``).
+    """
+    os_info = ctx.os
+    if os_info.distro == "ubuntu" or "ubuntu" in os_info.id_like or os_info.ubuntu_codename:
+        base = "https://download.docker.com/linux/ubuntu"
+        suite = os_info.ubuntu_codename or os_info.codename
+    else:
+        base = "https://download.docker.com/linux/debian"
+        suite = os_info.debian_codename or os_info.codename
+    # Keep mode (`devboost runner`): the armored key as Docker serves it, which needs no
+    # gpg on the machine. `devboost install` keeps the binary keyring it always wrote.
+    key = "asc" if pkg.keep_services() else "gpg"
     return OsMap(
         debian=AptRepo(
             list_line=(
                 "deb [arch=amd64,arm64"
-                " signed-by=/etc/apt/keyrings/download-docker-com.gpg]"
-                f" https://download.docker.com/linux/ubuntu {ctx.os.codename} stable"
+                f" signed-by=/etc/apt/keyrings/download-docker-com.{key}]"
+                f" {base} {suite} stable"
             ),
-            key_url="https://download.docker.com/linux/ubuntu/gpg",
+            key_url=f"{base}/gpg",
         )
     )
 
@@ -56,17 +76,76 @@ def _docker_apt_source(ctx: Ctx) -> pkg.Source:
 # user added one, CONFLICTS with docker-ce, so remove it first (harmless when absent). Real
 # Docker is a deliberate choice, consistent with the Ubuntu VPS. `config-manager
 # addrepo` is dnf5 (Fedora 41+); the `--add-repo` fallback covers older dnf4.
-_DOCKER_CE_FEDORA = (
-    "set -e\n"
-    "dnf -y install dnf-plugins-core\n"
-    "dnf config-manager addrepo --from-repofile"
-    " https://download.docker.com/linux/fedora/docker-ce.repo 2>/dev/null"
-    " || dnf config-manager --add-repo"
-    " https://download.docker.com/linux/fedora/docker-ce.repo\n"
-    "dnf -y remove podman-docker || true\n"  # the optional shim that conflicts with docker-ce
-    "dnf -y install docker-ce docker-ce-cli containerd.io"
-    " docker-buildx-plugin docker-compose-plugin\n"
-)
+#
+# In keep mode (``pkg.keep_services()``, `devboost runner`) nothing that exists is touched:
+# no `dnf remove`, no install of a dnf-plugins-core that is there, and a repo file that is
+# there is not written again. dnf has no documented switch that refuses a transaction
+# upgrading an installed dependency, so that case is the caller's to rule out beforehand.
+_REPO_FILE = "/etc/yum.repos.d/docker-ce.repo"
+#: os-release ID -> the directory of download.docker.com/linux that carries its packages.
+_DNF_BASES = {
+    "fedora": "fedora", "centos": "centos", "rhel": "rhel", "rocky": "rocky",
+    "almalinux": "alma", "ol": "oracle",
+}
+
+
+def _dnf_base(os_info: OsInfo) -> str:
+    """Docker's repo directory for this dnf distro, or "" when it publishes none. A
+    derivative of Fedora itself (ID_LIKE=fedora only) shares Fedora's release numbers; one
+    built on RHEL or CentOS does not, and Fedora's repo would be the wrong one."""
+    base = _DNF_BASES.get(os_info.distro, "")
+    if base or {"rhel", "centos"} & set(os_info.id_like):
+        return base
+    return "fedora"
+
+
+def _dnf_script(base: str, *, keep: bool) -> str:
+    repo = f"https://download.docker.com/linux/{base}/docker-ce.repo"
+    return (
+        "set -e\n"
+        + ("rpm -q dnf-plugins-core >/dev/null 2>&1 || " if keep else "")
+        + "dnf -y install dnf-plugins-core\n"
+        + (f"[ -e {_REPO_FILE} ] || " if keep else "")
+        + f"dnf config-manager addrepo --from-repofile {repo} 2>/dev/null"
+        f" || dnf config-manager --add-repo {repo}\n"
+        # the optional shim that conflicts with docker-ce
+        + ("" if keep else "dnf -y remove podman-docker || true\n")
+        + "dnf -y install docker-ce docker-ce-cli containerd.io"
+        " docker-buildx-plugin docker-compose-plugin\n"
+    )
+
+
+def engine_unsupported(os_info: OsInfo) -> str:
+    """Why ``install_linux_engine`` has no install for this system, or ""."""
+    if os_info.family in ("debian", "arch") or (
+        os_info.family == "fedora" and _dnf_base(os_info)
+    ):
+        return ""
+    return f"no Docker engine install for {os_info.distro!r}"
+
+
+def install_linux_engine(ctx: Ctx) -> None:
+    """Install the Docker engine packages for this Linux family, and nothing else: no
+    unit is enabled and nobody joins the docker group (`devboost runner` reuses this)."""
+    why = engine_unsupported(ctx.os)
+    if why:
+        raise UnsupportedOS(why)
+    if ctx.os.family == "debian":
+        pkg.install(ctx, *_CE_PKGS, source=_docker_apt_source(ctx))
+    elif ctx.os.family == "arch":
+        # Arch packages the upstream engine directly in [extra] — no vendor repo,
+        # no podman-docker shim to displace. Omarchy preinstalls these, so on a
+        # provisioned box this is a no-op and only the service/group steps run.
+        pkg.install(ctx, "docker", "docker-buildx", "docker-compose")
+    else:
+        # Fedora: docker-ce from Docker's official repo (removes the conflicting shim).
+        had_repo = Path(_REPO_FILE).exists()
+        script = _dnf_script(_dnf_base(ctx.os), keep=pkg.keep_services())
+        res = ctx.ex.run(["sh", "-c", script], sudo=True)
+        if not res.ok:
+            if not had_repo:  # as the apt path: a failed install leaves no source behind
+                ctx.ex.run(["rm", "-f", _REPO_FILE], sudo=True)
+            raise InstallError("docker", "dnf install docker-ce (Docker's Fedora repo)", res.code)
 
 
 @dataclass(frozen=True)
@@ -180,16 +259,7 @@ class Docker(Module):
         # distinguishes a real engine already installed from a podman-docker shim, so the
         # repo setup + install runs only when there's no daemon yet.
         if not ctx.ex.which("dockerd"):
-            if ctx.os.family == "debian":
-                pkg.install(ctx, *_CE_PKGS, source=_docker_apt_source(ctx))
-            elif ctx.os.family == "arch":
-                # Arch packages the upstream engine directly in [extra] — no vendor repo,
-                # no podman-docker shim to displace. Omarchy preinstalls these, so on a
-                # provisioned box this is a no-op and only the service/group steps run.
-                pkg.install(ctx, "docker", "docker-buildx", "docker-compose")
-            else:
-                # Fedora: docker-ce from Docker's official repo (removes the conflicting shim).
-                ctx.ex.run(["sh", "-c", _DOCKER_CE_FEDORA], sudo=True)
+            install_linux_engine(ctx)
         systemd.enable_system_unit(ctx, "docker.service", now=True)
         user = invoker.run_user_name()
         if user:

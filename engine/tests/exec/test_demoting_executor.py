@@ -246,9 +246,12 @@ def test_system_scoped_which_does_not_search_the_account_home(account_home: Path
     assert RealExecutor().system_scoped().which("only-the-account-has-this") is False
 
 
-def test_self_run_keeps_the_users_own_tool_dirs(spawned: Spawned, account_home: Path) -> None:
+def test_self_run_keeps_the_users_own_tool_dirs(
+    spawned: Spawned, account_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # devboost run by a user for themselves: unchanged. Their shims come first, and HOME
     # and the XDG/mise variables are their own.
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)  # a user, also where the suite is root
     RealExecutor().run(["mise", "install"])
     RealExecutor().run(["dnf", "install", "-y", "x"], sudo=True)
     shims = str(account_home / ".local" / "share" / "mise" / "shims")

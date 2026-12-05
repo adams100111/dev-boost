@@ -50,6 +50,7 @@ from devboost.accounts.config import AccountsError
 from devboost.core import log
 from devboost.core.settings import settings
 from devboost.exec.executor import SYSTEM_PATH, Executor
+from devboost.exec.resources import chain_problem as chain_problem  # its users' name for it
 
 #: Seconds the account's whole module phase may take before it is killed: enough for a
 #: first bootstrap to download its toolchains on a slow link, short enough that a phase
@@ -126,48 +127,6 @@ class Account:
 
 #: The child-side drop: (account, the environment to install).
 Drop = Callable[[Account, dict[str, str]], None]
-
-
-def chain_problem(
-    path: str,
-    *,
-    lstat: Callable[[str], os.stat_result] = os.lstat,
-    readlink: Callable[[str], str] = os.readlink,
-) -> str | None:
-    """Why the directory *path* is not reached through root's directories only, or None.
-
-    Walked from ``/`` one name at a time, as the kernel resolves it. Every directory on
-    the way must belong to root and be writable by nobody else, and every link on the
-    way must be root's (its target is then walked the same way). Otherwise somebody
-    other than root can put another directory under one of the names.
-    """
-    todo = [part for part in path.split("/") if part]
-    here, hops = "/", 0
-    while True:
-        try:
-            st = lstat(here)
-        except OSError as exc:
-            return f"{here} cannot be read ({exc.strerror})"
-        if st.st_uid != 0:
-            return f"{here} does not belong to root"
-        if stat.S_ISLNK(st.st_mode):
-            hops += 1
-            if hops > 40:
-                return f"{path} goes through too many links"
-            target = readlink(here)
-            todo = [part for part in target.split("/") if part] + todo
-            here = "/" if target.startswith("/") else os.path.dirname(here)
-            continue
-        if not stat.S_ISDIR(st.st_mode):
-            return f"{here} is not a directory"
-        if st.st_mode & 0o022:
-            return f"{here} is writable by others than root"
-        while todo and todo[0] in (".", ".."):
-            if todo.pop(0) == "..":
-                here = os.path.dirname(here)
-        if not todo:
-            return None
-        here = os.path.join(here, todo.pop(0))
 
 
 def lookup(name: str) -> Account:
@@ -368,6 +327,34 @@ def _kill_group(pid: int) -> None:
             send(pid, signal.SIGKILL)
 
 
+def _reap(pid: int) -> int:
+    """Kill the child's process group, then reap the child; its wait status.
+
+    The one place the child is waited for to its end, and the order is the point: until
+    it is reaped, an exited child is a zombie that keeps its pid, and so the id of its
+    process group, from being given to anything else. Whatever the group still holds
+    (a helper the work did not wait for) is killed while that id can only be the
+    child's. After the reap the id may be another process's, and nothing is signalled.
+    """
+    _kill_group(pid)
+    return os.waitpid(pid, 0)[1]
+
+
+def _ended(pid: int) -> tuple[bool, int | None]:
+    """(has the child exited, its wait status when asking reaped it).
+
+    With ``os.waitid`` the exit is learned without reaping (``WNOWAIT``), so ``_reap``
+    can still kill the group first. Where the platform has no ``waitid`` (macOS, where
+    no runner account is set up) asking reaps the child, and its group is then left
+    alone: a child that ran too long is still killed with its group before it is reaped.
+    """
+    if hasattr(os, "waitid"):
+        gone = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+        return gone is not None, None
+    reaped, status = os.waitpid(pid, os.WNOHANG)
+    return bool(reaped), status if reaped else None
+
+
 def _cgroup_of(pid: int) -> str:
     """The cgroup membership of *pid* as the kernel reports it, empty when unreadable."""
     try:
@@ -399,6 +386,7 @@ class SliceScope:
         ex: Executor,
         acct: Account,
         *,
+        unit_prefix: str = "devboost-bootstrap",
         cgroup_of: Callable[[int], str] = _cgroup_of,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -406,7 +394,7 @@ class SliceScope:
         self._cgroup_of = cgroup_of
         self._sleep = sleep
         self.slice = f"user-{acct.uid}.slice"
-        self.unit = f"devboost-bootstrap-{acct.uid}-{os.getpid()}.scope"
+        self.unit = f"{unit_prefix}-{acct.uid}-{os.getpid()}.scope"
 
     def adopt(self, pid: int) -> None:
         """Move *pid* into the scope, or raise ``AccountsError``: a bootstrap that
@@ -438,16 +426,20 @@ class SliceScope:
         self._ex.run(["systemctl", "kill", "--signal=SIGKILL", self.unit], sudo=True)
 
 
-def slice_scope(ex: Executor, acct: Account) -> SliceScope | None:
+def slice_scope(
+    ex: Executor, acct: Account, *, unit_prefix: str = "devboost-bootstrap"
+) -> SliceScope | None:
     """The scope for *acct*'s bootstrap; None, with a warning, on a host without systemd
-    (no slice exists there: caps do not apply and only the process group is killed)."""
+    (no slice exists there: caps do not apply and only the process group is killed).
+    *unit_prefix* starts the unit's name, for a caller whose scope must not share the
+    bootstrap's name."""
     if not _SYSTEMD_RUNNING.is_dir():
         log.warn(
             f"{acct.name}: this host does not run systemd — the bootstrap is not held "
             "by the account's caps, and only its process group is killed when it ends"
         )
         return None
-    return SliceScope(ex, acct)
+    return SliceScope(ex, acct, unit_prefix=unit_prefix)
 
 
 @contextlib.contextmanager
@@ -501,21 +493,22 @@ class _Relay:
 def _supervise(pid: int, read_end: int, timeout: float, relay: _Relay) -> int | None:
     """Relay the child's output until it has exited; None when it had to be killed.
 
-    The loop ends when the child is reaped, not at end-of-file: a daemon the account
-    starts inherits the pipe and may hold it open for ever.
+    The loop ends when the child has exited, not at end-of-file: a daemon the account
+    starts inherits the pipe and may hold it open for ever. The child's process group is
+    killed and the child reaped in ``_reap``, however this ends: on time, too late, or
+    interrupted (Ctrl-C).
     """
     deadline = time.monotonic() + timeout
     os.set_blocking(read_end, False)
     status: int | None = None
-    timed_out = eof = False
+    timed_out = eof = exited = False
     late_reads = 64  # what is read after the exit: a daemon may write for ever
     try:
         while True:
-            if status is None and time.monotonic() >= deadline:
-                timed_out = True
-                _kill_group(pid)
-                status = os.waitpid(pid, 0)[1]
-            wait = 0.2 if status is None else 0.0
+            if not exited and time.monotonic() >= deadline:
+                timed_out = exited = True
+                status = _reap(pid)
+            wait = 0.0 if exited else 0.2
             ready = [] if eof else select.select([read_end], [], [], wait)[0]
             data = b""
             if ready:
@@ -526,21 +519,24 @@ def _supervise(pid: int, read_end: int, timeout: float, relay: _Relay) -> int | 
                 else:
                     eof = not data
                 relay.feed(data)
-            elif eof and status is None:
+            elif eof and not exited:
                 time.sleep(0.05)
-            if status is None:
-                reaped, st = os.waitpid(pid, os.WNOHANG)
-                if reaped:
-                    status = st
+            if not exited:
+                exited, status = _ended(pid)
             else:
                 late_reads -= 1
                 if not data or late_reads <= 0:
                     break  # exited, and nothing left to read right now
+        if status is None:
+            status = _reap(pid)
     finally:
         if status is None:  # interrupted (Ctrl-C) or an error here: leave nothing behind
-            _kill_group(pid)
+            # Asked first: an interrupt can land when the child is reaped and its status
+            # is not yet kept. Then there is no child (ChildProcessError), its pid may be
+            # another process's, and nothing is signalled.
             with contextlib.suppress(ChildProcessError):
-                os.waitpid(pid, 0)
+                if _ended(pid)[1] is None:
+                    _reap(pid)
         relay.close()
     return None if timed_out else os.waitstatus_to_exitcode(status)
 
@@ -565,7 +561,9 @@ def run_as_account(
     *drop* defaults to ``become_account``; a test passes one that changes no privilege.
     *relay* receives each cleaned line of the child's output (default: the log, prefixed
     with the account's name). *scope* confines the child before it starts (it waits for
-    that) and is killed when the phase is over, however it ended.
+    that) and is killed when the phase is over, however it ended; so is the child's
+    process group, before the child is reaped (``_reap``), which is all there is to
+    kill on a host without systemd.
 
     The parent may be interrupted (Ctrl-C) or stopped (SIGTERM, SIGHUP): the child's
     process group and scope are killed and the child is reaped before the parent exits.
@@ -601,15 +599,17 @@ def run_as_account(
                     scope.adopt(pid)
                 os.write(go_write, b"1")
             except BaseException:
-                _kill_group(pid)
                 with contextlib.suppress(ChildProcessError):
-                    os.waitpid(pid, 0)
+                    _reap(pid)
                 raise
             finally:
                 os.close(go_write)
             code = _supervise(pid, read_end, timeout, _Relay(relay))
         finally:
             os.close(read_end)
+            # The child is reaped by now, and what its process group still held was
+            # killed before that (``_reap``): its pid is signalled no more, as a pid
+            # or as a group, because either may be another process's by now.
             if scope is not None:
                 scope.kill()
     if code is None:

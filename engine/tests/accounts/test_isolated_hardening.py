@@ -161,6 +161,39 @@ def _run(acct: Account, work: Any, **kw: Any) -> int:
     return iso.run_as_account(acct, work, env=iso.account_env(acct, {}), **kw)
 
 
+@pytest.mark.skipif(
+    not hasattr(os, "waitid"),
+    reason="without os.waitid the exit is learned by reaping, and no group is killed after",
+)
+def test_without_a_scope_what_the_work_left_running_is_killed_before_the_reap(
+    acct: Account, tmp_path: Path
+) -> None:
+    """No systemd, so no scope: a helper the work started and did not wait for (blocked
+    on a FIFO, or made to fork) is in the child's process group, and goes with it,
+    while the exited child still holds the group's id (``iso._reap``)."""
+    import subprocess
+    import time
+
+    left = tmp_path / "left.pid"
+
+    def work() -> int:
+        helper = subprocess.Popen(["sleep", "600"])  # noqa: S603, S607
+        left.write_text(str(helper.pid))
+        return 0
+
+    assert _run(acct, work) == 0
+    pid = int(left.read_text())
+    for _ in range(50):  # init reaps it; until then it is still a pid
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        os.kill(pid, 9)
+        pytest.fail("the helper outlived the work")
+
+
 def test_nothing_unwinds_out_of_the_fork_branch(
     acct: Account, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -273,6 +306,25 @@ def test_the_scope_is_made_in_the_accounts_slice_with_the_childs_pid() -> None:
     ]]
     scope.kill()
     assert ex.calls[-1] == ["sudo", "systemctl", "kill", "--signal=SIGKILL", unit]
+
+
+def test_a_scope_can_be_given_another_name_than_the_bootstraps() -> None:
+    ex = FakeExecutor()
+    unit = f"devboost-other-4242-{os.getpid()}.scope"
+    scope = iso.SliceScope(
+        ex, ACCT, unit_prefix="devboost-other", sleep=lambda s: None,
+        cgroup_of=lambda pid: f"0::/user.slice/user-4242.slice/{unit}\n",
+    )
+    assert scope.unit == unit
+    scope.adopt(777)
+    scope.kill()
+    assert unit in ex.calls[0] and ex.calls[-1][-1] == unit
+
+
+def test_slice_scope_passes_the_name_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(iso, "_SYSTEMD_RUNNING", tmp_path)
+    scope = iso.slice_scope(FakeExecutor(), ACCT, unit_prefix="devboost-other")
+    assert scope is not None and scope.unit == f"devboost-other-4242-{os.getpid()}.scope"
 
 
 @pytest.mark.parametrize(

@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
+import itertools
+import os
 import re
+import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterable
 
+from devboost.accounts import isolated as iso
 from devboost.core import log
-from devboost.exec.executor import DemotingExecutor, account_name_problem, system_scoped
+from devboost.exec.executor import (
+    DemotingExecutor,
+    FakeExecutor,
+    RootExecutor,
+    account_name_problem,
+    system_scoped,
+    system_sh,
+)
 from devboost.model import Ctx
 
 
@@ -82,11 +94,12 @@ def _login_shell(ctx: Ctx, user: str) -> str | None:
     return fields[6] if len(fields) == 7 else None
 
 
-#: Runs as the account (``DemotingExecutor.run_script``); the keys arrive on stdin.
-#: ``$HOME`` is the passwd home (``sudo -H``), wherever that is. The keys go to a new
-#: file that is then renamed over ``authorized_keys``: a FIFO or a link the account put
-#: under that name is replaced, never opened or followed. A directory there is refused
-#: (``mv`` would move the file into it).
+#: Runs as the account (``DemotingExecutor.run_script``, or root's own child that has
+#: become the account); the keys arrive on stdin.
+#: ``$HOME`` is the passwd home (``sudo -H``, ``account_env``), wherever that is. The
+#: keys go to a new file that is then renamed over ``authorized_keys``: a FIFO or a link
+#: the account put under that name is replaced, never opened or followed. A directory
+#: there is refused (``mv`` would move the file into it).
 _WRITE_KEYS = (
     'umask 077; d="$HOME/.ssh"; mkdir -p "$d" && chmod 700 "$d" || exit 1; '
     'if [ -d "$d/authorized_keys" ]; then '
@@ -109,17 +122,84 @@ def set_authorized_keys(ctx: Ctx, user: str, keys: tuple[str, ...]) -> None:
     The file holds exactly *keys*: with none, it is emptied, so a key taken out of
     users.toml stops working.
 
+    A process that is root needs no ``sudo`` for it (a root login on a minimal host has
+    none): a child of its own becomes the account and runs the same script
+    (``_write_keys_dropped``). An admin's process goes through ``sudo --user``.
+
     Raises ``AccountsError`` when the write fails or does not finish in time. The
     account can make it fail, so callers run it after everything root enforces.
     """
-    res = DemotingExecutor(ctx.ex, user).run_script(
-        _WRITE_KEYS, stdin="".join(f"{key}\n" for key in keys), timeout=_KEYS_TIMEOUT
-    )
-    if not res.ok:
-        # stderr is the account's to write: cleaned and capped before it is shown.
-        said = log.printable(res.stderr.strip(), limit=300, one_line=True)
-        detail = said or f"exit {res.code}"
+    data = "".join(f"{key}\n" for key in keys)
+    if _drops_itself(ctx):
+        code, said = _write_keys_dropped(ctx, user, data)
+    else:
+        res = DemotingExecutor(ctx.ex, user).run_script(
+            _WRITE_KEYS, stdin=data, timeout=_KEYS_TIMEOUT
+        )
+        code, said = res.code, res.stderr
+    if code != 0:
+        # What was said is the account's to write: cleaned and capped before it is shown.
+        shown = log.printable(said.strip(), limit=300, one_line=True)
+        detail = shown or f"exit {code}"
         raise AccountsError(f"could not write ~/.ssh/authorized_keys as {user!r}: {detail}")
+
+
+def _drops_itself(ctx: Ctx) -> bool:
+    """Does this process write the keys through a child of its own that becomes the
+    account, instead of through ``sudo --user``?
+
+    Root does. A recording fake starts nothing, so it keeps the one recorded command.
+    The frozen binary outside ``STAGE_DIR`` (`sudo devboost accounts …` from an admin's
+    home) keeps sudo while the machine has one: the account cannot read that file, so a
+    child that became it could load no code it had not loaded already. `devboost
+    runner` always runs from the staged copy by then (``cli/runner._restage``).
+    """
+    if os.geteuid() != 0 or isinstance(ctx.ex, FakeExecutor):
+        return False
+    elsewhere = getattr(sys, "_MEIPASS", None) is not None and not iso.runs_staged()
+    return not (elsewhere and system_scoped(ctx.ex).which("sudo"))
+
+
+#: Numbers the key writes of this process: each one's scope has a name of its own (an
+#: earlier one's may not be gone yet, and systemd starts no second unit under its name).
+_KEY_WRITES = itertools.count(1)
+
+
+def _write_keys_dropped(ctx: Ctx, user: str, data: str) -> tuple[int, str]:
+    """Run ``_WRITE_KEYS`` in a child that has become *user* for good
+    (``isolated.run_as_account``); (its exit status, what it printed).
+
+    The same drop and the same scope as the account's bootstrap and its git key: the
+    kernel holds the write to the account's rights, no program of another package
+    stands between root and the account, and the shell and its helpers run in a scope
+    of ``user-<uid>.slice``. They run as the account, so a process the account left
+    running may be able to attach to them (ptrace) and make them start others: in the
+    scope those are held by the account's caps, and all of them are killed with it when
+    the write is over. On a host without systemd the child's process group is killed
+    instead (``run_as_account``), which also ends a helper left blocked on a FIFO when
+    the time limit fired.
+    """
+    acct = iso.lookup(user)
+    argv = system_sh(_WRITE_KEYS)
+    payload = data.encode("utf-8")
+
+    def write() -> int:
+        # As the account. Only what was loaded before the fork: bytes in, nothing decoded.
+        try:
+            done = subprocess.run(argv, input=payload, timeout=_KEYS_TIMEOUT, check=False)  # noqa: S603
+        except subprocess.TimeoutExpired:
+            return 124
+        return done.returncode if 0 <= done.returncode < 256 else 1
+
+    said: list[str] = []
+    code = iso.run_as_account(
+        acct, write, env=iso.account_env(acct, os.environ),
+        timeout=_KEYS_TIMEOUT + 10, relay=said.append,
+        scope=iso.slice_scope(
+            RootExecutor(ctx.ex), acct, unit_prefix=f"devboost-keys-{next(_KEY_WRITES)}"
+        ),
+    )
+    return code, " ".join(said) or ("timed out" if code == 124 else "")
 
 
 def set_password(ctx: Ctx, user: str, password: str) -> None:
@@ -128,18 +208,73 @@ def set_password(ctx: Ctx, user: str, password: str) -> None:
 
 def lock(ctx: Ctx, user: str) -> None:
     """No login of any kind: the password is locked and the account has expired.
-    Raises when usermod fails: "locked" is what callers go on to rely on."""
-    res = ctx.ex.run(["usermod", "-L", "--expiredate", "1", user], sudo=True)
+    Raises when usermod fails: "locked" is what callers go on to rely on.
+
+    An account that has no password (``_no_password``: key-only) has nothing to lock:
+    only the expiry, which stops every kind of login, is set, and its password field
+    stays as it is. An entry that cannot be read gets the password lock too.
+    """
+    mark = [] if _no_password(_shadow(ctx, user)) else ["-L"]
+    res = ctx.ex.run(["usermod", *mark, "--expiredate", "1", user], sudo=True)
     if not res.ok:
         raise AccountsError(f"could not lock {user!r} (usermod exit {res.code})")
 
 
-def unlock(ctx: Ctx, user: str) -> None:
+def _shadow(ctx: Ctx, user: str) -> tuple[str, str] | None:
+    """(the password field, the expiry date field) of *user*'s shadow entry, read by
+    root; None when the entry cannot be read.
+
+    shadow(5): nine fields, "encrypted password" the second and "account expiration
+    date ... expressed as the number of days since Jan 1, 1970" the eighth.
+    """
+    res = system_scoped(ctx.ex).run(["getent", "shadow", user], sudo=True)
+    fields = res.stdout.strip().split(":")
+    if not res.ok or len(fields) != 9 or fields[0] != user:
+        return None
+    return fields[1], fields[7]
+
+
+def _no_password(entry: tuple[str, str] | None) -> bool:
+    """Does the entry say the account has no password: a field with something in it
+    and no hash (`!`, `!!`, `*`, `!*`: what a key-only account has)? ``lock`` and
+    ``unlock`` leave such a field exactly as it is. False for an entry that was not
+    read, and for an empty field: ``lock`` gives that one the password lock, and
+    ``unlock`` then finds the mark alone there and leaves it (an empty password is not
+    put back)."""
+    return entry is not None and entry[0] != "" and entry[0].lstrip("!") in ("", "*")
+
+
+def lock_state(ctx: Ctx, user: str) -> tuple[bool, str] | None:
+    """(is the password locked, the expiry date field) of *user*'s shadow entry, read
+    by root; None when the entry cannot be read.
+
+    shadow(5): "A password field which starts with an exclamation mark means that the
+    password is locked." Locked is a password that is there, behind the mark: a field
+    with no hash after it (`!`, `!!`, `!*`; a key-only account) holds no password,
+    which is nothing anybody locked. These are the two things ``lock`` sets.
+    """
+    entry = _shadow(ctx, user)
+    if entry is None:
+        return None
+    return entry[0].lstrip("!") not in (entry[0], "", "*"), entry[1]
+
+
+def unlock(ctx: Ctx, user: str, *, password: bool = True, expire: str = "") -> None:
     """Undo ``lock``. ``usermod -U`` can refuse an account that would be left with no
     password at all (a key-only account that was never locked), so only the expiry,
-    which is what stops every kind of login, is checked."""
-    ctx.ex.run(["usermod", "-U", user], sudo=True)
-    res = ctx.ex.run(["usermod", "-e", "", user], sudo=True)
+    which is what stops every kind of login, is checked.
+
+    The defaults open the account. A caller that locked an account it found locked
+    (``lock_state``) passes what it found: *password* False leaves the password
+    locked, and *expire* is the expiry date to put back. An account that has no
+    password (``_no_password``) was not given a password lock by ``lock``, so none is
+    taken off: its field stays as it is. What is relied on of
+    ``usermod -e``: a number is taken as a count of days since 1970-01-01 (the form the
+    shadow entry holds), and an empty string clears the expiry.
+    """
+    if password and not _no_password(_shadow(ctx, user)):
+        ctx.ex.run(["usermod", "-U", user], sudo=True)
+    res = ctx.ex.run(["usermod", "-e", expire, user], sudo=True)
     if not res.ok:
         raise AccountsError(f"could not unlock {user!r} (usermod exit {res.code})")
 
@@ -357,7 +492,11 @@ def disable_linger(ctx: Ctx, user: str) -> None:
 # Privilege tiers: admin group + visudo-validated sudoers drop-in
 # ---------------------------------------------------------------------------
 
-from devboost.accounts.config import AccountsError, Privilege  # noqa: E402
+from devboost.accounts.config import (  # noqa: E402
+    AccountsError,
+    Privilege,
+    sudo_command_problem,
+)
 
 _STAGE = "/etc/sudoers.d/.devboost-stage"
 
@@ -419,6 +558,8 @@ def remove_admin_group(
 
 
 _NOT_ALLOWED = "is not allowed to run sudo"
+#: The rules every sudo reads. Where the file is there, some sudo may be too.
+_SUDOERS = "/etc/sudoers"
 _MAY_RUN = "may run the following commands"
 
 
@@ -431,9 +572,23 @@ def sudo_rights(ctx: Ctx, user: str) -> list[str] | None:
     if the user is allowed to run sudo". sudo-rs exits 1 for a user with no rule. So the
     exit status alone decides nothing here: the answer is the list under "may run the
     following commands", or the sentence "is not allowed to run sudo"; anything else is
-    None ("could not check"), never "no rights".
+    None ("could not check"), never "no rights". One exception: where the machine has no
+    sudo at all (the command is not found, neither ``sudo`` nor ``sudo-rs`` is on the
+    system PATH, and there is no /etc/sudoers for one to read), nobody has sudo rights,
+    and that is said. A sudo under another name, or its rules without it, is "could not
+    check".
     """
     res = ctx.ex.run(["sudo", "-n", "-l", "-U", user], sudo=True)
+    system = system_scoped(ctx.ex)
+    if (
+        res.code == 127
+        and not (system.which("sudo") or system.which("sudo-rs"))
+        and not os.path.lexists(_SUDOERS)
+    ):
+        # A root login on a host without the sudo package: there is no sudo to give
+        # anybody a right, and no sudoers file that is read.
+        log.info(f"{user}: this machine has no sudo, so the account has no sudo rights")
+        return []
     lines = res.stdout.splitlines()
     start = next((i for i, ln in enumerate(lines) if _MAY_RUN in ln), None)
     if start is not None:
@@ -467,6 +622,39 @@ def sudoers_content(
     return f"{user} ALL=(ALL) NOPASSWD: {cmds}\n"
 
 
+#: A name sudoers reads as an alias, never as a user (sudoers(5), "NAME ::=
+#: [A-Z]([A-Z][0-9]_)*"): a line that starts with it grants the account nothing.
+_ALIAS = re.compile(r"[A-Z][A-Z0-9_]*")
+
+
+def own_grant(dropin: str, uid: int, name: str) -> tuple[str, ...] | None:
+    """The commands *dropin* grants the account, read only from dev-boost's own format:
+    ``()`` for no text at all, None for any other text (what it grants is not known).
+
+    The whole text has to be the one line ``sudoers_content`` writes, for this account:
+    ``#<uid> ALL=(ALL) NOPASSWD: <commands>``, or the same line with the account's name
+    (what 1.4.0 wrote), then at most one line break. The commands are ``ALL`` alone, or
+    commands that could be stored (``sudo_command_problem``) joined by ", " and without
+    a ``#``, which starts a comment in sudoers. A comment, a second line, another user,
+    host or run-as user, or anything else is not read as a grant.
+    """
+    if not dropin:
+        return ()
+    # ``Defaults`` starts a line of settings, never a user's rule (sudoers(5),
+    # "Default_Type ::= 'Defaults' | ..."; it gives that one spelling).
+    named = () if _ALIAS.fullmatch(name) or name == "Defaults" else (name,)
+    for who in (f"#{uid}", *named):
+        line = dropin.removeprefix(f"{who} ALL=(ALL) NOPASSWD: ")
+        if line == dropin:
+            continue
+        commands = tuple(line.removesuffix("\n").split(", "))
+        if commands == ("ALL",) or not any(
+            "#" in c or sudo_command_problem(c) for c in commands
+        ):
+            return commands
+    return None
+
+
 def write_sudoers(ctx: Ctx, user: str, content: str) -> None:
     """Stage -> validate with visudo -> fix mode/owner -> atomic move. Raise on invalid."""
     ctx.ex.run(["tee", _STAGE], sudo=True, stdin=content)
@@ -483,40 +671,81 @@ def remove_sudoers(ctx: Ctx, user: str) -> None:
 
 
 def read_sudoers(ctx: Ctx, user: str) -> str:
-    """The text of *user*'s drop-in, empty when there is none."""
-    res = ctx.ex.run(["cat", sudoers_path(user)], sudo=True)
-    return res.stdout if res.ok else ""
+    """The text of *user*'s drop-in, empty when there is none. A file that is there and
+    cannot be read raises: it is never taken for "no drop-in", which callers go on to
+    remove or to leave unwritten."""
+    path = sudoers_path(user)
+    res = ctx.ex.run(["cat", path], sudo=True)
+    if res.ok:
+        return res.stdout
+    if ctx.ex.run(["test", "-e", path], sudo=True).ok:
+        raise AccountsError(f"could not read {path} (cat exit {res.code})")
+    return ""
 
 
-_SUDOERS_UID = re.compile(r"#(\d+)\s")
+_SUDOERS_UID = re.compile(r"#([0-9]+)\s")
 
 
-def prune_stale_sudoers(ctx: Ctx) -> list[str]:
-    """Remove dev-boost drop-ins whose ``#uid`` is no longer their account's uid.
+def _stale_sudoers(ctx: Ctx) -> tuple[list[str], list[str]]:
+    """(the names whose dev-boost drop-in is dev-boost's own line for a uid that is no
+    longer their account's, the paths of the files that start with such a uid and are
+    not that line).
 
     A drop-in names its account by uid (``sudoers_content``). When the account was
     removed outside dev-boost, the file stays, and the next user to get that uid gets
-    its sudo. A file whose name is not an account name, or that does not start with a
-    ``#uid``, is not dev-boost's to judge and is left alone. Returns the names removed.
+    its sudo. Only a file whose whole text is the one line dev-boost writes for the uid
+    it names (``own_grant``) is dev-boost's to remove: with a second rule or a comment
+    in it, somebody else wrote there. A file whose name is not an account name, that
+    does not start with a ``#uid``, or that cannot be read is not dev-boost's to judge
+    and is left alone.
     """
     found = ctx.ex.run(
         ["find", "/etc/sudoers.d", "-maxdepth", "1", "-type", "f", "-name", "devboost-*"],
         sudo=True,
     )
-    removed: list[str] = []
+    stale: list[str] = []
+    other: list[str] = []
     for path in found.stdout.splitlines():
         name = path.rsplit("/", 1)[-1].removeprefix("devboost-").replace("%2E", ".")
         if account_name_problem(name) or path != sudoers_path(name):
             continue
-        uid = _SUDOERS_UID.match(read_sudoers(ctx, name))
+        try:
+            text = read_sudoers(ctx, name)
+        except AccountsError:
+            continue
+        uid = _SUDOERS_UID.match(text)
         if uid is None:
             continue
         now = ctx.ex.run(["id", "-u", name])
         if now.ok and now.stdout.strip() == uid.group(1):
             continue
+        if own_grant(text, int(uid.group(1)), name) is None:
+            other.append(path)
+        else:
+            stale.append(name)
+    return stale, other
+
+
+def stale_sudoers(ctx: Ctx) -> list[str]:
+    """The names whose drop-in ``prune_stale_sudoers`` removes. Only reads: what a run
+    says before it does."""
+    return _stale_sudoers(ctx)[0]
+
+
+def prune_stale_sudoers(ctx: Ctx) -> list[str]:
+    """Remove the drop-ins that are dev-boost's own line for a uid their account no
+    longer has (``_stale_sudoers``). Returns the names removed. A file that starts with
+    such a uid and is not that line is left, and named."""
+    stale, other = _stale_sudoers(ctx)
+    for path in other:
+        log.warn(
+            f"{path}: starts with a uid that is not its account's, but is not the line "
+            "dev-boost writes, so it is left as it is — it gives whoever has that uid "
+            "what it says: check it and remove it by hand"
+        )
+    for name in stale:
         remove_sudoers(ctx, name)
-        removed.append(name)
-    return removed
+    return stale
 
 
 # ---------------------------------------------------------------------------
@@ -580,7 +809,7 @@ def set_slice(ctx: Ctx, uid: int, *, ram: str | None, cpu: str | None, tasks: in
     """Cap the slice with what is given, and take off every cap of dev-boost's that is
     not: a cap removed from users.toml has to leave the account that already has it.
 
-    Only a cap dev-boost's own drop-in names is taken off (``_own_caps``, read before
+    Only a cap dev-boost's own drop-in names is taken off (``_named_caps``, read before
     the drop-in is rewritten or removed). A file under system.control proves nothing:
     an admin's own `systemctl set-property` writes the same one. So an account, or a
     cap, that dev-boost never set is not touched, and neither is the distribution's own
@@ -589,15 +818,17 @@ def set_slice(ctx: Ctx, uid: int, *, ram: str | None, cpu: str | None, tasks: in
     """
     text = slice_dropin_text(ram, cpu, tasks)
     d = _slice_dir(uid)
-    had = _own_caps(ctx, uid)
+    now = _own_dropin(ctx, uid)
+    had = _named_caps(now)
     if text is None:
         if had is not None:
             ctx.ex.run(["rm", "-f", f"{d}/50-devboost.conf"], sudo=True)
             _take_off(ctx, uid, had)
         return
-    ctx.ex.run(["install", "-d", "-m", "755", d], sudo=True)
-    ctx.ex.run(["tee", f"{d}/50-devboost.conf"], sudo=True, stdin=text)
-    ctx.ex.run(["systemctl", "daemon-reload"], sudo=True)
+    if now != text:  # a re-run with the same caps rewrites nothing and reloads nothing
+        ctx.ex.run(["install", "-d", "-m", "755", d], sudo=True)
+        ctx.ex.run(["tee", f"{d}/50-devboost.conf"], sudo=True, stdin=text)
+        ctx.ex.run(["systemctl", "daemon-reload"], sudo=True)
     props = _slice_props(ram, cpu, tasks)
     res = ctx.ex.run(["systemctl", "set-property", f"user-{uid}.slice", *props], sudo=True)
     dropped = tuple(c for c in had or () if not any(p.startswith(f"{c}=") for p in props))
@@ -607,13 +838,18 @@ def set_slice(ctx: Ctx, uid: int, *, ram: str | None, cpu: str | None, tasks: in
         raise AccountsError(f"failed applying resource caps to user-{uid}.slice (exit {res.code})")
 
 
-def _own_caps(ctx: Ctx, uid: int) -> tuple[str, ...] | None:
-    """The caps dev-boost's drop-in for the slice names: the ones an earlier
-    ``set_slice`` set. None when there is no such drop-in. Read through root."""
+def _own_dropin(ctx: Ctx, uid: int) -> str | None:
+    """The text of dev-boost's drop-in for the slice, None when there is none. Read
+    through root."""
     res = ctx.ex.run(["cat", f"{_slice_dir(uid)}/50-devboost.conf"], sudo=True)
-    if not res.ok:
+    return res.stdout if res.ok else None
+
+
+def _named_caps(dropin: str | None) -> tuple[str, ...] | None:
+    """The caps *dropin* names: the ones an earlier ``set_slice`` set. None for None."""
+    if dropin is None:
         return None
-    named = {line.split("=", 1)[0].strip() for line in res.stdout.splitlines() if "=" in line}
+    named = {line.split("=", 1)[0].strip() for line in dropin.splitlines() if "=" in line}
     return tuple(c for c in _CAPS if c in named)
 
 

@@ -4,6 +4,8 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 from devboost.exec.executor import FakeExecutor, RealExecutor, Result, _prepend_mise_dirs
 
 
@@ -144,3 +146,134 @@ def test_output_that_is_not_utf8_is_decoded_with_replacement_not_raised() -> Non
     assert result.ok
     assert result.stdout.startswith("ok ") and result.stdout.endswith(" end")
     assert "\ufffd" in result.stdout and result.stderr.startswith("err ")
+
+
+# ── sudo=True in a process that is already root ──────────────────────────────
+class _Ran:
+    returncode = 0
+    stdout = ""
+    stderr = ""
+
+
+def _capture(monkeypatch: pytest.MonkeyPatch, euid: int) -> list[tuple[list[str], dict[str, str]]]:
+    import subprocess
+
+    seen: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_run(cmd: list[str], **kw: object) -> _Ran:
+        seen.append((cmd, kw["env"]))  # type: ignore[arg-type]
+        return _Ran()
+
+    monkeypatch.setattr(os, "geteuid", lambda: euid)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return seen
+
+
+def test_root_runs_a_sudo_command_itself_on_the_system_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A root login on a minimal host has no `sudo`: every such call was a 127. Root gets
+    what sudo would have given the command: the system PATH and root's own home."""
+    from devboost.exec.executor import SYSTEM_PATH, RealExecutor
+
+    monkeypatch.setenv("HOME", "/home/somebody")
+    seen = _capture(monkeypatch, 0)
+    RealExecutor().run(["apt-get", "update"], sudo=True, env={"DEBIAN_FRONTEND": "noninteractive"})
+    [(cmd, env)] = seen
+    assert cmd == ["apt-get", "update"]
+    assert env["PATH"] == SYSTEM_PATH and env["HOME"] != "/home/somebody"
+    assert env["DEBIAN_FRONTEND"] == "noninteractive"  # which sudo's env_reset dropped
+
+
+def test_a_user_still_goes_through_sudo(monkeypatch: pytest.MonkeyPatch) -> None:
+    from devboost.exec.executor import RealExecutor
+
+    seen = _capture(monkeypatch, 1000)
+    RealExecutor().run(["apt-get", "update"], sudo=True)
+    assert seen[0][0] == ["sudo", "apt-get", "update"]
+
+
+def test_root_without_sudo_keeps_its_own_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the sudo=True call changes: a plain command as root is run as before."""
+    from devboost.exec.executor import SYSTEM_PATH, RealExecutor
+
+    seen = _capture(monkeypatch, 0)
+    RealExecutor().run(["true"])
+    assert seen[0][0] == ["true"] and seen[0][1]["PATH"] != SYSTEM_PATH
+
+
+@pytest.mark.parametrize("var", ["TMPDIR", "TEMP", "TMP"])
+def test_a_system_scoped_command_never_gets_the_callers_temp_directory(
+    monkeypatch: pytest.MonkeyPatch, var: str
+) -> None:
+    """Under `sudo -E` the caller's TMPDIR can be a directory that caller owns: root's
+    `mktemp -d` there would hand them what root downloads before root runs it."""
+    from devboost.exec.executor import RealExecutor
+
+    monkeypatch.setenv(var, "/home/somebody/tmp")
+    seen = _capture(monkeypatch, 0)
+    RealExecutor().system_scoped().run(["mktemp", "-d"])
+    RealExecutor().run(["mktemp", "-d"], sudo=True)  # root's own command
+    assert [var in env for _cmd, env in seen] == [False, False]
+
+
+@pytest.mark.parametrize("var", ["TMPDIR", "TEMP", "TMP"])
+def test_a_temp_directory_that_is_roots_alone_is_kept(
+    monkeypatch: pytest.MonkeyPatch, var: str
+) -> None:
+    """The way to run on a machine whose /tmp is mounted noexec: an absolute path whose
+    whole chain is root's and writable by nobody else stays in root's commands."""
+    from devboost.exec import executor
+
+    asked: list[str] = []
+    monkeypatch.setattr(executor, "chain_problem", lambda path: asked.append(path))
+    monkeypatch.setenv(var, "/var/lib/roots-tmp")
+    seen = _capture(monkeypatch, 0)
+    executor.RealExecutor().system_scoped().run(["mktemp", "-d"])
+    executor.RealExecutor().run(["mktemp", "-d"], sudo=True)
+    assert [env.get(var) for _cmd, env in seen] == ["/var/lib/roots-tmp"] * 2
+    assert "/var/lib/roots-tmp" in asked
+
+
+@pytest.mark.parametrize(
+    ("value", "problem"),
+    [
+        ("roots-tmp", None),  # relative: where it is depends on who starts the command
+        ("", None),
+        ("/var/tmp", "/var/tmp is writable by others than root"),
+    ],
+)
+def test_a_temp_directory_that_is_not_roots_alone_is_dropped(
+    monkeypatch: pytest.MonkeyPatch, value: str, problem: str | None
+) -> None:
+    from devboost.exec import executor
+
+    monkeypatch.setattr(executor, "chain_problem", lambda path: problem)
+    monkeypatch.setenv("TMPDIR", value)
+    assert "TMPDIR" not in executor._system_env(None)
+    executor.drop_unsafe_temp_env()
+    assert "TMPDIR" not in os.environ
+
+
+def test_a_dropped_temp_directory_is_said_once_with_its_name_value_and_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from devboost.core import log
+    from devboost.exec import executor
+
+    said: list[str] = []
+    monkeypatch.setattr(log, "warn", said.append)
+    monkeypatch.setattr(
+        executor, "chain_problem", lambda path: "/home/noura does not belong to root"
+    )
+    for var in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("TMPDIR", "/home/noura/tmp\x1b[2J")
+    monkeypatch.setenv("TMP", "scratch")
+    executor.drop_unsafe_temp_env()
+    assert len(said) == 1
+    assert "TMPDIR=/home/noura/tmp?[2J (/home/noura does not belong to root)" in said[0]
+    assert "TMP=scratch (it is not an absolute path)" in said[0]
+    assert "\x1b" not in said[0]
+    executor.drop_unsafe_temp_env()  # gone from the environment: nothing more to say
+    assert len(said) == 1

@@ -156,6 +156,7 @@ BAD_SUDO_COMMANDS = [
     "/usr/bin/a !/bin/b",  # negation
     "/usr/bin/a x=y",
     "/usr/bin/a : ALL",  # ':' starts another user specification
+    "/usr/bin/a #restart x",  # '#' starts a comment: the rest of the command is dropped
     "ALL",
     "/usr/bin/a ALL",
     "systemctl restart x",  # not an absolute path
@@ -189,3 +190,64 @@ def test_a_plain_sudo_command_with_arguments_is_accepted(cmd: str) -> None:
 
     assert sudo_command_problem(cmd) is None
     assert UserRow(sudo_commands=[cmd]).sudo_commands == [cmd]
+
+
+# --- the containers mode of a runner account ------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["none", "root-daemon"])
+def test_the_containers_mode_is_stored_with_the_account(tmp_path: Path, mode: str) -> None:
+    p = tmp_path / "u.toml"
+    p.write_text(f'[users.runner]\ncontainers = "{mode}"\n', encoding="utf-8")
+    users = load_users(p)
+    assert users["runner"].containers == mode
+    p.write_text(dump_users_toml(users), encoding="utf-8")  # another command's save
+    assert load_users(p)["runner"].containers == mode
+
+
+def test_a_row_from_before_the_containers_mode_has_none_and_gains_no_key(
+    tmp_path: Path,
+) -> None:
+    p = tmp_path / "u.toml"
+    p.write_text('[users.runner]\nram = "4G"\n', encoding="utf-8")
+    users = load_users(p)
+    assert users["runner"].containers is None
+    assert "containers" not in dump_users_toml(users)
+
+
+@pytest.mark.parametrize("mode", ["rootless", "", "ROOT-DAEMON"])
+def test_a_containers_mode_that_is_not_known_is_reported_for_its_own_entry(
+    tmp_path: Path, mode: str
+) -> None:
+    p = tmp_path / "u.toml"
+    p.write_text(
+        f'[users.runner]\ncontainers = "{mode}"\n\n[users.dev]\n', encoding="utf-8"
+    )
+    users = load_users(p)
+    assert set(users) == {"dev"} and "containers" in users.invalid["runner"][1]
+
+
+def test_an_allowlist_without_a_command_is_reported_for_its_own_entry(tmp_path: Path) -> None:
+    """Written as a sudoers line it has no command at all: nothing is applied from it,
+    so the drop-in the account has stays as it is."""
+    p = tmp_path / "users.toml"
+    p.write_text('[users.runner]\nprivilege = "allowlist"\n\n[users.dev]\n', encoding="utf-8")
+    users = load_users(p)
+    assert set(users) == {"dev"}
+    assert "allowlist needs at least one sudo command" in users.invalid["runner"][1]
+
+
+# --- whether a runner account has been put in the docker group --------------------------
+
+
+def test_a_done_docker_group_add_is_stored_and_absent_until_then(tmp_path: Path) -> None:
+    p = tmp_path / "users.toml"
+    p.write_text('[users.runner]\ncontainers = "root-daemon"\n', encoding="utf-8")
+    users = load_users(p)
+    assert users["runner"].docker_group_added is False
+    assert "docker_group_added" not in dump_users_toml(users)
+    from dataclasses import replace
+
+    users["runner"] = replace(users["runner"], docker_group_added=True)
+    p.write_text(dump_users_toml(users), encoding="utf-8")
+    assert load_users(p)["runner"].docker_group_added is True

@@ -13,8 +13,10 @@ from pathlib import Path
 from shutil import which as _which
 from typing import Protocol, runtime_checkable
 
+from devboost.core import log
 from devboost.core.errors import HostStepRequired
 from devboost.exec import userpaths
+from devboost.exec.resources import chain_problem
 
 
 @dataclass(frozen=True)
@@ -90,6 +92,50 @@ SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 #: Variables that say where per-user tools and config live. A system-scoped command does
 #: not inherit them: during an accounts bootstrap they describe the target account.
 _PER_USER_ENV = ("MISE_", "XDG_")
+#: Where temporary files go (mktemp(1) and Python read TMPDIR; Python also TEMP and TMP).
+#: Inherited only when ``temp_dir_kept``: under `sudo -E` it can name a directory the
+#: caller owns, where what root downloads could be swapped before root runs it.
+_TEMP_ENV = frozenset({"TMPDIR", "TEMP", "TMP"})
+
+
+def temp_dir_problem(value: str) -> str | None:
+    """Why a system-scoped command does not keep this TMPDIR (or TEMP, TMP) of the
+    caller's, or None when it does.
+
+    Kept is only an absolute path that is a directory reached through root's
+    directories alone, itself root's and writable by nobody else (``chain_problem``):
+    nobody but root can put or swap a file there. It is the way to run on a machine
+    whose /tmp cannot run programs (mounted noexec). Anything else is dropped, and the
+    system default is used.
+    """
+    if not os.path.isabs(value):
+        return "it is not an absolute path"
+    return chain_problem(value)
+
+
+def temp_dir_kept(value: str) -> bool:
+    """May a system-scoped command keep this temp directory (``temp_dir_problem``)?"""
+    return temp_dir_problem(value) is None
+
+
+def drop_unsafe_temp_env() -> None:
+    """Take out of this process's own environment every temp-directory variable a
+    system-scoped command would not keep (``temp_dir_problem``), and say which: the
+    caller set it, and root's temporary files go somewhere else than it asked."""
+    dropped: list[str] = []
+    for var in sorted(_TEMP_ENV, reverse=True):
+        if var not in os.environ:
+            continue
+        problem = temp_dir_problem(os.environ[var])
+        if problem is not None:
+            shown = log.printable(os.environ[var], limit=200, one_line=True)
+            dropped.append(f"{var}={shown} ({log.printable(problem, one_line=True)})")
+            del os.environ[var]
+    if dropped:
+        log.warn(
+            f"not used for root's temporary files: {', '.join(dropped)}. The system's "
+            "temporary directory is used instead"
+        )
 
 
 def _own_home() -> str:
@@ -103,9 +149,13 @@ def _own_home() -> str:
 
 def _system_env(env: Mapping[str, str] | None) -> dict[str, str]:
     """The environment of a system-scoped command: the process's own, without the
-    per-user variables, plus the caller's — with PATH and HOME fixed last, so neither the
+    per-user variables and without a temp-directory one that is not root's alone
+    (``temp_dir_kept``), plus the caller's — with PATH and HOME fixed last, so neither the
     process nor a caller can point them into an account's directories."""
-    inherited = {k: v for k, v in os.environ.items() if not k.startswith(_PER_USER_ENV)}
+    inherited = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(_PER_USER_ENV) and (k not in _TEMP_ENV or temp_dir_kept(v))
+    }
     return {**inherited, **dict(env or {}), "PATH": SYSTEM_PATH, "HOME": _own_home()}
 
 
@@ -194,8 +244,12 @@ class RealExecutor:
         interactive: bool = False,
         timeout: float | None = None,
     ) -> Result:
-        cmd = (["sudo", *argv]) if sudo else list(argv)
-        effective = self._env(env)
+        # A process that is root runs a root command itself: it needs no `sudo`, and a
+        # root login on a minimal host has none (every such call was a 127). The command
+        # gets what sudo's reset would have given it: the system PATH, root's own home.
+        as_root = sudo and os.geteuid() == 0
+        cmd = (["sudo", *argv]) if sudo and not as_root else list(argv)
+        effective = _system_env(env) if as_root else self._env(env)
         if self._system_only and cwd is None:
             cwd = Path("/")
         try:
@@ -314,6 +368,13 @@ _WHICH_PROBE = f'{_ACCOUNT_PATH}; command -v "$1" >/dev/null'
 #: Seconds a probe may take. An account controls its own PATH directories (a FIFO or a
 #: dead network mount there can block a lookup); root's run must not wait on it for ever.
 _PROBE_TIMEOUT = 15.0
+
+
+def system_sh(script: str, *args: str) -> list[str]:
+    """The argv that runs *script* (constant text root wrote) in the system shell with
+    ``SYSTEM_PATH`` and nothing else, *args* as ``$1`` …: no tool it names is looked up
+    in a directory an account can write."""
+    return [_SYSTEM_SH, "-c", f"PATH={SYSTEM_PATH}; export PATH; {script}", "sh", *args]
 
 
 @dataclass
@@ -448,9 +509,8 @@ class DemotingExecutor:
         the script works in the account's own directories, where the account decides
         what a name is.
         """
-        text = f"PATH={SYSTEM_PATH}; export PATH; {script}"
         return self._inner.run(
-            [*self._sudo(), _SYSTEM_SH, "-c", text, "sh", *args], stdin=stdin, timeout=timeout
+            [*self._sudo(), *system_sh(script, *args)], stdin=stdin, timeout=timeout
         )
 
     def _carry(self, env: Mapping[str, str] | None) -> list[str]:
