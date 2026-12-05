@@ -83,15 +83,56 @@ def _socket() -> str:
     return SOCKET if path.exists() and not path.is_symlink() else ""
 
 
+def _state(ctx: Ctx, unit: str) -> str:
+    """"active", "failed" or "stopped", from `systemctl is-active` alone: it reads the
+    unit's state and starts nothing. systemctl(1), is-active: "Returns an exit code 0 if
+    at least one is active, or non-zero otherwise. Unless --quiet is specified, this
+    will also print the current unit state to standard output." """
+    res = ctx.ex.run(["systemctl", "is-active", unit])
+    if res.ok:
+        return "active"
+    return "failed" if res.stdout.strip() == "failed" else "stopped"
+
+
+def _daemon_runs(ctx: Ctx) -> bool:
+    """Does a `dockerd` of root's run? Asked of the process table, on the system PATH.
+    An account can name a process of its own dockerd, so only root's counts."""
+    return ctx.ex.run(["pgrep", "-x", "-u", "0", "dockerd"]).ok
+
+
 def _found(ctx: Ctx, engine: str, snap: str) -> Step:
-    """Docker is on the machine: say whether it runs. Reads only."""
-    units = ([_UNIT, _SOCKET_UNIT] if engine else []) + ([SNAP_UNIT] if snap else [])
-    for unit in units:
-        if systemd.is_active(ctx, unit):
-            on_demand = " (started on first use)" if unit == _SOCKET_UNIT else ""
-            return Step("docker", "ready", f"{unit} is active{on_demand}")
-    if _socket() and Path(SOCKET).is_socket():  # an engine somebody started without systemd
-        return Step("docker", "ready", f"{SOCKET} is live")
+    """Docker is on the machine: say whether it runs. Reads only.
+
+    Running is what the service manager says, or a daemon in the process table. The
+    socket is never connected to (that would start a socket-activated engine), and its
+    file alone proves nothing: a daemon that could not start leaves it on disk.
+
+    - a service unit is active: ready;
+    - else a service unit failed: needed, with where to read why and the start command;
+    - else docker.socket is active: ready, Docker starts on first use;
+    - else a real socket and a `dockerd` of root's running (no systemd): ready;
+    - else: needed, not running, with the enable command where there is a unit.
+    """
+    failed = ""
+    for unit in ([_UNIT] if engine else []) + ([SNAP_UNIT] if snap else []):
+        state = _state(ctx, unit)
+        if state == "active":
+            return Step("docker", "ready", f"{unit} is active")
+        if state == "failed":
+            failed = failed or unit
+    if failed:
+        start = "sudo snap start docker" if failed == SNAP_UNIT else "sudo systemctl start docker"
+        return Step(
+            "docker", "needed",
+            f"Docker is installed but its service failed to start ({failed}); it was "
+            f"left as it is. `journalctl -u {failed} -n 50` shows why",
+            start,
+        )
+    if engine and _state(ctx, _SOCKET_UNIT) == "active":
+        return Step("docker", "ready", f"{_SOCKET_UNIT} is active (starts on first use)")
+    # An engine somebody started without systemd.
+    if _socket() and Path(SOCKET).is_socket() and _daemon_runs(ctx):
+        return Step("docker", "ready", f"dockerd is running, with its socket at {SOCKET}")
     # Nothing of an engine but a state directory: what an uninstall leaves behind.
     leftovers = engine in STATE_PATHS and not _socket()
     if engine and _unit_file(_UNIT):
