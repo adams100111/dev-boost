@@ -59,6 +59,23 @@ PROTECTED_HARDLINKS = Path("/proc/sys/fs/protected_hardlinks")
 _WARN_LIMIT = 10
 
 
+class HostInstallRefused(AccountsError):
+    """A profile's host step did not install a package, to leave what the machine has
+    alone (``pkg.WouldChangeInstalled``, keep mode): nothing was installed and nothing
+    ran as the account. ``packages`` were asked for, ``reason`` is why they were
+    refused, ``fix`` is the owner's own command."""
+
+    def __init__(self, user: str, refusals: list[pkg.WouldChangeInstalled]) -> None:
+        self.packages = tuple(dict.fromkeys(p for r in refusals for p in r.packages))
+        self.reason = "; ".join(dict.fromkeys(r.reason for r in refusals))
+        self.fix = f"sudo apt-get install {' '.join(self.packages)}"
+        super().__init__(
+            f"{user}: its profile was not installed, because installing "
+            f"{', '.join(self.packages)} {self.reason}. Nothing was installed and nothing "
+            f"ran as the account. Run `{self.fix}` yourself, then run this again"
+        )
+
+
 def plan_profiles(
     tokens: list[str], root: Path, os_info: OsInfo, *, gpu_inject: bool = True
 ) -> tuple[dict[str, type[Module]], list[PlannedModule]]:
@@ -402,16 +419,21 @@ def _bootstrap_isolated(
     host = Ctx(os=ctx.os, ex=RootExecutor(ctx.ex), force=ctx.force, dry_run=ctx.dry_run)
     if not ctx.dry_run:
         pkg.refresh_index_once(host)  # as the install command does before its plan
+        refused: list[pkg.WouldChangeInstalled] = []
         for pm in plan:
             if pm.skip_reason is not None:
                 continue
             try:
                 modules[pm.name]().host_setup(module_ctx(host, pm.name, None))
+            except pkg.WouldChangeInstalled as exc:
+                refused.append(exc)  # the other modules' too: one command for the owner
             except Exception as exc:
                 raise AccountsError(
                     f"{user.name}: {pm.name}'s host step failed, nothing ran as the "
                     f"account — {exc}"
                 ) from exc
+        if refused:
+            raise HostInstallRefused(user.name, refused)
 
     child = Ctx(
         os=ctx.os, ex=AccountExecutor(), force=ctx.force, dry_run=ctx.dry_run,

@@ -371,6 +371,32 @@ def test_a_failing_host_hook_stops_before_the_child(
     assert not (home / ".config").exists()
 
 
+def test_an_install_refused_to_keep_what_is_installed_is_its_own_error(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep mode (`devboost runner`): apt would upgrade something, so the package was
+    not installed. The caller is told which package and why, to hand the owner the
+    command; nothing runs as the account."""
+    from devboost.exec.primitives import pkg
+
+    def refused(self: Probe, ctx: Ctx) -> None:
+        raise pkg.WouldChangeInstalled(
+            "apt", "apt-get install -s libatomic1", "would upgrade: libc6",
+            packages=("libatomic1",),
+        )
+
+    monkeypatch.setattr(Probe, "host_setup", refused)
+    with pytest.raises(bootstrap.HostInstallRefused) as err:
+        _go(tmp_path)
+    assert isinstance(err.value, AccountsError)
+    assert err.value.packages == ("libatomic1",)
+    assert err.value.reason == "would upgrade: libc6"
+    assert err.value.fix == "sudo apt-get install libatomic1"
+    assert "-s" not in err.value.fix  # the owner's command, never the simulation
+    assert "sudo apt-get install libatomic1" in str(err.value)
+    assert not (home / ".config").exists()
+
+
 def test_the_package_index_is_refreshed_by_root_before_the_child(
     home: Path, tmp_path: Path
 ) -> None:

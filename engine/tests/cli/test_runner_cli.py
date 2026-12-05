@@ -545,6 +545,40 @@ def test_failed_apply_exits_1_without_next_steps(
     assert "  nix: ready" in result.output and "  tailscale: ready" in result.output
 
 
+def test_a_refused_package_install_leaves_the_account_needed_with_the_owners_command(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """apt would upgrade something to install the profile's host package: not a failure
+    of the run. The account is there; the row says which install was refused, why, and
+    the owner's command. What does not need the profile still runs."""
+    from devboost.accounts import bootstrap as bs
+    from devboost.exec.primitives.pkg import WouldChangeInstalled
+
+    def refused(ctx: Ctx, user: ManagedUser, **kw: Any) -> None:
+        raise bs.HostInstallRefused(user.name, [
+            WouldChangeInstalled(
+                "apt", "apt-get install -s libatomic1", "would upgrade: libc6, libgcc-s1",
+                packages=("libatomic1",),
+            )
+        ])
+
+    monkeypatch.setattr("devboost.accounts.bootstrap.bootstrap_user", refused)
+    result = cli.invoke(app, ["runner", "--ssh-key", KEY])
+    assert result.exit_code == 0, result.output
+    row = _table(result.output)["account"]
+    assert row.startswith("still needed: runner exists")
+    assert "libatomic1" in row and "would upgrade: libc6, libgcc-s1" in row
+    assert "      sudo apt-get install libatomic1\n" in result.output
+    assert "run this command again" in row
+    # The account is there and enabled: its key, its group, the checks on it.
+    assert spies.steps() == [
+        "nix", "docker", "save", "apply", "bfq", "gitkey", "trusted", "tailscale",
+    ]
+    assert [c for c in spies.ex.calls if "usermod" in c]
+    assert GIT_KEY in result.output
+    assert "runners add" not in result.output  # not a runner yet: no profile
+
+
 # --- keys, privilege, input checks ----------------------------------------------------
 
 

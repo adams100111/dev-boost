@@ -117,11 +117,15 @@ def needrestart_auto_restart_left() -> bool:
 
 class WouldChangeInstalled(InstallError):
     """A keep-mode install was not run, because it would upgrade or remove packages the
-    machine already has, or because that could not be told. ``reason`` says which."""
+    machine already has, or because that could not be told. ``reason`` says which, and
+    ``packages`` what was asked for (the owner's own install command names them)."""
 
-    def __init__(self, manager: str, command: str, reason: str) -> None:
+    def __init__(
+        self, manager: str, command: str, reason: str, *, packages: tuple[str, ...] = ()
+    ) -> None:
         super().__init__(manager, command, 1)
         self.reason = reason
+        self.packages = packages
         self.args = (f"{manager}: `{command}` {reason}; nothing was installed",)
 
 
@@ -209,6 +213,7 @@ class Apt:
                 "apt", cmd,
                 "could not be checked for upgrades or removals of installed packages: "
                 "apt's simulation printed something this command cannot read",
+                packages=pkgs,
             )
         replaced, removed, new = told
         if replaced or removed:
@@ -216,7 +221,7 @@ class Apt:
                 f"would {verb}: {', '.join(names)}"
                 for verb, names in (("upgrade", replaced), ("remove", removed)) if names
             ]
-            raise WouldChangeInstalled("apt", cmd, " and ".join(parts))
+            raise WouldChangeInstalled("apt", cmd, " and ".join(parts), packages=pkgs)
         return new > 0
 
     def _quiet_needrestart(self, ctx: Ctx) -> None:

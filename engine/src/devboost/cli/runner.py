@@ -425,8 +425,17 @@ def _account(
     # What the account loses (sudo, the admin groups, the docker group) it loses in
     # apply_user, before anything runs as it; apply_user says what it really removed,
     # and on every run what sudo rights the account has from elsewhere.
+    refused: list[bs.HostInstallRefused] = []
+
+    def install_profile(c: Ctx, u: ManagedUser) -> None:
+        # The last thing apply_user does: the account is there and applied by now.
+        try:
+            bootstrap(c, u, root=root)
+        except bs.HostInstallRefused as exc:
+            refused.append(exc)
+
     if not apply_one(
-        ctx, user, bootstrap=lambda c, u: bootstrap(c, u, root=root),
+        ctx, user, bootstrap=install_profile,
         drop_groups=("docker",) if user.containers == "none" else (), check_sudo=True,
     ):
         raise AccountsError(f"{name} could not be created or updated (the error is above)")
@@ -437,6 +446,18 @@ def _account(
             f"sudo devboost accounts enable {name}",
         ), groups
     step = Step("account", "ready", name)
+    if refused:
+        # Refused before it was tried, to leave what is installed alone: the owner's
+        # call, not a change of this run's that did not take (``Step.failed``).
+        no = refused[0]
+        log.warn(f"runner: {log.printable(str(no), one_line=True)}")
+        step = Step(
+            "account", "needed",
+            f"{name} exists, with its caps and rights, but its profile was not installed: "
+            f"installing {', '.join(no.packages)} {no.reason}, so nothing was installed. "
+            "Install it yourself, then run this command again",
+            no.fix,
+        )
     if user.containers == "root-daemon" and "docker" not in groups:
         # The account is there, applied and bootstrapped whatever happens here.
         if not docker_ok:
@@ -447,8 +468,8 @@ def _account(
             )
             step = replace(
                 step,
-                detail=f"{name}; not in the docker group yet: Docker is not ready. Run "
-                "this command again once it is (no flag needed)",
+                detail=f"{step.detail}; not in the docker group yet: Docker is not ready. "
+                "Run this command again once it is (no flag needed)",
             )
         else:
             added = ctx.ex.run(["usermod", "-aG", "docker", name], sudo=True)
@@ -458,8 +479,8 @@ def _account(
                 why = added.stderr.strip().splitlines()[-1:] or [f"exit {added.code}"]
                 step = replace(
                     step, failed=True,
-                    detail=f"{name}; adding it to the docker group failed ({why[0]}). "
-                    "Run this command again",
+                    detail=f"{step.detail}; adding it to the docker group failed "
+                    f"({why[0]}). Run this command again",
                 )
     if user.containers == "root-daemon" and "docker" in groups:
         log.warn(
@@ -786,7 +807,8 @@ def provision(
         return step
 
     report.run("account", account)
-    usable = report.ok("account")
+    usable = report.ok("account")  # with its profile: a runner
+    enabled = made and user.enabled  # there to be given a key, whatever its profile
     no_account = () if made else (f"the disk under {name}'s home was not looked at: no account",)
     report.run(
         "io-scheduler",
@@ -799,7 +821,7 @@ def provision(
         step, key = gitkey.ensure(ctx, name)
         return step
 
-    if usable:
+    if enabled:
         report.run("git-key", git_key)
     else:
         why = "the account is disabled" if made else "the account step failed"
