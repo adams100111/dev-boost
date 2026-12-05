@@ -27,7 +27,7 @@ from devboost.media.config import IsoSpec
 
 # Keys in catalog.toml that are not OS entries and must be stripped before OS validation.
 _NON_OS_SECTIONS: frozenset[str] = frozenset(
-    {"ventoy", "herdr", "worktrunk", "xcode", "voxtype", "runner-agents"}
+    {"ventoy", "herdr", "worktrunk", "xcode", "voxtype", "runner-agents", "nix-installer"}
 )
 
 
@@ -192,6 +192,14 @@ class _RunnerAgentsRow(BaseModel):
         return v
 
 
+class _NixInstallerRow(BaseModel):
+    """The ``[nix-installer]`` block: one exact release. It goes into a URL root runs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: str = Field(pattern=_RELEASE)
+
+
 _CATALOG_ADAPTER = TypeAdapter(dict[str, _OsRow])
 
 
@@ -319,6 +327,15 @@ def agent_cli_pins() -> dict[str, str]:
     except ValueError as exc:
         raise MediaError(f"[runner-agents] pin invalid: {exc}") from exc
     return {"claude-code": row.claude_code, "codex": row.codex}
+
+
+@cache
+def nix_installer_pin() -> str:
+    """The pinned Determinate Systems Nix installer release (cached), from ``[nix-installer]``."""
+    try:
+        return _NixInstallerRow.model_validate(_section("nix-installer")).version
+    except ValueError as exc:
+        raise MediaError(f"[nix-installer] pin invalid: {exc}") from exc
 
 
 def supported() -> list[Os]:
