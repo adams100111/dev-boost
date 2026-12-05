@@ -7,12 +7,19 @@ from devboost.core.osinfo import OsInfo, OsMap
 from devboost.exec.executor import FakeExecutor, Result
 from devboost.exec.primitives import pkg
 from devboost.model import AptRepo, Ctx, DnfRepo
+from tests.scripted import Scripted
 
 FEDORA = OsInfo("fedora", "fedora", "x86_64")
 UBUNTU = OsInfo("ubuntu", "debian", "x86_64")
 ARCH = OsInfo("arch", "arch", "x86_64")
 OMARCHY = OsInfo("omarchy", "arch", "x86_64", id_like=("arch",))
 UNKNOWN = OsInfo("plan9", "plan9", "x86_64")
+
+
+@pytest.fixture(autouse=True)
+def _workstation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`devboost install` on a workstation: the keep-services switch is off."""
+    monkeypatch.delenv(pkg.KEEP_SERVICES_VAR, raising=False)
 
 
 # ---------------------------------------------------------------------------
@@ -395,3 +402,92 @@ def test_apt_candidates_reports_a_failed_query() -> None:
     ex = FakeExecutor(scripts={"apt-cache": Result(100)})
     with pytest.raises(InstallError, match="apt-cache policy"):
         pkg.apt_candidates(Ctx(os=UBUNTU, ex=ex), "libasound2")
+
+
+# ---------------------------------------------------------------------------
+# DEVBOOST_KEEP_SERVICES: apt installs that never restart what is running
+# ---------------------------------------------------------------------------
+
+_KEPT_INSTALL = [
+    "sudo", "env", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_SUSPEND=1",
+    "NEEDRESTART_MODE=l", "apt-get", "install", "-y",
+]
+
+
+def test_apt_install_without_the_switch_is_what_it_always_was() -> None:
+    ex = Scripted()
+    pkg.install(Ctx(os=UBUNTU, ex=ex), "git")
+    assert ex.calls == [
+        ["sudo", "mkdir", "-p", "/etc/needrestart/conf.d"],
+        ["sudo", "tee", "/etc/needrestart/conf.d/99-devboost.conf"],
+        ["sudo", "apt-get", "install", "-y", "git"],
+    ]
+    assert ex.envs[-1] == {"DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "a"}
+
+
+def test_apt_install_keeping_services_writes_no_drop_in_and_suspends_the_hook(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The variables are arguments of `env`: sudo's env_reset drops a process variable."""
+    monkeypatch.setenv(pkg.KEEP_SERVICES_VAR, "1")
+    ex = Scripted()
+    pkg.install(Ctx(os=UBUNTU, ex=ex), "git", "curl")
+    assert ex.calls == [[*_KEPT_INSTALL, "git", "curl"]]
+
+
+def test_a_failed_apt_install_keeping_services_names_the_apt_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(pkg.KEEP_SERVICES_VAR, "1")
+    ex = FakeExecutor(scripts={"env": Result(100)})
+    with pytest.raises(InstallError) as err:
+        pkg.install(Ctx(os=UBUNTU, ex=ex), "git")
+    assert (err.value.command, err.value.code) == ("apt-get install -y git", 100)
+
+
+def test_keeping_services_holds_for_the_block_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert pkg.keep_services() is False
+    with pkg.keeping_services():
+        assert pkg.keep_services() is True
+        ex = Scripted()
+        pkg.install(Ctx(os=UBUNTU, ex=ex), "git")
+        assert ex.calls == [[*_KEPT_INSTALL, "git"]]
+    assert pkg.keep_services() is False
+    monkeypatch.setenv(pkg.KEEP_SERVICES_VAR, "1")  # set by the caller: left as it was
+    with pkg.keeping_services():
+        pass
+    assert pkg.keep_services() is True
+
+
+# ---------------------------------------------------------------------------
+# add_repo: a source whose index cannot be read is not left behind
+# ---------------------------------------------------------------------------
+
+_BAD_REPO = AptRepo(
+    list_line="deb https://download.example.com/linux/ubuntu bookworm stable",
+    key_url="https://download.example.com/linux/ubuntu/gpg",
+)
+_BAD_LIST = "/etc/apt/sources.list.d/download-example-com.list"
+_BAD_KEY = "/etc/apt/keyrings/download-example-com.gpg"
+
+
+def test_apt_add_repo_removes_what_it_created_when_the_update_fails() -> None:
+    ex = FakeExecutor(scripts={"apt-get": Result(100)})
+    with pytest.raises(InstallError) as err:
+        pkg.manager_for(UBUNTU).add_repo(Ctx(os=UBUNTU, ex=ex), _BAD_REPO)
+    assert err.value.command == "apt-get update"
+    assert ex.calls[-2:] == [
+        ["sudo", "apt-get", "update"], ["sudo", "rm", "-f", _BAD_KEY, _BAD_LIST],
+    ]
+
+
+def test_apt_add_repo_keeps_files_that_were_there_before_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed update has many causes (the network, another source): a list and key
+    that were on the machine before this call are the owner's working setup."""
+    monkeypatch.setattr("pathlib.Path.exists", lambda self: True)
+    ex = FakeExecutor(scripts={"apt-get": Result(100)})
+    with pytest.raises(InstallError):
+        pkg.manager_for(UBUNTU).add_repo(Ctx(os=UBUNTU, ex=ex), _BAD_REPO)
+    assert ex.calls[-1] == ["sudo", "apt-get", "update"]

@@ -113,6 +113,54 @@ def test_docker_apt_source_targets_official_ce_repo() -> None:
     assert repo.key_url == "https://download.docker.com/linux/ubuntu/gpg"
 
 
+def test_docker_apt_source_on_debian_proper_is_dockers_debian_repo() -> None:
+    """Docker publishes Debian suites under linux/debian only; linux/ubuntu 404s."""
+    from devboost.model import AptRepo
+    from devboost.modules.docker import _docker_apt_source
+
+    debian = OsInfo("debian", "debian", "x86_64", version_id="12", codename="bookworm")
+    repo = _docker_apt_source(Ctx(os=debian, ex=FakeExecutor())).get(debian)
+    assert isinstance(repo, AptRepo)
+    assert repo.list_line == (
+        "deb [arch=amd64,arm64 signed-by=/etc/apt/keyrings/download-docker-com.gpg]"
+        " https://download.docker.com/linux/debian bookworm stable"
+    )
+    assert repo.key_url == "https://download.docker.com/linux/debian/gpg"
+
+
+def test_docker_apt_source_on_an_ubuntu_derivative_uses_the_ubuntu_codename() -> None:
+    from devboost.model import AptRepo
+    from devboost.modules.docker import _docker_apt_source
+
+    mint = OsInfo(
+        "linuxmint", "debian", "x86_64", version_id="22", codename="wilma",
+        ubuntu_codename="noble",
+    )
+    repo = _docker_apt_source(Ctx(os=mint, ex=FakeExecutor())).get(mint)
+    assert isinstance(repo, AptRepo)
+    assert "download.docker.com/linux/ubuntu noble stable" in repo.list_line
+
+
+def test_a_failed_fedora_engine_install_is_an_install_error() -> None:
+    from devboost.core.errors import InstallError
+    from devboost.modules.docker import install_linux_engine
+
+    ctx = _ctx(scripts={"sh": Result(1)})
+    with pytest.raises(InstallError) as err:
+        install_linux_engine(ctx)
+    assert "docker-ce" in err.value.command and err.value.code == 1
+
+
+def test_engine_install_on_an_unknown_family_is_unsupported() -> None:
+    from devboost.core.errors import UnsupportedOS
+    from devboost.modules.docker import install_linux_engine
+
+    ex = FakeExecutor()
+    with pytest.raises(UnsupportedOS):
+        install_linux_engine(Ctx(os=OsInfo("plan9", "plan9", "x86_64"), ex=ex))
+    assert ex.calls == []  # not the Fedora script
+
+
 def test_docker_install_skips_repo_when_already_present_on_ubuntu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

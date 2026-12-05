@@ -40,6 +40,9 @@ class OsInfo:
     #: os-release ID_LIKE, split into tokens (e.g. ("arch",) for Omarchy). A derivative
     #: distro that is not in _FAMILY still resolves to the right family through this.
     id_like: tuple[str, ...] = ()
+    #: os-release UBUNTU_CODENAME: the Ubuntu release an Ubuntu derivative is built on
+    #: (Linux Mint, Pop!_OS), which is the suite of a third-party Ubuntu repo. Empty elsewhere.
+    ubuntu_codename: str = ""
 
 
 def family_of(distro: str, id_like: Sequence[str] = ()) -> str:
@@ -110,6 +113,7 @@ def detect(
     distro = "unknown"
     version_id = ""
     codename = ""
+    ubuntu_codename = ""
     id_like: tuple[str, ...] = ()
     if sysname == "Darwin":
         distro = "macos"
@@ -128,6 +132,8 @@ def detect(
                         version_id = val
                     elif key == "VERSION_CODENAME":
                         codename = val
+                    elif key == "UBUNTU_CODENAME":
+                        ubuntu_codename = val
                     elif key == "ID_LIKE":
                         # Space-separated, most-similar-first (os-release spec).
                         id_like = tuple(val.split())
@@ -141,6 +147,7 @@ def detect(
         version_id=version_id,
         codename=codename,
         id_like=id_like,
+        ubuntu_codename=ubuntu_codename,
     )
 
 

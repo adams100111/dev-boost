@@ -7,8 +7,11 @@ Dnf (Fedora), Apt (Debian/Ubuntu) and Pacman (Arch/Omarchy) are implemented.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
@@ -77,6 +80,35 @@ _NEEDRESTART_BODY = (
 )
 
 
+#: Set (to any non-empty value) for a run on a machine that may host live services
+#: (`devboost runner`): a package install must then never restart anything that is running.
+KEEP_SERVICES_VAR = "DEVBOOST_KEEP_SERVICES"
+#: needrestart(1): "NEEDRESTART_SUSPEND: If set to a non-empty value the apt-get(8) hook
+#: will not run needrestart after installing or updating packages." NEEDRESTART_MODE=l
+#: ("(l)ist only") covers a needrestart that does not know the first one.
+KEEP_SERVICES_ENV: dict[str, str] = {"NEEDRESTART_SUSPEND": "1", "NEEDRESTART_MODE": "l"}
+
+
+def keep_services() -> bool:
+    """This run must not restart services that are already running."""
+    return bool(os.environ.get(KEEP_SERVICES_VAR))
+
+
+@contextmanager
+def keeping_services() -> Iterator[None]:
+    """``keep_services()`` holds inside the block, whatever the caller's environment says;
+    the variable is put back as it was afterwards."""
+    before = os.environ.get(KEEP_SERVICES_VAR)
+    os.environ[KEEP_SERVICES_VAR] = "1"
+    try:
+        yield
+    finally:
+        if before is None:
+            del os.environ[KEEP_SERVICES_VAR]
+        else:
+            os.environ[KEEP_SERVICES_VAR] = before
+
+
 class Apt:
     def _quiet_needrestart(self, ctx: Ctx) -> None:
         ctx.ex.run(["mkdir", "-p", "/etc/needrestart/conf.d"], sudo=True)
@@ -84,12 +116,23 @@ class Apt:
 
     def install(self, ctx: Ctx, *pkgs: str) -> None:
         if pkgs:
-            self._quiet_needrestart(ctx)
-            result = ctx.ex.run(
-                ["apt-get", "install", "-y", *pkgs],
-                sudo=True,
-                env={"DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "a"},
-            )
+            if keep_services():
+                # No drop-in (it would auto-restart services on every later apt run too),
+                # and the hook is told not to run. The variables are arguments of `env`:
+                # sudo's env_reset drops them from the environment of the process.
+                settings = {"DEBIAN_FRONTEND": "noninteractive", **KEEP_SERVICES_ENV}
+                result = ctx.ex.run(
+                    ["env", *(f"{k}={v}" for k, v in settings.items()),
+                     "apt-get", "install", "-y", *pkgs],
+                    sudo=True,
+                )
+            else:
+                self._quiet_needrestart(ctx)
+                result = ctx.ex.run(
+                    ["apt-get", "install", "-y", *pkgs],
+                    sudo=True,
+                    env={"DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "a"},
+                )
             if not result.ok:
                 raise InstallError("apt", f"apt-get install -y {' '.join(pkgs)}", result.code)
 
@@ -100,6 +143,13 @@ class Apt:
         if not isinstance(repo, AptRepo):
             raise TypeError(f"Apt.add_repo expects AptRepo, got {type(repo).__name__}")
         slug = _apt_slug(repo.list_line)
+        key_path = f"/etc/apt/keyrings/{slug}.gpg"
+        list_path = f"/etc/apt/sources.list.d/{slug}.list"
+        # What this call creates (and so may remove again): not a file that was there.
+        created = [
+            path for path, written in ((key_path, bool(repo.key_url)), (list_path, True))
+            if written and not Path(path).exists()
+        ]
         # Fetch the signing key and normalize it to a BINARY keyring. Vendors serve
         # either ASCII-armored keys (ddev, Microsoft, Docker) or binary keyrings;
         # `gpg --dearmor` accepts both and always emits binary, matching the `.gpg`
@@ -107,7 +157,6 @@ class Apt:
         # behavior) trips NO_PUBKEY. Pipe curl→gpg in one shell run so a binary key is
         # never corrupted by round-tripping through captured stdout.
         if repo.key_url:
-            key_path = f"/etc/apt/keyrings/{slug}.gpg"
             script = (
                 "mkdir -p /etc/apt/keyrings && "
                 f"curl -fsSL {shlex.quote(repo.key_url)} "
@@ -117,7 +166,6 @@ class Apt:
             if not put.ok:
                 raise InstallError("apt", f"import key {repo.key_url}", put.code)
         # Write the sources list entry.
-        list_path = f"/etc/apt/sources.list.d/{slug}.list"
         put = ctx.ex.run(["tee", list_path], sudo=True, stdin=repo.list_line + "\n")
         if not put.ok:
             raise InstallError("apt", f"tee {list_path}", put.code)
@@ -128,6 +176,10 @@ class Apt:
             env={"DEBIAN_FRONTEND": "noninteractive"},
         )
         if not upd.ok:
+            # A source apt cannot read (a suite the vendor does not publish) breaks every
+            # later `apt-get update` on the machine: take back what this call added.
+            if created:
+                ctx.ex.run(["rm", "-f", *created], sudo=True)
             raise InstallError("apt", "apt-get update", upd.code)
 
 
