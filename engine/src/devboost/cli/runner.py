@@ -450,9 +450,10 @@ def _mode(
 
 
 def _account(
-    ctx: Ctx, user: ManagedUser, *, docker_ok: bool, root: Path
+    ctx: Ctx, user: ManagedUser, *, docker_ok: bool, root: Path, widen: bool
 ) -> tuple[Step, set[str]]:
-    """Create or converge the account; (its row, its groups). Raises when it could not."""
+    """Create or converge the account; (its row, its groups). Raises when it could not.
+    Without *widen* its sudo rights are only narrowed (``reconcile.apply_user``)."""
     name = user.name
     prune_stale_sudoers(ctx)  # before this account can be given a recycled uid
     # What the account loses (sudo, the admin groups, the docker group) it loses in
@@ -470,6 +471,7 @@ def _account(
     if not apply_one(
         ctx, user, bootstrap=install_profile,
         drop_groups=("docker",) if user.containers == "none" else (), check_sudo=True,
+        widen=widen,
     ):
         raise AccountsError(f"{name} could not be created or updated (the error is above)")
     groups = um.groups_of(ctx, name)
@@ -599,50 +601,64 @@ def _print_recipe(user: ManagedUser, mode_from: str, order: list[str]) -> None:
     typer.echo("\n".join(lines))
 
 
-#: Said with every change that makes root lock the account and end what it runs
-#: (``reconcile.apply_user``: a right that is removed stays in a running process).
-_ENDS = "this ends its sessions and jobs"
+_ENDS = reconcile.ENDS
 
 
 def _would_change(
-    stored: ManagedUser | None, user: ManagedUser, held: Collection[str], *, pending: bool
-) -> list[str]:
-    """What applying *user* changes for an account that exists, besides its caps: the
-    key list, the sudo commands, and every right ``apply_user`` would take away (with
-    what that ends). *held* are the account's groups now. Reads nothing: one list for
-    the dry run's row and for the line a real run prints before it applies."""
+    stored: ManagedUser | None,
+    user: ManagedUser,
+    held: Collection[str],
+    *,
+    pending: bool,
+    dropin: str | None,
+    admin: str,
+    widen: bool,
+) -> tuple[list[str], list[str]]:
+    """(what applying *user* changes for an account that exists, besides its caps;
+    what it leaves narrower than stored, or could not read).
+
+    The key list from the stored row (root never reads the account's own file); the
+    sudo rules and the groups from the machine, as ``apply_user`` decides them: *held*
+    are the account's groups now, *dropin* the text of its sudoers drop-in (None when
+    it was not read). Every right the apply takes away is said with what that ends.
+    Reads nothing: one answer for the dry run's row and for the lines a real run
+    prints before it applies.
+    """
     out: list[str] = []
-    if stored is not None:
-        old, new = stored.ssh_authorized_keys, user.ssh_authorized_keys
-        if old != new:
-            out.append(f"ssh keys: the list is replaced ({len(old)} -> {len(new)})")
-        old, new = stored.sudo_commands, user.sudo_commands
-        if old != new:
-            # Gone unless the new tier allows everything without a password anyway.
-            gone = set(old) - set(new) and user.privilege != "nopasswd"
-            out.append(
-                f"sudo commands {', '.join(old) or 'none'} -> {', '.join(new) or 'none'}"
-                + (f"; {_ENDS}" if gone else "")
-            )
-        if stored.privilege == "nopasswd" != user.privilege:
-            out.append(f"loses sudo without a password; {_ENDS}")
-    lost = [g for g in um.ADMIN_GROUPS if user.privilege not in ("full", "nopasswd")]
-    lost += ["docker"] if user.containers == "none" else []
-    out += [f"leaves the {group} group; {_ENDS}" for group in lost if group in held]
+    new = user.ssh_authorized_keys
+    if not user.enabled:
+        pass  # nothing runs as a disabled account: its keys are not written
+    elif stored is None:
+        # A take-over: what the account's own file holds is not read, and is replaced.
+        out.append(
+            f"ssh keys: its authorized_keys is replaced ({len(new)} "
+            f"key{'' if len(new) == 1 else 's'})"
+        )
+    elif stored.ssh_authorized_keys != new:
+        old = stored.ssh_authorized_keys
+        out.append(f"ssh keys: the list is replaced ({len(old)} -> {len(new)})")
+    rights, notes = reconcile.rights_preview(user, held, dropin, admin=admin, widen=widen)
+    out += rights
+    if user.containers == "none" and "docker" in held:
+        out.append(f"leaves the docker group; {_ENDS}")
     if pending:
         out.append(f"an earlier run could not end its processes; {_ENDS}")
-    return out
+    return out, notes
 
 
 def _account_preview(
     user: ManagedUser, *, stored: ManagedUser | None, present: bool, changed: list[str],
-    groups: Collection[str],
+    notes: list[str], groups: Collection[str],
 ) -> Step:
-    """The account row of a dry run: what a real run would create or change."""
+    """The account row of a dry run: what a real run would create or change. *notes*
+    are what it would leave as it is and says so."""
     name = user.name
+    also = "".join(f"; {note}" for note in notes)
     if not user.enabled:
+        # Still tightened by the apply (``reconcile.apply_user``): what it loses is said.
+        loses = f"; {', '.join(changed)}" if changed else ""
         return Step(
-            "account", "needed", f"{name} is disabled and stays disabled",
+            "account", "needed", f"{name} is disabled and stays disabled{loses}{also}",
             f"sudo devboost accounts enable {name}",
         )
     join = (
@@ -654,12 +670,15 @@ def _account_preview(
     if stored is None:
         loses = f": {', '.join(changed)}" if changed else ""
         return Step(
-            "account", "would-install", f"take over the existing account {name}{loses}{join}"
+            "account", "would-install",
+            f"take over the existing account {name}{loses}{join}{also}",
         )
     if changed or join:
         what = ", ".join(changed) or "its caps and rights stay as they are"
-        return Step("account", "would-install", f"change {name}: {what}{join}")
-    return Step("account", "ready", f"{name}, nothing to change")
+        return Step("account", "would-install", f"change {name}: {what}{join}{also}")
+    if notes == ["sudo rules could not be read without root"]:
+        return Step("account", "ready", f"{name}{also}")  # not "nothing to change"
+    return Step("account", "ready", f"{name}, nothing to change{also}")
 
 
 def provision(
@@ -683,7 +702,9 @@ def provision(
     """Set this machine up as a runner with the account *name*. Empty or 0 means "flag
     not given": a new account gets the default, an account that is already managed
     keeps what it has. Its caps are never raised and its rights never widened by a flag
-    that was left out."""
+    that was left out: an account that exists gets a sudo right it does not have on
+    the machine only from a typed ``--privilege`` or ``--sudo-cmd``, whatever its
+    stored row says."""
     # 1) the values, before any system call.
     asked_tier, asked_mode = _check_values(
         name=name, ram=ram, cpu=cpu, disk=disk, tasks=tasks, ssh_keys=ssh_keys,
@@ -764,8 +785,13 @@ def provision(
     # a lookup that refuses refuses with nothing changed.
     try:
         mode, mode_from = _mode(ctx, name, asked_mode, stored, present)
-        # A read, and only for a run that shows or applies what the account loses.
-        held = um.groups_of(ctx, name) if present and (dry_run or apply) else set()
+        # Reads, and only for a run that shows or applies what the account loses: its
+        # groups, and its sudoers drop-in as the apply reads it. Without root that
+        # file is not asked for (sudo would prompt for a password in a dry run).
+        looked = present and (dry_run or apply)
+        held = um.groups_of(ctx, name) if looked else set()
+        dropin = um.read_sudoers(ctx, name) if looked and os.geteuid() == 0 else None
+        admin = um.admin_group(ctx) if looked and tier in ("full", "nopasswd") else ""
     except AccountsError as exc:
         log.error(f"runner: {log.printable(str(exc), one_line=True)}. Nothing was changed.")
         raise typer.Exit(1) from None
@@ -801,9 +827,17 @@ def provision(
             changed.append(f"containers {stored.containers} -> {mode}")
     # Everything a real run would change or take away, known before the first write:
     # the dry run's account row, and the line a real run prints before it applies.
-    changed += _would_change(
-        stored, user, held, pending=present and reconcile.kill_marker(name).exists()
-    )
+    # Only a sudo flag that was typed gives an account that exists what it does not
+    # have. Without one its rights are only narrowed: a group or a rule its owner took
+    # away by hand is not put back because the stored row still names it.
+    widen = not present or asked_tier is not None or bool(sudo_commands)
+    notes: list[str] = []
+    if present and (dry_run or apply):
+        more, notes = _would_change(
+            stored, user, held, pending=reconcile.kill_marker(name).exists(),
+            dropin=dropin, admin=admin, widen=widen,
+        )
+        changed += more
     if applying:
         # From here every package install, by this process and by the ones it starts
         # (the staged copy, the account's bootstrap), restarts no running service, and
@@ -814,9 +848,11 @@ def provision(
         tempfile.tempdir = None  # asked again, from the environment as it is now
         _restage(ctx, root)
 
-    if changed and user.enabled:  # a disabled account's row says it stays disabled
+    if changed:  # a disabled account's too: the apply still takes its rights away
         say = log.warn if any(_ENDS in what for what in changed) else log.info
         say(f"runner: {name} changes: {', '.join(changed)}")
+    for note in notes:
+        log.warn(f"runner: {name}: {note}")
     if adopting:
         log.warn(
             f"runner: taking over {name}: its sudo and docker rights will be set to "
@@ -852,7 +888,8 @@ def provision(
 
         def preview() -> Step:
             return _account_preview(
-                user, stored=stored, present=present, changed=changed, groups=groups
+                user, stored=stored, present=present, changed=changed, notes=notes,
+                groups=groups,
             )
 
         report.run("account", preview)
@@ -870,9 +907,17 @@ def provision(
         # 4a) --no-apply: the recipe is saved; nothing is installed, at any level.
         users[name] = user
         reconcile.save(ctx, users)
+        again = ""
+        if present and user.privilege != "none" and widen:
+            # The row alone gives an account that exists no sudo right it lacks.
+            again = (
+                f" {name} exists already: type the sudo flags again on that run "
+                "(--privilege, --sudo-cmd), or the sudo rights it does not have now "
+                "are not given."
+            )
         log.info(
             f"runner: {name} saved, nothing applied or installed. Run devboost runner "
-            "again without --no-apply to set the machine up."
+            f"again without --no-apply to set the machine up.{again}"
         )
         return
 
@@ -890,7 +935,8 @@ def provision(
     def account() -> Step:
         nonlocal groups, made
         step, groups = _account(
-            ctx, user, root=root, docker_ok=with_docker and report.ok("docker")
+            ctx, user, root=root, docker_ok=with_docker and report.ok("docker"),
+            widen=widen,
         )
         made = True
         return step

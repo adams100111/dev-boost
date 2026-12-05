@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 from devboost.accounts.config import AccountsError, ManagedUser, dump_users_toml, users_path
@@ -24,29 +25,136 @@ def _sudo_commands(content: str | None) -> set[str]:
     return {c.strip() for c in content.split("NOPASSWD:", 1)[1].split(",") if c.strip()}
 
 
+#: Said with every change that makes root lock the account and end what it runs: a
+#: right that is removed stays in every process the account already runs.
+ENDS = "this ends its sessions and jobs"
+
+
+@dataclass(frozen=True)
+class DropinChange:
+    """What one apply does to the account's sudoers drop-in.
+
+    ``grant`` is what the drop-in grants afterwards: the commands (``("ALL",)`` for
+    every command), ``()`` for no drop-in, None when the file is left exactly as it is.
+    ``gone`` and ``gained`` are the commands the account loses and gets; ``withheld``
+    the ones stored for it that the machine does not have and this apply does not put
+    back.
+    """
+
+    grant: tuple[str, ...] | None
+    gone: tuple[str, ...]
+    gained: tuple[str, ...]
+    withheld: tuple[str, ...]
+
+
+def dropin_change(user: ManagedUser, dropin: str, *, widen: bool) -> DropinChange:
+    """The change from *dropin* (the text on disk, empty for none) to *user*'s tier.
+
+    With *widen* the stored tier is written, whatever is there. Without it the account
+    never gets more than the drop-in on disk grants: a command that is stored but not
+    there is left out, and a file that grants less than a stored ``nopasswd`` stays as
+    it is. What is written is always built from the stored commands, never from the
+    text on disk. One function for the apply and for what is announced before it.
+    """
+    wanted = {"nopasswd": ("ALL",), "allowlist": user.sudo_commands}.get(user.privilege, ())
+    had = _sudo_commands(dropin)
+    grant: tuple[str, ...] | None = wanted
+    if not widen and "ALL" not in had:
+        if "ALL" in wanted:
+            grant = None if had else ()
+        else:
+            grant = tuple(c for c in wanted if c in had)
+    after = had if grant is None else set(grant)
+    return DropinChange(
+        grant=grant,
+        gone=() if "ALL" in after else tuple(sorted(had - after)),
+        gained=() if "ALL" in had else tuple(sorted(after - had)),
+        withheld=tuple(c for c in wanted if c not in after and "ALL" not in after),
+    )
+
+
+def rights_preview(
+    user: ManagedUser,
+    groups: Collection[str],
+    dropin: str | None,
+    *,
+    admin: str,
+    widen: bool,
+) -> tuple[list[str], list[str]]:
+    """(what applying *user* changes in its sudo rights, what it leaves narrower than
+    stored), for an account that exists. Reads nothing.
+
+    From the machine's state, as the apply decides it (``_apply_privilege``): *groups*
+    are the account's groups now, *dropin* its drop-in's text (None when it could not
+    be read), *admin* the group a ``full`` or ``nopasswd`` account is added to.
+    """
+    changes: list[str] = []
+    notes: list[str] = []
+    tier = user.privilege
+    if tier not in ("full", "nopasswd"):
+        changes += [f"leaves the {g} group; {ENDS}" for g in um.ADMIN_GROUPS if g in groups]
+    elif admin not in groups and widen:
+        changes.append(f"joins the {admin} group")
+    elif admin not in groups:
+        notes.append(
+            f"privilege {tier} is stored for it, but it is not in the {admin} group: "
+            f"left out (pass --privilege {tier} to put it back)"
+        )
+    if dropin is None:
+        notes.append("sudo rules could not be read without root")
+        return changes, notes
+    change = dropin_change(user, dropin, widen=widen)
+    without = "sudo without a password for"
+    if change.gone:
+        changes.append(f"sudo rules change: loses {without} {', '.join(change.gone)}; {ENDS}")
+    if change.gained:
+        changes.append(f"sudo rules change: gains {without} {', '.join(change.gained)}")
+    if dropin.strip() and not _sudo_commands(dropin) and change.grant is not None:
+        changes.append(
+            "sudo rules change: its drop-in, which grants nothing dev-boost can read, is "
+            + ("replaced" if change.grant else "removed")
+        )
+    if "ALL" in change.withheld:
+        state = "grants less" if _sudo_commands(dropin) else "is gone"
+        notes.append(
+            f"privilege {tier} is stored for it, but its sudoers drop-in {state}: left as "
+            f"it is (pass --privilege {tier} to put it back)"
+        )
+    elif change.withheld:
+        flags = " ".join(f"--sudo-cmd {c}" for c in user.sudo_commands)
+        notes.append(
+            f"{without} {', '.join(change.withheld)} is stored for it, but not in its "
+            f"sudoers drop-in: left out (pass {flags} to put it back)"
+        )
+    return changes, notes
+
+
 def _apply_privilege(
-    ctx: Ctx, user: ManagedUser, uid: int, hold: Callable[[], None]
+    ctx: Ctx, user: ManagedUser, uid: int, hold: Callable[[], None], widen: bool = True
 ) -> list[str]:
     """Set the account's sudo tier; return the rights it had and lost (for the caller
     to act on: they are still held by whatever the account is running). *hold* is
-    called before the first of them goes."""
+    called before the first of them goes. Without *widen* nothing is given that the
+    account does not have now: no admin group is added, and the drop-in only ever gets
+    narrower (``dropin_change``)."""
     lost: list[str] = []
     if user.privilege in ("full", "nopasswd"):
-        um.add_admin_group(ctx, user.name)
+        if widen:  # else: in it already, or taken out by its owner and left out
+            um.add_admin_group(ctx, user.name)
     else:
         groups = um.remove_admin_group(ctx, user.name, hold=hold)
         lost += [f"the {group} group" for group in groups]
-    content = um.sudoers_content(f"#{uid}", user.privilege, user.sudo_commands)
-    had, has = _sudo_commands(um.read_sudoers(ctx, user.name)), _sudo_commands(content)
-    gone = set() if "ALL" in has else had - has
-    if gone:
+    change = dropin_change(user, um.read_sudoers(ctx, user.name), widen=widen)
+    if change.gone:
         hold()
-    if content is None:
-        um.remove_sudoers(ctx, user.name)
-    else:
+    if change.grant:
+        content = um.sudoers_content(f"#{uid}", user.privilege, change.grant)
+        assert content is not None  # a grant is only ever for nopasswd or allowlist
         um.write_sudoers(ctx, user.name, content)
-    if gone:
-        lost.append("sudo without a password for " + ", ".join(sorted(gone)))
+    elif change.grant is not None:
+        um.remove_sudoers(ctx, user.name)
+    if change.gone:
+        lost.append("sudo without a password for " + ", ".join(change.gone))
     return lost
 
 
@@ -89,6 +197,7 @@ def _tighten(
     drop_groups: tuple[str, ...],
     check_sudo: bool,
     hold: Callable[[], None] = lambda: None,
+    widen: bool = True,
 ) -> list[str]:
     """Take from an account that exists what it must not have; return what it lost.
 
@@ -97,7 +206,7 @@ def _tighten(
     and either something was removed or the caller asks (*check_sudo*), sudo itself is
     asked what the account may still run, before anything that can fail.
     """
-    lost = _apply_privilege(ctx, user, uid, hold)
+    lost = _apply_privilege(ctx, user, uid, hold, widen)
     dropped = um.remove_from_groups(ctx, user.name, drop_groups, hold=hold)
     lost += [f"the {group} group" for group in dropped]
     if user.privilege == "none" and (lost or check_sudo):
@@ -168,6 +277,7 @@ def apply_user(
     bootstrap: Bootstrap | None = None,
     drop_groups: tuple[str, ...] = (),
     check_sudo: bool = False,
+    widen: bool = True,
 ) -> None:
     """Converge *user*. Root's part first, then what runs as the account.
 
@@ -188,10 +298,13 @@ def apply_user(
     way, and its processes are ended whatever the tightening did (``disable_user``).
     *check_sudo* has the account's remaining sudo rights checked and reported even when
     nothing was removed (a create, an adoption, every `runner` run).
+    Without *widen* (a `runner` run on an account that exists, with no sudo flag typed)
+    the account's sudo rights are only ever narrowed: what is stored for it but not on
+    the machine is not put back (``dropin_change``).
     """
     if not user.enabled:
         def tighten(uid: int) -> None:
-            _tighten(ctx, user, uid, drop_groups, check_sudo)
+            _tighten(ctx, user, uid, drop_groups, check_sudo, widen=widen)
             um.set_slice(ctx, uid, ram=user.ram, cpu=user.cpu, tasks=user.tasks)
 
         disable_user(ctx, user, tighten=tighten)
@@ -228,7 +341,7 @@ def apply_user(
         hold()
     tightened = False
     try:
-        lost = _tighten(ctx, user, uid, drop_groups, check_sudo, hold)
+        lost = _tighten(ctx, user, uid, drop_groups, check_sudo, hold, widen)
         um.set_slice(ctx, uid, ram=user.ram, cpu=user.cpu, tasks=user.tasks)
         tightened = True
     finally:

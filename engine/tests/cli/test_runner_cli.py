@@ -243,7 +243,7 @@ def test_adopt_takes_over_an_existing_account(spies: Spies) -> None:
     ) in result.output
     # The removal itself (groups, sudo, ending its processes, the report of sudo rights
     # from elsewhere) is apply_user's: it is told what to drop and that this is a take-over.
-    assert spies.apply_kw == [{"drop_groups": ("docker",), "check_sudo": True}]
+    assert spies.apply_kw == [{"drop_groups": ("docker",), "check_sudo": True, "widen": False}]
 
 
 def test_adopt_refuses_a_system_account(spies: Spies) -> None:
@@ -396,7 +396,8 @@ def test_root_daemon_adds_group_and_warns(spies: Spies) -> None:
     assert (
         "runner: runner is in the docker group. That is root on this machine in practice."
     ) in result.output
-    assert spies.apply_kw == [{"drop_groups": (), "check_sudo": True}]  # docker is kept
+    # docker is kept; a new account gets the whole recipe
+    assert spies.apply_kw == [{"drop_groups": (), "check_sudo": True, "widen": True}]
 
 
 def test_root_daemon_group_add_failure_exits_1(spies: Spies) -> None:
@@ -430,7 +431,7 @@ def test_none_has_apply_drop_the_docker_group(spies: Spies) -> None:
     assert "docker" not in spies.steps()  # the Docker step is skipped, not run
     assert "  docker: skipped (--containers none)" in result.output
     assert spies.bfq_paths == [["/home"]]  # and Docker's data is not the account's to fill
-    assert spies.apply_kw == [{"drop_groups": ("docker",), "check_sudo": True}]
+    assert spies.apply_kw == [{"drop_groups": ("docker",), "check_sudo": True, "widen": False}]
     # Nothing is announced here for a step that may not happen: apply_user reports
     # what it really removed.
     assert "removed from it" not in result.output
@@ -1001,11 +1002,11 @@ def test_a_second_run_with_everything_ready_issues_no_changing_command(spies: Sp
     spies.ex.calls.clear()
     result = cli.invoke(app, ["runner"])
     assert result.exit_code == 0, result.output
-    # The group reads (before anything, and after the apply) and the stale-sudoers
-    # prune; the account's own convergence is
+    # The reads before anything (its groups, its sudoers drop-in), the stale-sudoers
+    # prune, and the group read after the apply; the account's own convergence is
     # apply_user's (faked here, and pinned by its own tests).
     assert [c[:2] if c[0] == "sudo" else c[:1] for c in spies.ex.calls] == [
-        ["id"], ["sudo", "find"], ["id"]
+        ["id"], ["sudo", "cat"], ["sudo", "find"], ["id"]
     ]
     assert "still needed" not in result.output
 
@@ -1427,7 +1428,9 @@ def test_a_flagless_rerun_of_an_account_without_docker_gives_it_none(spies: Spie
         assert "runner containers: none (stored with the account)" in result.output
     assert spies.bfq_paths == [["/home"]] * 3
     # What it should not have is still taken away, as on the first run.
-    assert spies.apply_kw[-1] == {"drop_groups": ("docker",), "check_sudo": True}
+    assert spies.apply_kw[-1] == {
+        "drop_groups": ("docker",), "check_sudo": True, "widen": False,
+    }
     result = cli.invoke(app, ["runner", "--dry-run"])
     assert "  containers: none (stored with the account)" in result.output
     assert "docker" not in spies.steps() and "docker group" not in result.output
@@ -1440,7 +1443,7 @@ def test_a_flagless_rerun_of_a_root_daemon_account_keeps_it(spies: Spies) -> Non
     assert result.exit_code == 0, result.output
     assert "docker" in spies.steps() and not [c for c in spies.ex.calls if "usermod" in c]
     assert spies.stored().containers == "root-daemon"
-    assert spies.apply_kw == [{"drop_groups": (), "check_sudo": True}]
+    assert spies.apply_kw == [{"drop_groups": (), "check_sudo": True, "widen": False}]
     assert "runner containers: root-daemon (stored with the account)" in result.output
 
 
@@ -1480,7 +1483,9 @@ def test_only_a_typed_root_daemon_gives_docker_to_an_account_without_it(
     result = cli.invoke(app, ["runner", "--containers", "none"])
     assert result.exit_code == 0, result.output
     assert spies.stored().containers == "none"
-    assert spies.apply_kw[-1] == {"drop_groups": ("docker",), "check_sudo": True}
+    assert spies.apply_kw[-1] == {
+        "drop_groups": ("docker",), "check_sudo": True, "widen": False,
+    }
 
 
 def test_a_pending_docker_group_add_is_finished_by_a_flagless_rerun(spies: Spies) -> None:
@@ -1685,10 +1690,12 @@ def test_the_dry_run_says_what_would_change_for_an_existing_account(spies: Spies
     spies.ex.scripts["id"] = Result(0, stdout="alice\n")
     result = cli.invoke(app, ["runner", "--dry-run", "--name", "alice", "--adopt"])
     assert _table(result.output)["account"] == (
-        "would install (take over the existing account alice)"
+        "would install (take over the existing account alice: ssh keys: its "
+        "authorized_keys is replaced (0 keys))"
     )
     assert spies.save == [] and spies.apply == []
-    assert all(c[0] == "id" for c in spies.ex.calls)  # reads only
+    reads = (["id"], ["sudo", "cat"])  # its groups, its sudoers drop-in
+    assert all(c[:1] in reads or c[:2] in reads for c in spies.ex.calls)
 
 
 def test_a_run_that_applies_stands_in_a_directory_only_root_can_write(spies: Spies) -> None:
@@ -1726,13 +1733,17 @@ def test_the_dry_run_says_when_a_flagless_run_takes_the_docker_group_away(
 def test_the_dry_run_says_a_replaced_key_list_and_changed_sudo_commands(spies: Spies) -> None:
     _seed(spies, _runner(privilege="allowlist", sudo_commands=("/usr/bin/a", "/usr/bin/b")))
     spies.ex.scripts["id"] = Result(0, stdout="runner docker\n")
+    spies.ex.scripts["cat"] = Result(  # the drop-in the first run wrote
+        0, stdout="#1005 ALL=(ALL) NOPASSWD: /usr/bin/a, /usr/bin/b\n"
+    )
     result = cli.invoke(
         app, ["runner", "--dry-run", "--ssh-key", KEY2, "--sudo-cmd", "/usr/bin/a"]
     )
     assert result.exit_code == 0, result.output
     assert _table(result.output)["account"] == (
         "would install (change runner: ssh keys: the list is replaced (1 -> 1), "
-        f"sudo commands /usr/bin/a, /usr/bin/b -> /usr/bin/a; {ENDS})"
+        "sudo rules change: loses sudo without a password for /usr/bin/b; "
+        f"{ENDS})"
     )
     # A command that is only added ends nothing; the same key typed again changes nothing.
     result = cli.invoke(
@@ -1740,8 +1751,8 @@ def test_the_dry_run_says_a_replaced_key_list_and_changed_sudo_commands(spies: S
               "--sudo-cmd", "/usr/bin/b", "--sudo-cmd", "/usr/bin/c"],
     )
     assert _table(result.output)["account"] == (
-        "would install (change runner: sudo commands /usr/bin/a, /usr/bin/b -> "
-        "/usr/bin/a, /usr/bin/b, /usr/bin/c)"
+        "would install (change runner: sudo rules change: gains sudo without a "
+        "password for /usr/bin/c)"
     )
 
 
@@ -1763,8 +1774,9 @@ def test_the_dry_run_of_a_take_over_says_what_the_account_loses(spies: Spies) ->
         app, ["runner", "--dry-run", "--name", "alice", "--adopt", "--containers", "none"]
     )
     assert _table(result.output)["account"] == (
-        "would install (take over the existing account alice: leaves the sudo group; "
-        f"{ENDS}, leaves the docker group; {ENDS})"
+        "would install (take over the existing account alice: ssh keys: its "
+        f"authorized_keys is replaced (0 keys), leaves the sudo group; {ENDS}, leaves "
+        f"the docker group; {ENDS})"
     )
 
 
@@ -1842,3 +1854,138 @@ def test_a_machine_without_a_docker_group_says_so_and_adds_nobody(spies: Spies) 
     assert "this machine has no docker group" in row and "cannot use Docker" in row
     assert "Run this command again" not in row
     assert not [c for c in spies.ex.calls if "usermod" in c or "groupadd" in c]
+
+
+# --- the account preview is read from the machine, not from the stored row -----------------
+
+DROPIN = ["sudo", "cat", "/etc/sudoers.d/devboost-runner"]
+
+
+def _dropin(spies: Spies, text: str) -> None:
+    spies.ex.scripts["cat"] = Result(0, stdout=text)
+
+
+def test_sudo_rules_on_the_machine_that_the_stored_row_does_not_have_are_announced(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Saved with --no-apply, edited by hand, or left by an interrupted run: the row
+    says `none` before and after, the drop-in on disk still grants sudo. The real run
+    removes it, locks the account and ends its jobs; the dry run must say so."""
+    _seed(spies, _runner())
+    spies.ex.scripts["id"] = Result(0, stdout="runner docker\n")
+    _dropin(spies, "#1005 ALL=(ALL) NOPASSWD: ALL\n")
+    result = cli.invoke(app, ["runner", "--dry-run"])
+    assert result.exit_code == 0, result.output
+    line = f"sudo rules change: loses sudo without a password for ALL; {ENDS}"
+    assert _table(result.output)["account"] == f"would install (change runner: {line})"
+    assert DROPIN in spies.ex.calls and spies.save == [] and spies.apply == []
+    from devboost.core import log
+
+    monkeypatch.setattr(log, "warn", spies.order.append)
+    assert cli.invoke(app, ["runner"]).exit_code == 0
+    said = f"runner: runner changes: {line}"
+    assert spies.order.index(said) < spies.order.index("apply")
+
+
+def test_a_flagless_run_does_not_put_back_an_admin_group_the_owner_removed(
+    spies: Spies,
+) -> None:
+    """Stored `full`, taken out of wheel by hand: a run without --privilege keeps the
+    narrower state and names the flag; only the typed flag widens."""
+    _seed(spies, _runner(privilege="full"))
+    spies.ex.scripts["id"] = Result(0, stdout="runner docker\n")
+    note = (
+        "privilege full is stored for it, but it is not in the wheel group: left out "
+        "(pass --privilege full to put it back)"
+    )
+    result = cli.invoke(app, ["runner", "--dry-run"])
+    assert _table(result.output)["account"] == f"ready (runner, nothing to change; {note})"
+    result = cli.invoke(app, ["runner"])
+    assert result.exit_code == 0 and note in result.output
+    assert spies.apply_kw[-1]["widen"] is False
+    result = cli.invoke(app, ["runner", "--dry-run", "--privilege", "full"])
+    assert _table(result.output)["account"] == (
+        "would install (change runner: joins the wheel group)"
+    )
+    assert cli.invoke(app, ["runner", "--privilege", "full"]).exit_code == 0
+    assert spies.apply_kw[-1]["widen"] is True
+
+
+def test_a_flagless_run_does_not_write_back_a_drop_in_the_owner_deleted(spies: Spies) -> None:
+    _seed(spies, _runner(privilege="allowlist", sudo_commands=("/usr/bin/a", "/usr/bin/b")))
+    spies.ex.scripts["id"] = Result(0, stdout="runner docker\n")
+    _dropin(spies, "#1005 ALL=(ALL) NOPASSWD: /usr/bin/a\n")
+    result = cli.invoke(app, ["runner", "--dry-run"])
+    assert _table(result.output)["account"] == (
+        "ready (runner, nothing to change; sudo without a password for /usr/bin/b is "
+        "stored for it, but not in its sudoers drop-in: left out (pass --sudo-cmd "
+        "/usr/bin/a --sudo-cmd /usr/bin/b to put it back))"
+    )
+    _seed(spies, _runner(privilege="nopasswd"))
+    spies.ex.scripts["id"] = Result(0, stdout="runner docker wheel\n")
+    _dropin(spies, "")
+    result = cli.invoke(app, ["runner", "--dry-run"])
+    assert _table(result.output)["account"] == (
+        "ready (runner, nothing to change; privilege nopasswd is stored for it, but its "
+        "sudoers drop-in is gone: left as it is (pass --privilege nopasswd to put it back))"
+    )
+    result = cli.invoke(app, ["runner", "--dry-run", "--privilege", "nopasswd"])
+    assert _table(result.output)["account"] == (
+        "would install (change runner: sudo rules change: gains sudo without a password "
+        "for ALL)"
+    )
+
+
+def test_a_dry_run_without_root_says_the_sudo_rules_were_not_read(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed(spies, _runner())
+    spies.ex.scripts["id"] = Result(0, stdout="runner docker\n")
+    monkeypatch.setattr("os.geteuid", lambda: 1000)
+    result = cli.invoke(app, ["runner", "--dry-run"])
+    assert result.exit_code == 0, result.output
+    assert _table(result.output)["account"] == (
+        "ready (runner; sudo rules could not be read without root)"
+    )
+    assert not [c for c in spies.ex.calls if c[0] == "sudo"]  # never asks for a password
+
+
+def test_the_dry_run_of_a_take_over_says_the_key_list_is_replaced(spies: Spies) -> None:
+    spies.existing.add("alice")
+    spies.ex.scripts["id"] = Result(0, stdout="alice\n")
+    result = cli.invoke(
+        app, ["runner", "--dry-run", "--name", "alice", "--adopt", "--ssh-key", KEY]
+    )
+    assert _table(result.output)["account"] == (
+        "would install (take over the existing account alice: ssh keys: its "
+        "authorized_keys is replaced (1 key))"
+    )
+
+
+def test_what_a_disabled_account_loses_is_announced_too(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """apply_user tightens a disabled account as well: the groups go."""
+    _seed(spies, replace(_runner(containers="none"), enabled=False))
+    spies.ex.scripts["id"] = Result(0, stdout="runner docker wheel\n")
+    lost = f"leaves the wheel group; {ENDS}, leaves the docker group; {ENDS}"
+    result = cli.invoke(app, ["runner", "--dry-run"])
+    assert _table(result.output)["account"] == (
+        f"still needed: runner is disabled and stays disabled; {lost}"
+    )
+    from devboost.core import log
+
+    monkeypatch.setattr(log, "warn", spies.order.append)
+    assert cli.invoke(app, ["runner"]).exit_code == 0
+    said = f"runner: runner changes: {lost}"
+    assert spies.order.index(said) < spies.order.index("apply")
+
+
+def test_no_apply_says_that_sudo_flags_must_be_typed_again_for_an_account_that_exists(
+    spies: Spies,
+) -> None:
+    _seed(spies, _runner())
+    result = cli.invoke(app, ["runner", "--no-apply", "--privilege", "full"])
+    assert result.exit_code == 0 and spies.stored().privilege == "full"
+    assert "type the sudo flags again on that run" in result.output
+    assert "type the sudo flags" not in cli.invoke(app, ["runner", "--no-apply"]).output
