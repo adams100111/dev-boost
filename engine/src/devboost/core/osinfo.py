@@ -43,6 +43,9 @@ class OsInfo:
     #: os-release UBUNTU_CODENAME: the Ubuntu release an Ubuntu derivative is built on
     #: (Linux Mint, Pop!_OS), which is the suite of a third-party Ubuntu repo. Empty elsewhere.
     ubuntu_codename: str = ""
+    #: os-release DEBIAN_CODENAME: the Debian release a Debian derivative is built on
+    #: (Linux Mint Debian Edition), the suite of a third-party Debian repo. Empty elsewhere.
+    debian_codename: str = ""
 
 
 def family_of(distro: str, id_like: Sequence[str] = ()) -> str:
@@ -114,6 +117,7 @@ def detect(
     version_id = ""
     codename = ""
     ubuntu_codename = ""
+    debian_codename = ""
     id_like: tuple[str, ...] = ()
     if sysname == "Darwin":
         distro = "macos"
@@ -134,6 +138,8 @@ def detect(
                         codename = val
                     elif key == "UBUNTU_CODENAME":
                         ubuntu_codename = val
+                    elif key == "DEBIAN_CODENAME":
+                        debian_codename = val
                     elif key == "ID_LIKE":
                         # Space-separated, most-similar-first (os-release spec).
                         id_like = tuple(val.split())
@@ -148,6 +154,7 @@ def detect(
         codename=codename,
         id_like=id_like,
         ubuntu_codename=ubuntu_codename,
+        debian_codename=debian_codename,
     )
 
 

@@ -194,7 +194,8 @@ def ensure(
     if keygen is None:
         try:
             pkg.refresh_index_once(host)
-            pkg.install(host, _OPENSSH)
+            with pkg.keeping_services():
+                pkg.install(host, _OPENSSH)
         except (InstallError, UnsupportedOS):
             pass  # said below, with the command
         keygen = _find_keygen(search)

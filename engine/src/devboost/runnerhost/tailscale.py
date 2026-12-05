@@ -38,7 +38,8 @@ UNIT_DIRS: tuple[str, ...] = (
     "/usr/lib/systemd/system", "/lib/systemd/system",
 )
 UNITS: tuple[str, ...] = ("tailscaled.service", "snap.tailscale.tailscaled.service")
-#: What a Tailscale leaves on a machine: its state, its socket, its interface.
+#: What a Tailscale leaves on a machine: its state directory (first: alone, it is what
+#: an uninstall leaves behind), its socket, its interface.
 STATE_PATHS: tuple[str, ...] = (
     "/var/lib/tailscale", "/run/tailscale/tailscaled.sock", "/sys/class/net/tailscale0",
 )
@@ -47,6 +48,9 @@ _UP = "sudo tailscale up --ssh"
 #: up.go: "maximum amount of time to wait for tailscaled to enter a Running state;
 #: default (0s) blocks forever".
 _UP_TIMEOUT = "--timeout=15m"
+#: With a key nobody has to act here, so Running comes at once or, on a tailnet that
+#: approves new machines by hand, not before an admin does.
+_KEY_TIMEOUT = "2m"
 _ASK = "tailscale status"
 #: ipn.State, as `tailscale status --json` prints it in BackendState (ipnstate.Status).
 _STATES = frozenset({"NoState", "NeedsLogin", "NeedsMachineAuth", "Stopped", "Starting", "Running"})
@@ -99,8 +103,13 @@ def _cli(ctx: Ctx) -> str:
 def _trace(ctx: Ctx) -> str:
     """Where a Tailscale without its CLI shows on this machine, or ""."""
     units = tuple(str(Path(d, unit)) for d in UNIT_DIRS for unit in UNITS)
-    found = next((p for p in (*DAEMON_BINS, *units, *STATE_PATHS) if Path(p).exists()), "")
-    return found or ("`tailscaled` on PATH" if ctx.ex.which("tailscaled") else "")
+    state_dir, *live = STATE_PATHS
+    found = next((p for p in (*DAEMON_BINS, *units, *live) if Path(p).exists()), "")
+    if found:
+        return found
+    if ctx.ex.which("tailscaled"):
+        return "`tailscaled` on PATH"
+    return state_dir if Path(state_dir).exists() else ""
 
 
 def _json(ctx: Ctx, argv: list[str]) -> dict[str, object]:
@@ -160,6 +169,13 @@ def ensure(ctx: Ctx) -> Step:
     ctx = _scoped(ctx)
     cli = _cli(ctx)
     trace = "" if cli else _trace(ctx)
+    if trace == STATE_PATHS[0]:  # nothing but the state directory
+        return Step(
+            "tailscale", "needed",
+            f"{trace} found, with no Tailscale command, daemon, unit or socket: this looks "
+            "like the leftovers of an earlier install. Nothing was installed over it. "
+            f"Moving {trace} away lets this command install a fresh Tailscale",
+        )
     if trace:
         return Step(
             "tailscale", "needed",
@@ -171,6 +187,12 @@ def ensure(ctx: Ctx) -> Step:
         if state == "Running":
             return Step("tailscale", "ready", _ssh_detail(ctx, cli))
         return _not_running("installed but", state)
+    if os.geteuid() != 0:  # never through a nested sudo
+        return Step(
+            "tailscale", "needed",
+            "Tailscale is not installed, and installing it must run as root (this command "
+            "was started without root)",
+        )
     if ctx.dry_run:
         return Step("tailscale", "would-install", "Tailscale, then the sign-in")
     # As root the script calls apt-get itself (install.sh: `SUDO=""` when `id -u` is 0),
@@ -179,9 +201,26 @@ def ensure(ctx: Ctx) -> Step:
     cli = _cli(ctx) or "tailscale"
     key = server.secret(ctx, "TAILSCALE_AUTHKEY")
     if key:
-        res = server.up_with_key(ctx, key)
-        if not res.ok:
-            raise InstallError("tailscale", "tailscale up --ssh --auth-key=file:…", res.code)
+        # Ctrl-C ends this step, not the whole run.
+        try:
+            code = server.up_with_key(ctx, key, timeout=_KEY_TIMEOUT).code
+        except KeyboardInterrupt:
+            code = None
+        if code != 0:
+            state = _state(ctx, cli)
+            if state == "NeedsMachineAuth":
+                return _not_running("installed;", state)
+            if state == "Starting":
+                return Step(
+                    "tailscale", "needed",
+                    f"installed; signed in with the key but not connected after "
+                    f"{_KEY_TIMEOUT} (state Starting). If this tailnet approves new "
+                    "machines by hand, approve this one in its admin console",
+                    _ASK,
+                )
+            if code is None:
+                return Step("tailscale", "needed", "installed; the sign-in was interrupted", _UP)
+            raise InstallError("tailscale", "tailscale up --ssh --auth-key=file:…", code)
     elif _terminal():
         # On the owner's terminal, so the sign-in link is seen. It waits for the sign-in,
         # for 15 minutes at most; Ctrl-C ends this step, not the whole run.

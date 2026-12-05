@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import errno
+import json
 import os
 import socket
 from collections.abc import Mapping, Sequence
@@ -11,7 +13,7 @@ import pytest
 
 from devboost.core.errors import InstallError, UnsupportedOS
 from devboost.core.osinfo import OsInfo
-from devboost.exec.executor import Result
+from devboost.exec.executor import FakeExecutor, Result
 from devboost.media.catalog import nix_installer_pin
 from devboost.model import Ctx
 from devboost.runnerhost import Step, nix
@@ -23,6 +25,36 @@ TMP = "/tmp/tmp.devboost"
 BINARY = f"{TMP}/nix-installer"
 INSTALL = ["env", "DETSYS_IDS_TELEMETRY=disabled", BINARY, "install", "linux", "--no-confirm"]
 ENABLE = "sudo systemctl enable --now"
+UNIT = "[Unit]\n"
+
+
+def _receipt(init: str = "Systemd", last: str = "Completed") -> str:
+    """The installer's receipt (v3.24.5 `InstallPlan`): its planner's settings and one
+    `state` per action. *last* is the state of the action that places the units."""
+    return json.dumps({
+        "version": "3.24.5",
+        "actions": [
+            {"action": {"action_name": "provision_nix"}, "state": "Completed"},
+            {"action": {"action_name": "provision_selinux"}, "state": "Skipped"},
+            {"action": {"action_name": "configure_init_service"}, "state": last},
+        ],
+        "planner": {
+            "planner": "linux",
+            "settings": {"modify_profile": True},
+            "init": {"init": init, "start_daemon": True},
+        },
+    })
+
+
+@dataclass
+class Unscoped(FakeExecutor):
+    """The executor `ensure` is handed. It must run nothing itself: root's commands go
+    to the system-scoped one it hands out."""
+
+    scoped: FakeExecutor = field(default_factory=FakeExecutor)
+
+    def system_scoped(self) -> FakeExecutor:
+        return self.scoped
 
 
 def _bind(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -38,12 +70,14 @@ def _bind(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 @dataclass
 class Machine(Scripted):
     """A machine with no Nix. ``installs`` says whether the installer leaves a daemon;
-    ``leaves`` are the files under /nix a failed installer leaves behind."""
+    ``leaves`` are the files (path under the filesystem root -> text) an installer run
+    leaves behind; ``interrupted`` is Ctrl-C while the installer runs."""
 
     root: Path = Path("unset")
     monkeypatch: pytest.MonkeyPatch | None = None
     installs: bool = True
-    leaves: tuple[str, ...] = ()
+    leaves: Mapping[str, str] = field(default_factory=dict)
+    interrupted: bool = False
     whiches: list[str] = field(default_factory=list)
     stdins: list[str | None] = field(default_factory=list)
 
@@ -51,9 +85,10 @@ class Machine(Scripted):
         res = super().run(argv, **kw)
         self.stdins.append(kw.get("stdin"))
         if argv[0] == "env":
-            for name in self.leaves:
-                self.root.mkdir(exist_ok=True)
-                (self.root / name).write_text("")
+            for name, text in self.leaves.items():
+                _put(self.root.parent, name, text)
+            if self.interrupted:
+                raise KeyboardInterrupt
             if self.installs and self.monkeypatch is not None:
                 _bind(self.root, self.monkeypatch)
         return res
@@ -66,6 +101,8 @@ class Machine(Scripted):
 def _machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **kw: object) -> Machine:
     for name in [n for n in os.environ if n.startswith("NIX_INSTALLER")]:
         monkeypatch.delenv(name)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)  # the install path is root's
+    monkeypatch.setattr(nix, "RECEIPT_OWNER", os.getuid())  # a test's files are not root's
     answers: Mapping[tuple[str, ...], Result] = {("mktemp", "-d"): Result(0, stdout=TMP + "\n")}
     return Machine(
         answers=dict(answers), root=tmp_path / "nix", monkeypatch=monkeypatch, **kw  # type: ignore[arg-type]
@@ -82,15 +119,21 @@ def _ensure(
         d.mkdir(exist_ok=True)
     if systemd:
         (tmp_path / "run/systemd/system").mkdir(parents=True, exist_ok=True)
-    return nix.ensure(
-        Ctx(os=os_info, ex=ex, dry_run=dry_run),
-        nix_root=tmp_path / "nix", unit_dirs=units, fs_root=tmp_path,
-    )
+    outer = Unscoped(scoped=ex)
+    try:
+        return nix.ensure(
+            Ctx(os=os_info, ex=outer, dry_run=dry_run),
+            nix_root=tmp_path / "nix", unit_dirs=units, fs_root=tmp_path,
+        )
+    finally:
+        assert outer.calls == []  # mktemp and rm included: all on the system-scoped one
 
 
-def _put(tmp_path: Path, rel: str) -> None:
+def _put(tmp_path: Path, rel: str, text: str | None = None) -> None:
+    """A file under the machine's root; a unit file gets a body (an empty one is masked)."""
     (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
-    (tmp_path / rel).write_text("")
+    body = UNIT if rel.endswith((".service", ".socket")) else ""
+    (tmp_path / rel).write_text(body if text is None else text)
 
 
 def test_the_production_paths() -> None:
@@ -336,7 +379,7 @@ def test_an_install_that_did_not_finish_names_its_uninstaller(
 ) -> None:
     ex = _machine(tmp_path, monkeypatch)
     _put(tmp_path, "nix/nix-installer")
-    _put(tmp_path, "nix/receipt.json")
+    _put(tmp_path, "nix/receipt.json", _receipt(last="Progress"))
 
     step = _ensure(ex, tmp_path)
 
@@ -363,7 +406,10 @@ def test_absent_runs_the_pinned_verified_binary_with_the_exact_argv(
 
     assert ex.calls == [
         ["mktemp", "-d"],
-        ["curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "-o", BINARY, url],
+        [
+            "curl", "--connect-timeout", "30", "--max-time", "600",
+            "-fsSL", "--proto", "=https", "--tlsv1.2", "-o", BINARY, url,
+        ],
         ["sha256sum", "-c", "-"],
         ["chmod", "700", BINARY],
         INSTALL,
@@ -443,7 +489,15 @@ def test_without_systemd_as_init_nothing_is_installed(
 def test_installer_that_leaves_no_daemon_socket_fails_naming_the_installer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ex = _machine(tmp_path, monkeypatch, installs=False, leaves=("nix-installer",))
+    """Every step is recorded as done and the units are placed: the install finished, so
+    the first run and the next one both name the enable command, never the uninstaller."""
+    ex = _machine(
+        tmp_path, monkeypatch, installs=False,
+        leaves={
+            "nix/nix-installer": "x", "nix/receipt.json": _receipt(),
+            "etc-systemd/nix-daemon.socket": UNIT,
+        },
+    )
 
     with pytest.raises(InstallError) as caught:
         _ensure(ex, tmp_path)
@@ -451,15 +505,23 @@ def test_installer_that_leaves_no_daemon_socket_fails_naming_the_installer(
     assert caught.value.command == " ".join(INSTALL)
     message = str(caught.value)
     assert "no daemon socket" in message
-    assert f"sudo {tmp_path}/nix/nix-installer uninstall" in message
+    assert f"{ENABLE} nix-daemon.socket" in message
+    assert "uninstall" not in message
     assert ex.calls[-1] == ["rm", "-rf", TMP]
+
+    ex.calls.clear()
+    step = _ensure(ex, tmp_path)
+    assert ex.calls == []
+    assert (step.state, step.fix) == ("needed", f"{ENABLE} nix-daemon.socket")
+    assert step.detail in message
 
 
 def test_installer_that_exits_non_zero_fails_with_the_remedy_and_cleans_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ex = _machine(
-        tmp_path, monkeypatch, installs=False, leaves=("nix-installer", "receipt.json")
+        tmp_path, monkeypatch, installs=False,
+        leaves={"nix/nix-installer": "x", "nix/receipt.json": _receipt(last="Progress")},
     )
     ex.answers[("env",)] = Result(3, stderr="info: planning\nerror: \x1b[31mgroup nixbld exists\n")
 
@@ -478,6 +540,7 @@ def test_installer_that_exits_non_zero_fails_with_the_remedy_and_cleans_up(
     step = _ensure(ex, tmp_path)  # the next run reports it and runs nothing
     assert ex.calls == []
     assert (step.state, step.fix) == ("needed", f"sudo {tmp_path}/nix/nix-installer uninstall")
+    assert step.detail in str(caught.value)
 
 
 def test_installer_that_fails_before_it_leaves_an_uninstaller_names_none(
@@ -516,6 +579,295 @@ def test_second_run_after_an_install_changes_nothing(
 
     assert ex.calls == []
     assert step.state == "ready"
+
+
+# --- re-review: scope, root, receipt, masks, errors ---------------------------------------
+
+
+def test_a_caller_that_is_not_root_downloads_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As a user the installer would re-run itself through sudo from a user-owned dir."""
+    ex = _machine(tmp_path, monkeypatch)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+
+    for dry_run in (False, True):
+        step = _ensure(ex, tmp_path, dry_run=dry_run)
+        assert (step.state, step.fix) == ("needed", "")
+        assert "root" in step.detail
+    assert ex.calls == []
+
+
+def test_a_finished_daemonless_install_is_never_told_to_uninstall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`--init none` (a container, WSL without systemd): a working root-only Nix."""
+    ex = _machine(tmp_path, monkeypatch)
+    _put(tmp_path, "nix/nix-installer")
+    _put(tmp_path, "nix/receipt.json", _receipt(init="None"))
+
+    step = _ensure(ex, tmp_path)
+
+    assert ex.calls == []
+    assert (step.state, step.fix) == ("needed", "")
+    assert "root-only Nix" in step.detail and "without a daemon" in step.detail
+    assert "left as it is" in step.detail
+    assert "uninstall" not in step.detail
+
+
+def test_a_failed_install_that_wrote_its_units_says_uninstall_both_times(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The receipt records the step that places the units as not completed: the units on
+    disk do not turn the next run's answer into an enable command."""
+    uninstall = f"sudo {tmp_path}/nix/nix-installer uninstall"
+    ex = _machine(
+        tmp_path, monkeypatch, installs=False,
+        leaves={
+            "nix/nix-installer": "x", "nix/receipt.json": _receipt(last="Progress"),
+            "etc-systemd/nix-daemon.socket": UNIT, "etc-systemd/nix-daemon.service": UNIT,
+        },
+    )
+    ex.answers[("env",)] = Result(1, stderr="error: systemctl enable failed")
+
+    with pytest.raises(InstallError) as caught:
+        _ensure(ex, tmp_path)
+    ex.calls.clear()
+    step = _ensure(ex, tmp_path)
+
+    assert ex.calls == []
+    assert uninstall in str(caught.value) and ENABLE not in str(caught.value)
+    assert (step.state, step.fix) == ("needed", uninstall)
+    assert step.detail in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "", "not json", "[]", '{"actions": [], "planner": {}}',
+        json.dumps({"actions": [{"state": "Done"}], "planner": {"init": {"init": "None"}}}),
+        json.dumps({"actions": {"state": "Completed"}, "planner": {"init": {"init": "None"}}}),
+        json.dumps({"actions": [], "planner": {"init": {"init": "Systemd"}}}),
+        "[" * 100_000,
+        None,  # a good receipt that is not root's
+        "too-large",
+        "link",
+    ],
+)
+@pytest.mark.parametrize("units", [False, True])
+def test_a_receipt_that_cannot_be_read_never_suggests_uninstalling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str | None, units: bool
+) -> None:
+    ex = _machine(tmp_path, monkeypatch)
+    _put(tmp_path, "nix/nix-installer")
+    _put(tmp_path, "nix/receipt.json", _receipt(last="Progress") if text is None else text)
+    if text is None:
+        monkeypatch.setattr(nix, "RECEIPT_OWNER", os.getuid() + 1)
+    elif text == "too-large":
+        monkeypatch.setattr(nix, "MAX_RECEIPT_BYTES", 16)
+        _put(tmp_path, "nix/receipt.json", _receipt(last="Progress"))
+    elif text == "link":
+        _put(tmp_path, "elsewhere.json", _receipt(last="Progress"))
+        (tmp_path / "nix/receipt.json").unlink()
+        (tmp_path / "nix/receipt.json").symlink_to(tmp_path / "elsewhere.json")
+    if units:
+        _put(tmp_path, "etc-systemd/nix-daemon.socket")
+
+    step = _ensure(ex, tmp_path)
+
+    assert ex.calls == []
+    assert (step.state, step.fix) == ("needed", "")
+    assert "cannot be told" in step.detail
+    assert "uninstall" not in step.detail
+    assert (f"{ENABLE} nix-daemon.socket" in step.detail) is units
+
+
+def test_a_finished_install_whose_units_are_gone_is_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ex = _machine(tmp_path, monkeypatch)
+    _put(tmp_path, "nix/nix-installer")
+    _put(tmp_path, "nix/receipt.json", _receipt())
+
+    step = _ensure(ex, tmp_path)
+
+    assert ex.calls == []
+    assert (step.state, step.fix) == ("needed", "")
+    assert "finished" in step.detail and "uninstall" not in step.detail
+
+
+def test_an_unfinished_install_without_its_uninstaller_names_no_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ex = _machine(tmp_path, monkeypatch)
+    _put(tmp_path, "nix/receipt.json", _receipt(last="Uncompleted"))
+
+    step = _ensure(ex, tmp_path)
+
+    assert (step.state, step.fix) == ("needed", "")
+    assert "did not finish" in step.detail
+
+
+@pytest.mark.parametrize(
+    ("distro", "family"),
+    [("rhel", "fedora"), ("centos", "fedora"), ("rocky", "fedora"), ("almalinux", "fedora")],
+)
+def test_a_fedora_relative_gets_no_fedora_package_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, distro: str, family: str
+) -> None:
+    """`nix-daemon` is a Fedora package; the others' repositories do not carry it."""
+    ex = _machine(tmp_path, monkeypatch)
+    _put(tmp_path, "usr/bin/nix")
+
+    step = _ensure(
+        ex, tmp_path, os_info=OsInfo(distro=distro, family=family, arch="x86_64", headless=True)
+    )
+
+    assert (step.state, step.fix) == ("needed", "")
+    assert f"{tmp_path}/usr/bin/nix comes with no daemon unit" in step.detail
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_a_usr_bin_nix_that_links_into_the_nix_root_is_not_a_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dangling: bool
+) -> None:
+    ex = _machine(tmp_path, monkeypatch)
+    if not dangling:
+        _put(tmp_path, "nix/var/nix/profiles/default/bin/nix")
+    (tmp_path / "usr/bin").mkdir(parents=True)
+    (tmp_path / "usr/bin/nix").symlink_to(tmp_path / "nix/var/nix/profiles/default/bin/nix")
+
+    step = _ensure(ex, tmp_path)
+
+    assert ex.calls == []
+    assert (step.state, step.fix) == ("needed", "")
+    assert "comes with no daemon unit" not in step.detail
+
+
+@pytest.mark.parametrize("masked", ["nix-daemon.socket", "nix-daemon.service"])
+def test_an_empty_unit_file_is_masked_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, masked: str
+) -> None:
+    """systemd.unit(5): an empty unit file masks like a link to /dev/null."""
+    ex = _machine(tmp_path, monkeypatch)
+    _put(tmp_path, "usr-lib-systemd/nix-daemon.socket")
+    _put(tmp_path, "usr-lib-systemd/nix-daemon.service")
+    _put(tmp_path, f"etc-systemd/{masked}", "")
+
+    step = _ensure(ex, tmp_path)
+
+    assert ex.calls == []
+    assert (step.state, step.fix) == ("needed", "")
+    assert f"{masked} is masked" in step.detail and "is empty" in step.detail
+
+
+@pytest.mark.parametrize(
+    "code", [errno.ENOTCONN, errno.ESTALE, errno.EIO, errno.EACCES, errno.ELOOP]
+)
+@pytest.mark.parametrize(
+    "rel", ["nix", "etc/nix", "usr/bin/nix", "etc-systemd/nix-daemon.socket", "nix/receipt.json"]
+)
+def test_a_path_that_cannot_be_examined_counts_as_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, rel: str
+) -> None:
+    """A dead FUSE or network mount at /nix is not "no Nix": only not-found is absent."""
+    ex = _machine(tmp_path, monkeypatch)
+    real = os.lstat
+
+    def lstat(path: Any, *a: Any, **kw: Any) -> os.stat_result:
+        if Path(os.fspath(path)) == tmp_path / rel:
+            raise OSError(code, os.strerror(code))
+        return real(path, *a, **kw)
+
+    def stat(path: Any, *a: Any, **kw: Any) -> os.stat_result:  # pathlib's way in
+        return lstat(path) if kw.get("follow_symlinks") is False else real_stat(path, *a, **kw)
+
+    real_stat = os.stat
+    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(os, "stat", stat)
+
+    step = _ensure(ex, tmp_path)
+
+    assert ex.calls == []
+    assert step.state == "needed"
+    assert "nix-installer uninstall" not in step.detail + step.fix
+
+
+@pytest.mark.parametrize("code", [errno.ENOENT, errno.ENOTDIR])
+def test_only_not_found_counts_as_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    ex = _machine(tmp_path, monkeypatch)
+    real = os.lstat
+
+    def lstat(path: Any, *a: Any, **kw: Any) -> os.stat_result:
+        if Path(os.fspath(path)) == tmp_path / "nix":
+            raise OSError(code, os.strerror(code))
+        return real(path, *a, **kw)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+    assert _ensure(ex, tmp_path, dry_run=True).state == "would-install"
+
+
+def test_a_nix_root_with_no_receipt_may_be_an_interrupted_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ex = _machine(tmp_path, monkeypatch)
+    (tmp_path / "nix/store").mkdir(parents=True)
+
+    step = _ensure(ex, tmp_path)
+
+    assert (step.state, step.fix) == ("needed", "")
+    assert "an install that was interrupted" in step.detail
+
+    other = tmp_path / "other"
+    _put(other, "etc/nix/nix.conf")  # no /nix at all: nothing was interrupted
+    assert "interrupted" not in _ensure(ex, other).detail
+
+
+def test_a_temp_dir_that_cannot_run_programs_is_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ex = _machine(tmp_path, monkeypatch, installs=False)
+    ex.answers[("env",)] = Result(126, stderr=f"env: '{BINARY}': Permission denied")
+
+    with pytest.raises(InstallError) as caught:
+        _ensure(ex, tmp_path)
+
+    assert caught.value.code == 126
+    assert "the temporary directory /tmp does not allow running programs" in str(caught.value)
+    assert ex.calls[-1] == ["rm", "-rf", TMP]
+
+
+@pytest.mark.parametrize(
+    ("tool", "code"),
+    [("curl", 22), ("curl", 28), ("sha256sum", 127), ("chmod", 1)],
+)
+def test_a_step_before_the_installer_that_fails_never_runs_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str, code: int
+) -> None:
+    """A failed or timed-out download, no `sha256sum` on the machine, a failed chmod."""
+    ex = _machine(tmp_path, monkeypatch, installs=False)
+    ex.answers[(tool,)] = Result(code)
+
+    with pytest.raises(InstallError) as caught:
+        _ensure(ex, tmp_path)
+
+    assert caught.value.code == code and caught.value.command.startswith(tool)
+    assert ex.calls[-2][0] == tool and ex.calls[-1] == ["rm", "-rf", TMP]
+    assert not any(call[0] == "env" for call in ex.calls)
+
+
+def test_an_interrupt_while_the_installer_runs_still_removes_the_temp_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ex = _machine(tmp_path, monkeypatch, installs=False, interrupted=True)
+
+    with pytest.raises(KeyboardInterrupt):
+        _ensure(ex, tmp_path)
+
+    assert ex.calls[-2:] == [INSTALL, ["rm", "-rf", TMP]]
 
 
 # --- trusted_problem --------------------------------------------------------------------

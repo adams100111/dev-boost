@@ -6,8 +6,14 @@ added to the docker group here (the runner account's own rights are the caller's
 
 "Already there" is decided by more than a binary: a unit file, a state directory
 (`/var/lib/docker`, `/etc/docker`) or the socket is enough, because any of them means an
-install here could touch something that exists. A containerd without Docker (a
-Kubernetes or nerdctl node) also stops the install: Docker's packages replace it.
+install here could touch something that exists. A containerd or a runc without Docker
+(a Kubernetes or nerdctl node) also stops the install where Docker's own packages would
+replace them (Debian, Ubuntu, Fedora). Arch's docker package depends on the distro's, so
+there only a containerd that is stopped stops it: docker.service would start it.
+On Debian and Ubuntu apt is asked first what the install would do, and an install that
+would upgrade or remove any installed package is not run (``pkg.Apt``). dnf has no
+documented way to refuse that, so on Fedora the containerd and runc checks are the
+protection.
 
 Not detected: a rootless engine that one user runs for themself (`dockerd-rootless.sh`,
 its binaries, unit and socket under that user's home and `/run/user/<uid>`). Seeing it
@@ -18,14 +24,15 @@ system-wide install either: it has its own binaries, data root and socket.
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from pathlib import Path
 
-from devboost.core.errors import InstallError
+from devboost.core.errors import InstallError, UnsupportedOS
 from devboost.exec.executor import system_scoped
 from devboost.exec.primitives import pkg, systemd
 from devboost.model import Ctx
-from devboost.modules.docker import install_linux_engine
+from devboost.modules.docker import engine_unsupported, install_linux_engine
 from devboost.runnerhost import Step
 
 #: Fixed places, because under sudo's secure_path a present tool can be missing from PATH.
@@ -41,6 +48,9 @@ SNAP_UNIT = "snap.docker.dockerd.service"
 STATE_PATHS: tuple[str, ...] = ("/var/lib/docker", "/etc/docker")
 SOCKET = "/run/docker.sock"
 CONTAINERD_BINS: tuple[str, ...] = ("/usr/bin/containerd", "/usr/local/bin/containerd")
+RUNC_BINS: tuple[str, ...] = (
+    "/usr/bin/runc", "/usr/sbin/runc", "/usr/local/sbin/runc", "/usr/local/bin/runc",
+)
 
 _UNIT = "docker.service"
 _SOCKET_UNIT = "docker.socket"
@@ -66,6 +76,13 @@ def _on_path(ctx: Ctx, cmd: str) -> str:
     return f"`{cmd}` on PATH" if ctx.ex.which(cmd) else ""
 
 
+def _socket() -> str:
+    """Docker's socket path when something is there that is not a link. podman-docker
+    links it to Podman's socket (its tmpfiles entry): that is not a Docker engine."""
+    path = Path(SOCKET)
+    return SOCKET if path.exists() and not path.is_symlink() else ""
+
+
 def _found(ctx: Ctx, engine: str, snap: str) -> Step:
     """Docker is on the machine: say whether it runs. Reads only."""
     units = ([_UNIT, _SOCKET_UNIT] if engine else []) + ([SNAP_UNIT] if snap else [])
@@ -73,17 +90,28 @@ def _found(ctx: Ctx, engine: str, snap: str) -> Step:
         if systemd.is_active(ctx, unit):
             on_demand = " (started on first use)" if unit == _SOCKET_UNIT else ""
             return Step("docker", "ready", f"{unit} is active{on_demand}")
-    if Path(SOCKET).is_socket():  # an engine somebody started without systemd
+    if _socket() and Path(SOCKET).is_socket():  # an engine somebody started without systemd
         return Step("docker", "ready", f"{SOCKET} is live")
+    # Nothing of an engine but a state directory: what an uninstall leaves behind.
+    leftovers = engine in STATE_PATHS and not _socket()
     if engine and _unit_file(_UNIT):
         return Step(
             "docker", "needed", "Docker is installed but not running; left as it is",
             f"sudo systemctl enable --now {_UNIT}",
         )
-    if snap and not engine:
+    if snap and (not engine or leftovers):
         return Step(
             "docker", "needed", "Docker is installed but not running; left as it is",
             "sudo snap start --enable docker",
+        )
+    if leftovers:
+        left = [p for p in STATE_PATHS if Path(p).exists()]
+        return Step(
+            "docker", "needed",
+            f"{' and '.join(left)} found, with no Docker engine, unit or socket: this looks "
+            "like the leftovers of an earlier install. Nothing was installed over "
+            f"{'them' if len(left) > 1 else 'it'}. This command installs a fresh Docker "
+            f"once you {' and '.join(f'move {p} away' for p in left)}",
         )
     return Step(
         "docker", "needed",
@@ -91,45 +119,97 @@ def _found(ctx: Ctx, engine: str, snap: str) -> Step:
     )
 
 
+def _is_shim(ctx: Ctx) -> bool:
+    try:
+        return pkg.installed(ctx, _SHIM)
+    except UnsupportedOS:  # no package manager known here: nothing to ask
+        return False
+
+
 def ensure(ctx: Ctx) -> Step:
-    # Lookups on the system PATH only: never a `docker` in a home's ~/.local/bin.
-    look = replace(ctx, ex=system_scoped(ctx.ex))
+    step = _ensure(ctx)
+    if pkg.needrestart_auto_restart_left():
+        # Not removed (not this command's call), but the owner should know.
+        note = (
+            "An earlier devboost install left apt set to restart services automatically: "
+            f"{pkg._NEEDRESTART_CONF}"
+        )
+        step = replace(step, detail=f"{step.detail}. {note}")
+    return step
+
+
+def _ensure(ctx: Ctx) -> Step:
+    # The system PATH only, for the lookups and the install alike: never a `docker` or a
+    # package helper in a home's ~/.local/bin.
+    ctx = replace(ctx, ex=system_scoped(ctx.ex))
     engine = (
-        _first(ENGINE_BINS) or _on_path(look, "dockerd") or _unit_file(_UNIT)
-        or _first((SOCKET, *STATE_PATHS))
+        _first(ENGINE_BINS) or _on_path(ctx, "dockerd") or _unit_file(_UNIT)
+        or _first(STATE_PATHS)
     )
     snap = _first(SNAP_DIRS) or _unit_file(SNAP_UNIT)
     if engine or snap:
-        return _found(look, engine, snap)
-    containerd = (
-        _first(CONTAINERD_BINS) or _on_path(look, "containerd") or _unit_file(_CONTAINERD_UNIT)
-    )
-    if containerd:
-        # Docker's repo: containerd.io Conflicts/Replaces containerd and runc.
+        return _found(ctx, engine, snap)
+    client = _first(CLI_BINS) or _on_path(ctx, "docker")
+    if client and _is_shim(ctx):  # before the socket: the shim's own is a link to Podman's
         return Step(
             "docker", "needed",
-            f"this machine runs containerd without Docker ({containerd}). Installing Docker "
-            "would replace or upgrade that containerd, so nothing was installed",
+            f"`docker` on this machine is Podman's shim (the {_SHIM} package), not a "
+            "Docker engine. Installing Docker removes that shim, so nothing was "
+            "installed. Remove it yourself, then run this command again",
+            _REMOVE_SHIM.get(ctx.os.family, ""),
         )
-    client = _first(CLI_BINS) or _on_path(look, "docker")
-    if client:
-        if pkg.installed(look, _SHIM):
+    if _socket():
+        return _found(ctx, SOCKET, "")
+    containerd = (
+        _first(CONTAINERD_BINS) or _on_path(ctx, "containerd") or _unit_file(_CONTAINERD_UNIT)
+    )
+    if ctx.os.family == "arch":
+        # Arch's docker depends on the distro's containerd and runc: nothing of theirs is
+        # replaced. Its unit has `Wants=containerd.service`, so starting Docker starts a
+        # containerd that is stopped.
+        if containerd and not systemd.is_active(ctx, _CONTAINERD_UNIT):
             return Step(
                 "docker", "needed",
-                f"`docker` on this machine is Podman's shim (the {_SHIM} package), not a "
-                "Docker engine. Installing Docker removes that shim, so nothing was "
-                "installed. Remove it yourself, then run this command again",
-                _REMOVE_SHIM.get(ctx.os.family, ""),
+                f"this machine has a containerd that is not running ({containerd}). "
+                "Starting Docker would start it, so nothing was installed",
             )
+    else:
+        if containerd:
+            # Docker's repo: containerd.io Conflicts/Replaces containerd and runc.
+            return Step(
+                "docker", "needed",
+                f"this machine runs containerd without Docker ({containerd}). Installing "
+                "Docker would replace or upgrade that containerd, so nothing was installed",
+            )
+        runc = _first(RUNC_BINS)
+        if runc:
+            return Step(
+                "docker", "needed",
+                f"this machine has runc without Docker ({runc}). Installing Docker would "
+                "replace this machine's runc, so nothing was installed",
+            )
+    if client:
         return Step(
             "docker", "needed",
             f"a Docker client without an engine was found ({client}). The engine was not "
             "installed, because that would upgrade the existing client",
         )
+    unsupported = engine_unsupported(ctx.os)
+    if unsupported:  # what the install itself would say, also on a dry run
+        return Step("docker", "needed", f"Docker is not installed, and there is {unsupported}")
+    if os.geteuid() != 0:  # never through a nested sudo
+        return Step(
+            "docker", "needed",
+            "Docker is not installed, and installing it must run as root (this command "
+            "was started without root)",
+        )
     if ctx.dry_run:
         return Step("docker", "would-install", "Docker engine, enabled and started")
-    with pkg.keeping_services():  # whoever called: no service restarts on this path
-        install_linux_engine(ctx)
+    try:
+        with pkg.keeping_services():  # whoever called: nothing that exists is touched
+            install_linux_engine(ctx)
+    except pkg.WouldChangeInstalled as exc:
+        return Step("docker", "needed", f"installing Docker {exc.reason}; nothing was installed")
     systemd.enable_system_unit(ctx, _UNIT, now=True)  # this run installed it
     if not systemd.is_active(ctx, _UNIT):
         raise InstallError("docker", f"systemctl enable --now {_UNIT}", 1)
