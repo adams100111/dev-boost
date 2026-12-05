@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
@@ -10,7 +10,7 @@ import pytest
 from devboost.core.osinfo import OsInfo
 from devboost.exec.executor import Result
 from devboost.model import Ctx
-from devboost.runnerhost.bfq import Roots, _udev_setters, ensure
+from devboost.runnerhost.bfq import Roots, _dirs, _udev_setters, ensure
 from tests.scripted import Scripted
 
 FEDORA = OsInfo("fedora", "fedora", "x86_64")
@@ -26,7 +26,13 @@ UDEV_DIRS = (
     "usr/local/lib/udev/rules.d",
     "lib/udev/rules.d",
 )
-TMPFILES_DIRS = ("etc/tmpfiles.d", "usr/lib/tmpfiles.d", "run/tmpfiles.d")
+TMPFILES_DIRS = (
+    "etc/tmpfiles.d",
+    "usr/lib/tmpfiles.d",
+    "run/tmpfiles.d",
+    "usr/local/lib/tmpfiles.d",
+    "lib/tmpfiles.d",
+)
 FOREIGN = 'ACTION=="add|change", KERNEL=="sd[a-z]", ATTR{queue/scheduler}="mq-deadline"\n'
 
 
@@ -46,6 +52,7 @@ class Host(Scripted):
     gains_bfq: bool = True
     fail: tuple[str, ...] = ()
     drop: tuple[str, ...] = ()
+    timeouts: dict[str, float | None] = field(default_factory=dict)
 
     def run(
         self,
@@ -59,6 +66,7 @@ class Host(Scripted):
         timeout: float | None = None,
     ) -> Result:
         res = super().run(argv, sudo=sudo, stdin=stdin, env=env, cwd=cwd, interactive=interactive)
+        self.timeouts[argv[0]] = timeout
         if argv[0] == "tee":
             p = Path(argv[1])
             if p.name in self.fail:
@@ -138,14 +146,14 @@ def tees(ex: Host) -> list[list[str]]:
 
 def unreadable(monkeypatch: pytest.MonkeyPatch, *paths: Path) -> None:
     """*paths* refuse the invoking user (a 0600 root file), whoever runs the tests."""
-    real = Path.read_text
+    real = os.open
 
-    def read_text(self: Path, *a: object, **k: object) -> str:
-        if self in paths:
-            raise PermissionError(13, "Permission denied", str(self))
-        return real(self, *a, **k)  # type: ignore[arg-type]
+    def opener(p: os.PathLike[str] | str, *a: int, **k: object) -> int:
+        if Path(p) in paths:
+            raise PermissionError(13, "Permission denied", str(p))
+        return real(p, *a, **k)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(os, "open", opener)
 
 
 def unlistable(monkeypatch: pytest.MonkeyPatch, *dirs: Path) -> None:
@@ -348,7 +356,10 @@ def test_one_traced_path_is_set_and_the_untraced_one_is_reported(tmp_path: Path)
     assert (tmp_path / RULES).read_text() == rule("sda")
 
 
-@pytest.mark.parametrize("dev", ["loop0", "zd0", "nbd0", "dm-3", "md0", "sr0", "zram0", "ram0"])
+@pytest.mark.parametrize(
+    "dev",
+    ["loop0", "zd0", "nbd0", "dm-3", "md0", "sr0", "zram0", "ram0", "drbd0", "bcache0", "nullb0"],
+)
 def test_a_path_on_something_that_is_not_a_disk_is_needed(tmp_path: Path, dev: str) -> None:
     ex, ctx, roots = build(tmp_path, {dev: OFFERED, "sda": OFFERED}, source=f"/dev/{dev}")
     step = ensure(ctx, [str(tmp_path)], roots)
@@ -396,10 +407,11 @@ def test_unreadable_rules_file_is_read_as_root_and_left_alone(
     partition(tmp_path, "sda1", "sda")
     (tmp_path / RULES).write_text("# the owner's own\n")
     unreadable(monkeypatch, tmp_path / RULES)
-    ex.answers[("cat", str(tmp_path / RULES))] = Result(0, stdout="# the owner's own\n")
+    ex.answers[("head",)] = Result(0, stdout="# the owner's own\n")
     step = ensure(ctx, [str(tmp_path)], roots)
     assert step.state == "needed"
-    assert ["sudo", "cat", str(tmp_path / RULES)] in ex.calls
+    assert ["sudo", "head", "-c", str(2**20 + 1), str(tmp_path / RULES)] in ex.calls
+    assert ex.timeouts["head"]
     assert not tees(ex)
 
 
@@ -410,7 +422,7 @@ def test_rules_file_that_root_cannot_read_either_is_needed(
     partition(tmp_path, "sda1", "sda")
     (tmp_path / RULES).write_text("# the owner's own\n")
     unreadable(monkeypatch, tmp_path / RULES)
-    ex.answers[("cat",)] = Result(1, stderr="cat: Permission denied")
+    ex.answers[("head",)] = Result(1, stderr="head: Permission denied")
     step = ensure(ctx, [str(tmp_path)], roots)
     assert step.state == "needed"
     assert "cannot be read" in step.detail
@@ -424,7 +436,7 @@ def test_unreadable_rules_file_that_is_ours_is_not_rewritten(
     partition(tmp_path, "sda1", "sda")
     (tmp_path / RULES).write_text(rule("sda"))
     unreadable(monkeypatch, tmp_path / RULES)
-    ex.answers[("cat", str(tmp_path / RULES))] = Result(0, stdout=rule("sda"))
+    ex.answers[("head",)] = Result(0, stdout=rule("sda"))
     step = ensure(ctx, [str(tmp_path)], roots)
     assert step.state == "installed"
     assert tees(ex) == [["sudo", "tee", str(tmp_path / "sys/block/sda/queue/scheduler")]]
@@ -584,7 +596,7 @@ def test_unreadable_foreign_rule_is_read_as_root(
     foreign = tmp_path / "etc/udev/rules.d/10-private.rules"
     foreign.write_text(FOREIGN)
     unreadable(monkeypatch, foreign)
-    ex.answers[("cat", str(foreign))] = Result(0, stdout=FOREIGN)
+    ex.answers[("head",)] = Result(0, stdout=FOREIGN)
     assert ensure(ctx, [str(tmp_path)], roots).state == "needed"
     assert not tees(ex)
 
@@ -603,7 +615,7 @@ def test_rule_or_directory_nobody_can_read_counts_as_foreign(
             unreadable(monkeypatch, foreign)
         else:
             unlistable(monkeypatch, foreign.parent)
-        ex.answers[("cat",)] = Result(1, stderr="cat: Permission denied")
+        ex.answers[("head",)] = Result(1, stderr="head: Permission denied")
         ex.answers[("ls",)] = Result(2, stderr="ls: Permission denied")
         step = ensure(ctx, [str(t)], roots)
         assert step.state == "needed", what
@@ -746,7 +758,10 @@ def test_dry_run_changes_nothing(tmp_path: Path, sched: str) -> None:
     ex, ctx, roots = build(tmp_path, {"sda": sched})
     partition(tmp_path, "sda1", "sda")
     step = ensure(Ctx(os=FEDORA, ex=ex, dry_run=True), [str(tmp_path)], roots)
-    assert (step.state, step.detail) == ("would-install", "bfq on sda")
+    assert step.state == "would-install"
+    assert step.detail.startswith("bfq on sda")
+    # The kernel may or may not give bfq to modprobe: a dry run says it would try.
+    assert ("modprobe bfq" in step.detail) == (sched == NO_BFQ)
     assert all(c[0] == "findmnt" for c in ex.calls)
     assert not (tmp_path / RULES).exists()
 
@@ -812,3 +827,205 @@ def test_empty_rule_file_of_our_name_is_needed_and_untouched(tmp_path: Path, tex
     assert step.state == "needed"
     assert (tmp_path / RULES).read_text() == text
     assert not tees(ex)
+
+
+# --- scheduler setters found in re-review ----------------------------------------------
+
+
+def test_tmpfiles_line_in_usr_local_lib_is_foreign(tmp_path: Path) -> None:
+    ex, ctx, roots = build(tmp_path, {"sda": OFFERED})
+    partition(tmp_path, "sda1", "sda")
+    conf = tmp_path / "usr/local/lib/tmpfiles.d/site.conf"
+    conf.write_text("w /sys/block/sda/queue/scheduler - - - - none\n")
+    step = ensure(ctx, [str(tmp_path)], roots)
+    assert step.state == "needed" and str(conf) in step.detail
+    assert not tees(ex)
+
+
+def test_tmpfiles_lib_that_is_a_link_to_usr_lib_is_read_once(tmp_path: Path) -> None:
+    (tmp_path / "usr/lib/tmpfiles.d").mkdir(parents=True)
+    (tmp_path / "lib").symlink_to("usr/lib")
+    ex, ctx, roots = build(tmp_path, {"sda": OFFERED})
+    assert len(_dirs(roots, "tmpfiles.d")) == 4
+
+
+@pytest.mark.parametrize(
+    ("key", "foreign"),
+    [
+        ("/sys/block/sda/queue/scheduler", True),
+        ("/sys/block/sd*/queue/scheduler", True),
+        ("/sys/block/sdb/queue/scheduler", False),
+        ("/sys/block/nvme*/queue/scheduler", False),
+        ("/sys/devices/pci0000:00/ata1/host0/queue/scheduler", True),
+        ("/sys/block/sda/queue/rotational", False),
+    ],
+)
+@pytest.mark.parametrize("via", ["direct", "include"])
+def test_tuned_sysfs_entry_covers_only_its_disks(
+    tmp_path: Path, key: str, foreign: bool, via: str
+) -> None:
+    ex, ctx, roots = build(tmp_path, {"sda": OFFERED})
+    partition(tmp_path, "sda1", "sda")
+    conf = f"[main]\nsummary=io\n\n[sysfs]\n{key}=bfq\n"
+    if via == "direct":
+        tuned(tmp_path, "io\n", {"etc/tuned/io": conf})
+    else:
+        tuned(
+            tmp_path,
+            "io\n",
+            {"etc/tuned/io": "[main]\ninclude=base\n", "usr/lib/tuned/base": conf},
+        )
+    step = ensure(ctx, [str(tmp_path)], roots)
+    assert step.state == ("needed" if foreign else "installed")
+    assert (not tees(ex)) == foreign
+
+
+@pytest.mark.parametrize("where", ["etc/sysfs.conf", "etc/sysfs.d/io.conf"])
+def test_sysfsutils_scheduler_entry_is_foreign(tmp_path: Path, where: str) -> None:
+    ex, ctx, roots = build(tmp_path, {"sda": OFFERED})
+    partition(tmp_path, "sda1", "sda")
+    f = tmp_path / where
+    f.parent.mkdir(exist_ok=True)
+    f.write_text("# io\nblock/sda/queue/scheduler = mq-deadline\n")
+    step = ensure(ctx, [str(tmp_path)], roots)
+    assert step.state == "needed" and str(f) in step.detail
+    assert not tees(ex)
+
+
+def test_sysfsutils_other_entries_do_not_block(tmp_path: Path) -> None:
+    ex, ctx, roots = build(tmp_path, {"sda": OFFERED})
+    partition(tmp_path, "sda1", "sda")
+    (tmp_path / "etc/sysfs.d").mkdir()
+    (tmp_path / "etc/sysfs.conf").write_text(
+        "block/sdb/queue/scheduler = none\n"
+        "block/sda/queue/rotational = 0\n"
+        "mode block/sda/queue/scheduler = 0600\n"
+        "#block/sda/queue/scheduler = none\n"
+    )
+    assert ensure(ctx, [str(tmp_path)], roots).state == "installed"
+
+
+# --- files that cannot be judged ---------------------------------------------------------
+
+
+def fifo(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(path)
+
+
+@pytest.mark.parametrize("what", ["fifo", "oversized", "zero"])
+def test_a_rule_file_that_cannot_be_judged_is_foreign_without_a_hang(
+    tmp_path: Path, what: str
+) -> None:
+    ex, ctx, roots = build(tmp_path, {"sda": OFFERED})
+    partition(tmp_path, "sda1", "sda")
+    f = tmp_path / "etc/udev/rules.d/10-odd.rules"
+    if what == "fifo":
+        fifo(f)
+    elif what == "oversized":
+        f.write_text("# x\n" * (2**20 // 4 + 10))
+    else:
+        f.symlink_to("/dev/zero")
+    step = ensure(ctx, [str(tmp_path)], roots)
+    assert step.state == "needed" and "cannot be read" in step.detail
+    assert not tees(ex)
+    assert not (tmp_path / RULES).exists()
+
+
+def test_a_link_to_dev_null_masks_a_rule_and_does_not_block(tmp_path: Path) -> None:
+    ex, ctx, roots = build(tmp_path, {"sda": OFFERED})
+    partition(tmp_path, "sda1", "sda")
+    (tmp_path / "etc/udev/rules.d/60-ioschedulers.rules").symlink_to("/dev/null")
+    assert ensure(ctx, [str(tmp_path)], roots).state == "installed"
+
+
+@pytest.mark.parametrize("what", ["fifo", "oversized"])
+def test_our_rule_file_that_cannot_be_judged_is_not_written(tmp_path: Path, what: str) -> None:
+    ex, ctx, roots = build(tmp_path, {"sda": OFFERED})
+    partition(tmp_path, "sda1", "sda")
+    if what == "fifo":
+        fifo(tmp_path / RULES)
+    else:
+        (tmp_path / RULES).write_text(rule("sda") * 20000)
+    step = ensure(ctx, [str(tmp_path)], roots)
+    assert step.state == "needed" and "cannot be read" in step.detail
+    assert not tees(ex)
+
+
+def test_command_line_that_is_a_fifo_is_foreign(tmp_path: Path) -> None:
+    ex, ctx, roots = build(tmp_path, {"sda": OFFERED})
+    partition(tmp_path, "sda1", "sda")
+    (tmp_path / "proc/cmdline").unlink()
+    fifo(tmp_path / "proc/cmdline")
+    step = ensure(ctx, [str(tmp_path)], roots)
+    assert step.state == "needed" and "command line" in step.detail
+    assert not tees(ex)
+
+
+def test_root_read_that_returns_more_than_the_cap_is_foreign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ex, ctx, roots = build(tmp_path, {"sda": OFFERED})
+    partition(tmp_path, "sda1", "sda")
+    f = tmp_path / "etc/udev/rules.d/10-private.rules"
+    f.write_text("")
+    unreadable(monkeypatch, f)
+    ex.answers[("head",)] = Result(0, stdout="#" * (2**20 + 1))
+    assert ensure(ctx, [str(tmp_path)], roots).state == "needed"
+    assert not tees(ex)
+
+
+# --- listing failures, names that reach the owner ----------------------------------------
+
+
+def test_btrfs_member_listing_that_fails_is_needed_and_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ex, ctx, roots = build(tmp_path, {"sda": OFFERED}, source="/dev/sda2")
+    partition(tmp_path, "sda2", "sda")
+    dev = tmp_path / "sys/fs/btrfs/0b1c2d3e-aaaa-bbbb-cccc-1234567890ab/devices"
+    dev.mkdir(parents=True)
+    unlistable(monkeypatch, dev)
+    step = ensure(ctx, [str(tmp_path)], roots)
+    assert step.state == "needed" and "cannot be listed" in step.detail
+    assert not root_calls(ex)
+    assert not (tmp_path / RULES).exists()
+
+
+def test_two_btrfs_filesystems_only_the_one_under_the_path_is_set(tmp_path: Path) -> None:
+    ex, ctx, roots = build(
+        tmp_path, {"sda": OFFERED, "sdb": OFFERED, "sdc": OFFERED}, source="/dev/sdb1"
+    )
+    for part, disk in (("sda1", "sda"), ("sdb1", "sdb"), ("sdc1", "sdc")):
+        partition(tmp_path, part, disk)
+    for uuid, members in (("aaaa", ("sda1",)), ("bbbb", ("sdb1", "sdc1"))):
+        dev = tmp_path / f"sys/fs/btrfs/{uuid}-0000/devices"
+        dev.mkdir(parents=True)
+        for m in members:
+            (dev / m).write_text("")
+    ensure(ctx, [str(tmp_path)], roots)
+    assert (tmp_path / RULES).read_text() == rule("sdb") + rule("sdc")
+    assert (tmp_path / "sys/block/sda/queue/scheduler").read_text() == OFFERED
+
+
+def test_control_bytes_in_a_file_name_are_not_printed(tmp_path: Path) -> None:
+    ex, ctx, roots = build(tmp_path, {"sda": OFFERED})
+    partition(tmp_path, "sda1", "sda")
+    (tmp_path / "etc/udev/rules.d/60-\x1b[2Jevil.rules").write_text(FOREIGN)
+    (tmp_path / "etc/tmpfiles.d/io\x1b[2J.conf").write_text(
+        "w /sys/block/sda/queue/scheduler - - - - none\n"
+    )
+    step = ensure(ctx, [str(tmp_path)], roots)
+    assert step.state == "needed"
+    assert "evil" in step.detail and "\x1b" not in step.detail
+
+
+def test_dry_run_with_a_modules_file_that_is_there_still_says_it_would_try(
+    tmp_path: Path,
+) -> None:
+    ex, ctx, roots = build(tmp_path, {"sda": NO_BFQ})
+    partition(tmp_path, "sda1", "sda")
+    (tmp_path / MODULES).write_text("# the owner's\n")
+    step = ensure(Ctx(os=FEDORA, ex=ex, dry_run=True), [str(tmp_path)], roots)
+    assert step.state == "would-install" and "modprobe bfq" in step.detail
+    assert not root_calls(ex)
