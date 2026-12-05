@@ -15,6 +15,7 @@ from typing import Protocol, runtime_checkable
 
 from devboost.core.errors import HostStepRequired
 from devboost.exec import userpaths
+from devboost.exec.resources import chain_problem
 
 
 @dataclass(frozen=True)
@@ -91,9 +92,28 @@ SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 #: not inherit them: during an accounts bootstrap they describe the target account.
 _PER_USER_ENV = ("MISE_", "XDG_")
 #: Where temporary files go (mktemp(1) and Python read TMPDIR; Python also TEMP and TMP).
-#: Not inherited either: under `sudo -E` it can name a directory the caller owns, where
-#: what root downloads could be swapped before root runs it. Root's are the system default.
+#: Inherited only when ``temp_dir_kept``: under `sudo -E` it can name a directory the
+#: caller owns, where what root downloads could be swapped before root runs it.
 _TEMP_ENV = frozenset({"TMPDIR", "TEMP", "TMP"})
+
+
+def temp_dir_kept(value: str) -> bool:
+    """May a system-scoped command keep this TMPDIR (or TEMP, TMP) of the caller's?
+
+    Only an absolute path that is a directory reached through root's directories alone,
+    itself root's and writable by nobody else (``chain_problem``): nobody but root can
+    put or swap a file there. It is the way to run on a machine whose /tmp cannot run
+    programs (mounted noexec). Anything else is dropped, and the system default is used.
+    """
+    return os.path.isabs(value) and chain_problem(value) is None
+
+
+def drop_unsafe_temp_env() -> None:
+    """Take out of this process's own environment every temp-directory variable a
+    system-scoped command would not keep (``temp_dir_kept``)."""
+    for var in _TEMP_ENV:
+        if var in os.environ and not temp_dir_kept(os.environ[var]):
+            del os.environ[var]
 
 
 def _own_home() -> str:
@@ -107,12 +127,12 @@ def _own_home() -> str:
 
 def _system_env(env: Mapping[str, str] | None) -> dict[str, str]:
     """The environment of a system-scoped command: the process's own, without the
-    per-user variables and the temp-directory ones, plus the caller's — with PATH and HOME
-    fixed last, so neither the process nor a caller can point them into an account's
-    directories."""
+    per-user variables and without a temp-directory one that is not root's alone
+    (``temp_dir_kept``), plus the caller's — with PATH and HOME fixed last, so neither the
+    process nor a caller can point them into an account's directories."""
     inherited = {
         k: v for k, v in os.environ.items()
-        if not k.startswith(_PER_USER_ENV) and k not in _TEMP_ENV
+        if not k.startswith(_PER_USER_ENV) and (k not in _TEMP_ENV or temp_dir_kept(v))
     }
     return {**inherited, **dict(env or {}), "PATH": SYSTEM_PATH, "HOME": _own_home()}
 

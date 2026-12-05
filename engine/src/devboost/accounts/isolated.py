@@ -50,6 +50,7 @@ from devboost.accounts.config import AccountsError
 from devboost.core import log
 from devboost.core.settings import settings
 from devboost.exec.executor import SYSTEM_PATH, Executor
+from devboost.exec.resources import chain_problem as chain_problem  # its users' name for it
 
 #: Seconds the account's whole module phase may take before it is killed: enough for a
 #: first bootstrap to download its toolchains on a slow link, short enough that a phase
@@ -126,48 +127,6 @@ class Account:
 
 #: The child-side drop: (account, the environment to install).
 Drop = Callable[[Account, dict[str, str]], None]
-
-
-def chain_problem(
-    path: str,
-    *,
-    lstat: Callable[[str], os.stat_result] = os.lstat,
-    readlink: Callable[[str], str] = os.readlink,
-) -> str | None:
-    """Why the directory *path* is not reached through root's directories only, or None.
-
-    Walked from ``/`` one name at a time, as the kernel resolves it. Every directory on
-    the way must belong to root and be writable by nobody else, and every link on the
-    way must be root's (its target is then walked the same way). Otherwise somebody
-    other than root can put another directory under one of the names.
-    """
-    todo = [part for part in path.split("/") if part]
-    here, hops = "/", 0
-    while True:
-        try:
-            st = lstat(here)
-        except OSError as exc:
-            return f"{here} cannot be read ({exc.strerror})"
-        if st.st_uid != 0:
-            return f"{here} does not belong to root"
-        if stat.S_ISLNK(st.st_mode):
-            hops += 1
-            if hops > 40:
-                return f"{path} goes through too many links"
-            target = readlink(here)
-            todo = [part for part in target.split("/") if part] + todo
-            here = "/" if target.startswith("/") else os.path.dirname(here)
-            continue
-        if not stat.S_ISDIR(st.st_mode):
-            return f"{here} is not a directory"
-        if st.st_mode & 0o022:
-            return f"{here} is writable by others than root"
-        while todo and todo[0] in (".", ".."):
-            if todo.pop(0) == "..":
-                here = os.path.dirname(here)
-        if not todo:
-            return None
-        here = os.path.join(here, todo.pop(0))
 
 
 def lookup(name: str) -> Account:

@@ -54,11 +54,11 @@ from devboost.core.errors import DevbootError
 from devboost.core.settings import settings
 from devboost.exec import invoker
 from devboost.exec.executor import (
-    _TEMP_ENV,
     RealExecutor,
     RootExecutor,
     _system_env,
     account_name_problem,
+    drop_unsafe_temp_env,
 )
 from devboost.exec.invoker import UnknownInvoker
 from devboost.exec.primitives import pkg
@@ -698,10 +698,10 @@ def provision(
     if applying:
         # From here every package install, by this process and by the ones it starts
         # (the staged copy, the account's bootstrap), restarts no running service, and
-        # no temporary file of root's goes to a directory the caller chose (`sudo -E`).
+        # no temporary file of root's goes to a directory the caller chose (`sudo -E`)
+        # unless that directory is root's alone (the way out of a noexec /tmp).
         os.environ[pkg.KEEP_SERVICES_VAR] = "1"
-        for var in _TEMP_ENV:
-            os.environ.pop(var, None)
+        drop_unsafe_temp_env()
         tempfile.tempdir = None  # asked again, from the environment as it is now
         _restage(ctx, root)
 

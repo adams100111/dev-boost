@@ -313,7 +313,10 @@ def _install(
             raise _install_failed(
                 command, res.code,
                 f"could not be started: the temporary directory {os.path.dirname(tmp)} "
-                "does not allow running programs (it may be mounted noexec)",
+                "does not allow running programs (it may be mounted noexec). Run this "
+                "command again with TMPDIR set to a root-owned directory that can run "
+                "programs and that other users can enter: `sudo env TMPDIR=<directory> "
+                "devboost runner`",
                 res.stderr, present(),
             )
         if not res.ok:

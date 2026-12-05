@@ -1487,6 +1487,16 @@ def test_the_callers_temp_directory_is_dropped_before_any_step(
     assert "TMPDIR" not in os.environ and tempfile.tempdir is None
 
 
+def test_a_temp_directory_that_is_roots_alone_stays_for_every_step(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A machine whose /tmp is mounted noexec: the owner names a root-owned directory."""
+    monkeypatch.setattr("devboost.exec.executor.chain_problem", lambda path: None)
+    monkeypatch.setenv("TMPDIR", "/var/lib/roots-tmp")
+    assert cli.invoke(app, ["runner", "--ssh-key", KEY]).exit_code == 0
+    assert os.environ["TMPDIR"] == "/var/lib/roots-tmp" and tempfile.tempdir is None
+
+
 # --- a change that was tried and did not take ------------------------------------------
 
 

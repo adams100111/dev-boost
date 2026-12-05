@@ -215,3 +215,41 @@ def test_a_system_scoped_command_never_gets_the_callers_temp_directory(
     RealExecutor().system_scoped().run(["mktemp", "-d"])
     RealExecutor().run(["mktemp", "-d"], sudo=True)  # root's own command
     assert [var in env for _cmd, env in seen] == [False, False]
+
+
+@pytest.mark.parametrize("var", ["TMPDIR", "TEMP", "TMP"])
+def test_a_temp_directory_that_is_roots_alone_is_kept(
+    monkeypatch: pytest.MonkeyPatch, var: str
+) -> None:
+    """The way to run on a machine whose /tmp is mounted noexec: an absolute path whose
+    whole chain is root's and writable by nobody else stays in root's commands."""
+    from devboost.exec import executor
+
+    asked: list[str] = []
+    monkeypatch.setattr(executor, "chain_problem", lambda path: asked.append(path))
+    monkeypatch.setenv(var, "/var/lib/roots-tmp")
+    seen = _capture(monkeypatch, 0)
+    executor.RealExecutor().system_scoped().run(["mktemp", "-d"])
+    executor.RealExecutor().run(["mktemp", "-d"], sudo=True)
+    assert [env.get(var) for _cmd, env in seen] == ["/var/lib/roots-tmp"] * 2
+    assert "/var/lib/roots-tmp" in asked
+
+
+@pytest.mark.parametrize(
+    ("value", "problem"),
+    [
+        ("roots-tmp", None),  # relative: where it is depends on who starts the command
+        ("", None),
+        ("/var/tmp", "/var/tmp is writable by others than root"),
+    ],
+)
+def test_a_temp_directory_that_is_not_roots_alone_is_dropped(
+    monkeypatch: pytest.MonkeyPatch, value: str, problem: str | None
+) -> None:
+    from devboost.exec import executor
+
+    monkeypatch.setattr(executor, "chain_problem", lambda path: problem)
+    monkeypatch.setenv("TMPDIR", value)
+    assert "TMPDIR" not in executor._system_env(None)
+    executor.drop_unsafe_temp_env()
+    assert "TMPDIR" not in os.environ

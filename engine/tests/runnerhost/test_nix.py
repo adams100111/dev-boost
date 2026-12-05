@@ -838,6 +838,7 @@ def test_a_temp_dir_that_cannot_run_programs_is_named(
 
     assert caught.value.code == 126
     assert "the temporary directory /tmp does not allow running programs" in str(caught.value)
+    assert "`sudo env TMPDIR=<directory> devboost runner`" in str(caught.value)
     assert ex.calls[-1] == ["rm", "-rf", TMP]
 
 
