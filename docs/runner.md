@@ -20,8 +20,13 @@ sudo devboost runner             # do it
 ```
 
 Run it as root. Without root it stops at once, before it reads or saves anything
-(`--dry-run` and `--no-apply` do not need root). It runs on Linux only (the Fedora,
-Debian/Ubuntu and Arch families, x86_64 and arm64). On macOS it stops with one line.
+(`--dry-run` and `--no-apply` do not need root; a dry run without root shows the same
+rows as one with it). It runs on Linux only (the Fedora, Debian/Ubuntu and Arch
+families, x86_64 and arm64). On macOS it stops with one line.
+
+A machine without `sudo` (a root login, for example Debian installed with a root
+password) works too: run `devboost runner` as root. No step needs the `sudo` program
+there. The one-line installer prints the `su -c '...'` line to run instead.
 
 dev-boost stays optional for `runners`: this is the one-command way to get a runner if
 you already use dev-boost.
@@ -32,7 +37,7 @@ you already use dev-boost.
 |---|---|
 | Nix | Installs Determinate Nix with its installer: multi-user, with its daemon, flakes on |
 | Docker | Installs the Docker engine, enables and starts it. Skipped when the account's containers mode is `none` |
-| Disk scheduler | Puts the disks under the account's home and Docker's data on BFQ, now and at every boot. Docker's data is where `data-root` in `/etc/docker/daemon.json` says, else `/var/lib/docker`; the daemon itself is never asked |
+| Disk scheduler | Puts the disks under the account's home and Docker's data on BFQ, now and at every boot. Docker's data is where `data-root` in `/etc/docker/daemon.json` says, else `/var/lib/docker`; the daemon itself is never asked. A `daemon.json` that is a link is followed only when the link, its directory and the directory of what it names are root's alone; otherwise the row says why it was not used |
 | Tailscale | Installs Tailscale and signs in: unattended with `TAILSCALE_AUTHKEY` in the secrets bundle, otherwise it runs `tailscale up --ssh` and you open the link it prints. This step is last, because it can wait for you |
 | Account | Creates the capped account and installs its profile (see "What the account is") |
 | Git key | Makes an SSH key for the account, in the account's own home, and prints the public half |
@@ -51,8 +56,42 @@ The machine may already run something that matters. So for every step:
   reported with the command for you to run. It is never changed.
 
 Nothing that was already on the machine is restarted, reconfigured, upgraded, enabled or
-started. Package installs made by this command restart no running service. A second run
-changes nothing.
+started. Package installs made by this command restart no running service.
+
+On Debian and Ubuntu every package install this command makes itself is simulated first
+(`apt-get install -s`): Docker, the OpenSSH client, the library Node needs. It is not
+run if it would upgrade or remove a package the machine has, or configure one that an
+earlier install left half configured (that can start its service). The row then says
+which install was refused and why, with the command for you to run. Tailscale's own
+install script is the exception: it runs its own `apt-get install`, which this command
+cannot simulate.
+
+On Arch the package database is never synced by this command: `pacman -Sy` without a
+full upgrade breaks a rolling system. If a `pacman -S` install fails with a 404, the
+database is older than the mirrors. `sudo pacman -Syu` brings it up to date; it upgrades
+the whole system, so it is your step, never this command's.
+
+### A second run
+
+For Nix, Docker, Tailscale and the disk scheduler a second run changes nothing: each is
+found and reported.
+
+For the account a second run applies its own settings again. Nothing of yours is
+changed, and what is already in place is mostly left alone, but these commands run each
+time:
+
+- `users.toml` (the registry) is written again;
+- dev-boost's own sudoers file for the account is removed again (no sudo) or written
+  again (a sudo tier); stale `devboost-<name>` sudoers files are looked for;
+- the account's caps are set again with `systemctl set-property`. The slice drop-in
+  (`/etc/systemd/system/user-<uid>.slice.d/50-devboost.conf`) is written, and
+  `systemctl daemon-reload` is run, only when its content changed;
+- linger is turned on again (`loginctl enable-linger`);
+- `~/.ssh/authorized_keys` of the account is written again from the stored list, by a
+  process that has become the account;
+- on Debian and Ubuntu `/etc/apt/apt.conf.d/99-devboost-lock-timeout` is written again
+  and `apt-get update` is run;
+- the profile's modules run again as the account; each skips what is already in place.
 
 ### What a fresh install changes on the machine
 
@@ -60,11 +99,23 @@ Only where this command installed the thing itself:
 
 - Docker turns on IP forwarding at its first start, and drops forwarded packets it does
   not own. This applies only where forwarding was off before.
-- A fresh Docker install on Debian and Ubuntu is simulated first (`apt-get -s`) and is
-  not run if it would upgrade or remove any package the machine has. On the Fedora
-  family dnf has no way to refuse that, so an upgrade of a dependency during a fresh
-  Docker install cannot be ruled out there; the checks for an existing containerd and
-  runc (which stop the install) are the protection.
+- A fresh Docker install adds Docker's package source. On Debian and Ubuntu: the key
+  `/etc/apt/keyrings/download-docker-com.asc` (fetched as Docker serves it; no `gpg` is
+  needed) and `/etc/apt/sources.list.d/download-docker-com.list`, then `apt-get update`.
+  A source that an earlier `devboost install` wrote is left as it is. On the Fedora
+  family: `/etc/yum.repos.d/docker-ce.repo`, and the package `dnf-plugins-core` when it
+  is missing. If the install is refused or fails, the files this run added are removed
+  again. Arch installs Docker from its own repositories.
+- A fresh Docker install on Debian and Ubuntu is simulated first (see "The one rule").
+  On the Fedora family dnf has no way to refuse an upgrade, so an upgrade of a
+  dependency during a fresh Docker install cannot be ruled out there; the checks for an
+  existing containerd and runc (which stop the install) are the protection.
+- A fresh Docker is enabled and started (`systemctl enable --now docker.service`).
+- A fresh Tailscale install is done by Tailscale's own script. It adds Tailscale's
+  package source (on Debian and Ubuntu `/usr/share/keyrings/tailscale-archive-keyring.gpg`
+  and `/etc/apt/sources.list.d/tailscale.list`; on the Fedora family a `tailscale.repo`
+  through `dnf config-manager`), runs `apt-get update` and its own package install,
+  and enables and starts `tailscaled`.
 - A fresh Tailscale sign-in accepts the tailnet's DNS settings by default.
 - The Nix installer installs Determinate Nix with its daemon.
 - The disk scheduler: the udev rule file `/etc/udev/rules.d/60-runners-ioscheduler.rules`
@@ -77,8 +128,27 @@ Only where this command installed the thing itself:
 - When `devboost` is the single-file binary, a copy of it is put at
   `/opt/devboost/devboost-<version>` (see "What the account is").
 - On Debian and Ubuntu, `/etc/apt/apt.conf.d/99-devboost-lock-timeout` is written: apt
-  waits for another apt run to finish instead of failing.
+  waits for another apt run to finish instead of failing. `apt-get update` is run.
+- The account's caps: the drop-in
+  `/etc/systemd/system/user-<uid>.slice.d/50-devboost.conf`, a `systemctl
+  daemon-reload`, and `systemctl set-property user-<uid>.slice`.
 - A rootless Docker that one user runs for themself is not detected, and not touched.
+
+### A `/tmp` that cannot run programs
+
+The Nix installer is downloaded to a temporary directory and started from there. On a
+machine whose `/tmp` is mounted `noexec` that fails, and the `nix` row says so. Give the
+command another temporary directory:
+
+```bash
+sudo env TMPDIR=<directory> devboost runner
+```
+
+The directory must be root-owned, writable by nobody else, able to run programs, and
+other users must be able to enter it (mode `755`). Every directory above it must be
+root-owned and writable by nobody else too. Such a `TMPDIR` (or `TEMP`, `TMP`) is kept
+for every step. Any other value is dropped, as before: a directory somebody else can
+write is no place for what root downloads and runs.
 
 ### Telemetry
 
@@ -105,6 +175,17 @@ says what is still yours to do and the status is 0.
 If the account was created but could not be added to the `docker` group, the `account`
 row says it is ready and that the add failed. The steps that need the account still
 run, and the command exits with status 1. Run it again to finish the add.
+
+If apt refused to install the package the profile needs (`libatomic1`), because that
+would upgrade or remove something the machine has, the `account` row reads `still
+needed`: the account exists with its caps and rights, its profile is not installed, and
+the next line is your command (`sudo apt-get install libatomic1`). This is not a
+failure: the status is 0. The git key, the trusted check and the other steps still run.
+Run the command again after the install.
+
+A Docker installed as a snap has no `docker` group. The account is then not added to
+any group, and the `account` row says the account cannot use Docker: only root can
+reach that Docker's socket. The group is not created for you.
 
 ### What it prints at the end
 
@@ -240,7 +321,8 @@ its groups are read again afterwards: if it is still in one, the command fails.
 On every `devboost runner` run, when the account should have no sudo, root asks sudo
 itself (`sudo -l -U <name>`) and warns with what it answers if a rule from somewhere
 else (another sudoers file, a group, LDAP) still gives the account sudo. dev-boost does
-not remove such a rule; you do. Before the account is applied, the command also removes
+not remove such a rule; you do. On a machine that has no `sudo` at all, the command
+says so: no account has sudo rights there. Before the account is applied, the command also removes
 any `devboost-<name>` sudoers file whose uid no longer belongs to that name (see
 [accounts.md](accounts.md), `accounts apply`): a new account can be given such a uid.
 
@@ -278,6 +360,15 @@ Running the command again on an account it created updates that account; `--adop
 needed. **A flag you leave out keeps what the account already has. A re-run never raises
 a cap and never widens a right you did not type.** Changed values are printed
 (`ram 14G -> 8G`).
+
+A re-run can take a right away without a flag: an account whose stored mode is
+`containers = "none"` and that somebody added to the `docker` group by hand is taken
+out of it again, and so is an account without a sudo tier that was added to `wheel` or
+`sudo` by hand. That ends the account's sessions and jobs (see "When a right is taken
+away"). The dry run's `account` row lists each such change with "this ends its sessions
+and jobs", and also a replaced key list, changed `--sudo-cmd` commands and a kill that
+an earlier run could not finish. The real run prints the same line before it applies
+the account.
 
 - **Caps** (`--ram`, `--cpu`, `--tasks`, `--disk`): caps you lowered with
   `devboost accounts edit` are not raised back to the defaults.
