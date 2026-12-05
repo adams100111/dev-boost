@@ -310,6 +310,7 @@ def apply_one(
     bootstrap: reconcile.Bootstrap | None = None,
     drop_groups: tuple[str, ...] = (),
     check_sudo: bool = False,
+    widen: bool = True,
 ) -> bool:
     """Apply one user; a failed step is reported for that user, never raised.
 
@@ -319,7 +320,8 @@ def apply_one(
     """
     try:
         reconcile.apply_user(
-            ctx, user, bootstrap=bootstrap, drop_groups=drop_groups, check_sudo=check_sudo
+            ctx, user, bootstrap=bootstrap, drop_groups=drop_groups, check_sudo=check_sudo,
+            widen=widen,
         )
     except (DevbootError, OSError) as exc:
         log.error(f"{user.name}: {_said(exc)}")

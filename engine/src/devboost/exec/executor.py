@@ -13,6 +13,7 @@ from pathlib import Path
 from shutil import which as _which
 from typing import Protocol, runtime_checkable
 
+from devboost.core import log
 from devboost.core.errors import HostStepRequired
 from devboost.exec import userpaths
 from devboost.exec.resources import chain_problem
@@ -97,23 +98,44 @@ _PER_USER_ENV = ("MISE_", "XDG_")
 _TEMP_ENV = frozenset({"TMPDIR", "TEMP", "TMP"})
 
 
-def temp_dir_kept(value: str) -> bool:
-    """May a system-scoped command keep this TMPDIR (or TEMP, TMP) of the caller's?
+def temp_dir_problem(value: str) -> str | None:
+    """Why a system-scoped command does not keep this TMPDIR (or TEMP, TMP) of the
+    caller's, or None when it does.
 
-    Only an absolute path that is a directory reached through root's directories alone,
-    itself root's and writable by nobody else (``chain_problem``): nobody but root can
-    put or swap a file there. It is the way to run on a machine whose /tmp cannot run
-    programs (mounted noexec). Anything else is dropped, and the system default is used.
+    Kept is only an absolute path that is a directory reached through root's
+    directories alone, itself root's and writable by nobody else (``chain_problem``):
+    nobody but root can put or swap a file there. It is the way to run on a machine
+    whose /tmp cannot run programs (mounted noexec). Anything else is dropped, and the
+    system default is used.
     """
-    return os.path.isabs(value) and chain_problem(value) is None
+    if not os.path.isabs(value):
+        return "it is not an absolute path"
+    return chain_problem(value)
+
+
+def temp_dir_kept(value: str) -> bool:
+    """May a system-scoped command keep this temp directory (``temp_dir_problem``)?"""
+    return temp_dir_problem(value) is None
 
 
 def drop_unsafe_temp_env() -> None:
     """Take out of this process's own environment every temp-directory variable a
-    system-scoped command would not keep (``temp_dir_kept``)."""
-    for var in _TEMP_ENV:
-        if var in os.environ and not temp_dir_kept(os.environ[var]):
+    system-scoped command would not keep (``temp_dir_problem``), and say which: the
+    caller set it, and root's temporary files go somewhere else than it asked."""
+    dropped: list[str] = []
+    for var in sorted(_TEMP_ENV, reverse=True):
+        if var not in os.environ:
+            continue
+        problem = temp_dir_problem(os.environ[var])
+        if problem is not None:
+            shown = log.printable(os.environ[var], limit=200, one_line=True)
+            dropped.append(f"{var}={shown} ({log.printable(problem, one_line=True)})")
             del os.environ[var]
+    if dropped:
+        log.warn(
+            f"not used for root's temporary files: {', '.join(dropped)}. The system's "
+            "temporary directory is used instead"
+        )
 
 
 def _own_home() -> str:

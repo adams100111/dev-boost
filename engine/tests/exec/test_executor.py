@@ -253,3 +253,27 @@ def test_a_temp_directory_that_is_not_roots_alone_is_dropped(
     assert "TMPDIR" not in executor._system_env(None)
     executor.drop_unsafe_temp_env()
     assert "TMPDIR" not in os.environ
+
+
+def test_a_dropped_temp_directory_is_said_once_with_its_name_value_and_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from devboost.core import log
+    from devboost.exec import executor
+
+    said: list[str] = []
+    monkeypatch.setattr(log, "warn", said.append)
+    monkeypatch.setattr(
+        executor, "chain_problem", lambda path: "/home/noura does not belong to root"
+    )
+    for var in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("TMPDIR", "/home/noura/tmp\x1b[2J")
+    monkeypatch.setenv("TMP", "scratch")
+    executor.drop_unsafe_temp_env()
+    assert len(said) == 1
+    assert "TMPDIR=/home/noura/tmp?[2J (/home/noura does not belong to root)" in said[0]
+    assert "TMP=scratch (it is not an absolute path)" in said[0]
+    assert "\x1b" not in said[0]
+    executor.drop_unsafe_temp_env()  # gone from the environment: nothing more to say
+    assert len(said) == 1

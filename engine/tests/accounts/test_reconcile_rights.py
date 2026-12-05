@@ -667,3 +667,174 @@ def test_a_marker_that_cannot_be_read_is_an_error_never_no_uid(answer: Result) -
     with pytest.raises(AccountsError, match="could not read"):
         reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
     assert not _has(ex, "sudo", "useradd")
+
+
+# --- a run that may not widen (`devboost runner` without the flag) -------------------------
+
+DROPIN = "cat /etc/sudoers.d/devboost-dev"
+
+
+def _on_disk(*commands: str) -> list[Result]:
+    return [Result(0, stdout=f"#1005 ALL=(ALL) NOPASSWD: {', '.join(commands)}\n")]
+
+
+@pytest.mark.parametrize(
+    ("tier", "stored", "disk", "grant", "gone", "withheld"),
+    [
+        # the stored tier is on the machine: written again, as always
+        ("nopasswd", (), "ALL", ("ALL",), (), ()),
+        ("allowlist", ("/a", "/b"), "/a, /b", ("/a", "/b"), (), ()),
+        # the machine has more than is stored: narrowed
+        ("allowlist", ("/a",), "/a, /c", ("/a",), ("/c",), ()),
+        ("allowlist", ("/a",), "ALL", ("/a",), ("ALL",), ()),
+        ("none", (), "ALL", (), ("ALL",), ()),
+        # the machine has less: never put back
+        ("nopasswd", (), "", (), (), ("ALL",)),
+        ("nopasswd", (), "/a", None, (), ("ALL",)),  # a narrower file stays as it is
+        ("allowlist", ("/a", "/b"), "/a", ("/a",), (), ("/b",)),
+        ("allowlist", ("/a", "/b"), "/a, /c", ("/a",), ("/c",), ("/b",)),
+        ("allowlist", ("/a",), "", (), (), ("/a",)),
+    ],
+)
+def test_without_widening_the_drop_in_only_ever_gets_narrower(
+    tier: str, stored: tuple[str, ...], disk: str, grant: tuple[str, ...] | None,
+    gone: tuple[str, ...], withheld: tuple[str, ...],
+) -> None:
+    text = f"#1005 ALL=(ALL) NOPASSWD: {disk}\n" if disk else ""
+    change = reconcile.dropin_change(
+        _user(privilege=tier, sudo_commands=stored), text, widen=False
+    )
+    assert (change.grant, change.gone, change.withheld) == (grant, gone, withheld)
+    assert change.gained == ()
+
+
+def test_widening_writes_the_stored_tier_whatever_is_on_disk() -> None:
+    change = reconcile.dropin_change(
+        _user(privilege="allowlist", sudo_commands=("/a", "/b")),
+        "#1005 ALL=(ALL) NOPASSWD: /a, /c\n", widen=True,
+    )
+    assert (change.grant, change.gone, change.gained, change.withheld) == (
+        ("/a", "/b"), ("/c",), ("/b",), ()
+    )
+
+
+def test_an_apply_that_may_not_widen_adds_no_admin_group_and_writes_no_drop_in() -> None:
+    ex = _ex(["dev"])
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(privilege="nopasswd"), widen=False)
+    assert not _has(ex, "sudo", "usermod", "-aG") and not _has(ex, "sudo", "tee", STAGE_FILE)
+    assert not _killed(ex)
+    ex = _ex(["dev"])
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(privilege="nopasswd"))
+    assert _has(ex, "sudo", "usermod", "-aG") and _has(ex, "sudo", "tee", STAGE_FILE)
+
+
+def test_an_apply_that_may_not_widen_still_narrows() -> None:
+    ex = _ex(["dev"], **{DROPIN: _on_disk("/usr/bin/a", "/usr/bin/c")})
+    user = _user(privilege="allowlist", sudo_commands=("/usr/bin/a", "/usr/bin/b"))
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), user, widen=False)
+    assert _has(ex, "sudo", "tee", STAGE_FILE) and _killed(ex)
+
+
+def test_a_narrower_file_under_a_stored_nopasswd_is_left_as_it_is() -> None:
+    ex = _ex(["dev wheel"], **{DROPIN: _on_disk("/usr/bin/a")})
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(privilege="nopasswd"), widen=False)
+    assert not _has(ex, "sudo", "tee", STAGE_FILE)
+    assert not _has(ex, "sudo", "rm", "-f", "/etc/sudoers.d/devboost-dev")
+
+
+# --- the lock of a hold is opened again only as far as the hold closed it -----------------
+
+SHADOW = "getent shadow dev"
+MARKER_TEXT = "kept L 20000\n"
+
+
+def _shadow(password: str, expire: str) -> list[Result]:
+    return [Result(0, stdout=f"dev:{password}:19900:0:99999:7::{expire}:\n")]
+
+
+def test_an_account_its_owner_locked_by_hand_stays_locked_after_a_right_is_removed() -> None:
+    """Enabled in users.toml, locked by its owner (`usermod -L`, an expiry date): the
+    hold locks it again, and must not open afterwards what it did not close."""
+    ex = _ex(["dev wheel", "dev"], **{SHADOW: _shadow("!$6$salt$hash", "20000")})
+    marker = str(reconcile.kill_marker("dev"))
+    ex.seq[("cat", marker)] = [Result(0, stdout=MARKER_TEXT)]  # what the hold wrote
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert _index(ex, "sudo", "getent", "shadow", "dev") < _index(ex, "sudo", "tee", marker) \
+        < _index(ex, "sudo", "usermod", "-L") < _index(ex, "sudo", "pkill", "-KILL")
+    assert not _has(ex, "sudo", "usermod", "-U")
+    assert ["sudo", "usermod", "-e", "20000", "dev"] in ex.calls
+    assert ["sudo", "usermod", "-e", "", "dev"] not in ex.calls
+    assert _has(ex, "sudo", "rm", "-f", marker)
+
+
+def test_an_account_that_was_open_is_opened_again_as_before() -> None:
+    ex = _ex(["dev wheel", "dev"], **{SHADOW: _shadow("$6$salt$hash", "")})
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert not _has(ex, "sudo", "tee", str(reconcile.kill_marker("dev")))
+    assert ["sudo", "usermod", "-U", "dev"] in ex.calls
+    assert ["sudo", "usermod", "-e", "", "dev"] in ex.calls
+
+
+def test_the_state_found_survives_a_run_that_was_interrupted() -> None:
+    """The second run finds the lock the first one took. What it restores is what the
+    first run wrote down, never what it reads now."""
+    marker = reconcile.kill_marker("dev")
+    marker.parent.mkdir(parents=True)
+    marker.write_text(MARKER_TEXT)
+    ex = _ex(["dev"], **{SHADOW: _shadow("!$6$salt$hash", "1")})
+    ex.seq[("cat", str(marker))] = [Result(0, stdout=MARKER_TEXT)]
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert not _has(ex, "sudo", "getent", "shadow") and not _has(ex, "sudo", "tee", str(marker))
+    assert _killed(ex) and not _has(ex, "sudo", "usermod", "-U")
+    assert ["sudo", "usermod", "-e", "20000", "dev"] in ex.calls
+
+
+def test_enable_opens_an_account_whatever_an_unfinished_hold_wrote_down() -> None:
+    marker = reconcile.kill_marker("dev")
+    marker.parent.mkdir(parents=True)
+    marker.write_text(MARKER_TEXT)
+    ex = _ex(["dev"])
+    ex.seq[("cat", str(marker))] = [Result(0, stdout=MARKER_TEXT), Result(0, stdout="")]
+    reconcile.enable_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert _index(ex, "sudo", "pkill", "-KILL") < _index(ex, "sudo", "usermod", "-U", "dev")
+    assert ["sudo", "usermod", "-e", "", "dev"] in ex.calls
+
+
+def test_a_marker_that_holds_a_lock_state_is_no_uid_of_a_delete() -> None:
+    marker = reconcile.kill_marker("dev")
+    marker.parent.mkdir(parents=True)
+    marker.write_text(MARKER_TEXT)
+    ex = _ex(["dev"], **{"getent passwd dev": [Result(2)]})
+    ex.seq[("cat", str(marker))] = [Result(0, stdout=MARKER_TEXT)]
+    reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())  # the name is gone already
+    assert _has(ex, "sudo", "rm", "-f", str(marker))
+
+
+@pytest.mark.parametrize(
+    ("tier", "stored"), [("nopasswd", ()), ("allowlist", ("/usr/bin/a",))]
+)
+def test_a_drop_in_edited_into_something_else_is_left_by_a_run_that_may_not_widen(
+    tier: str, stored: tuple[str, ...]
+) -> None:
+    """The owner rewrote the file (a rule that asks for the password): no command of
+    dev-boost's own format is in it. It is narrower than the stored tier as far as
+    dev-boost can tell, so it stays, and the note does not call it gone."""
+    text = "#1005 ALL=(ALL) /usr/bin/systemctl\n"
+    user = _user(privilege=tier, sudo_commands=stored)
+    change = reconcile.dropin_change(user, text, widen=False)
+    assert change.grant is None and change.withheld
+    groups = "dev wheel" if tier == "nopasswd" else "dev"
+    changes, notes = reconcile.rights_preview(
+        user, set(groups.split()), text, admin="wheel", widen=False
+    )
+    assert changes == [] and len(notes) == 1 and "gone" not in notes[0]
+    assert "left" in notes[0]
+    ex = _ex([groups], **{DROPIN: [Result(0, stdout=text)]})
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), user, widen=False)
+    assert not _has(ex, "sudo", "rm", "-f", "/etc/sudoers.d/devboost-dev")
+    assert not _has(ex, "sudo", "tee", STAGE_FILE)
+    # A tier without a drop-in still removes it, and says so.
+    changes, _ = reconcile.rights_preview(_user(), {"dev"}, text, admin="", widen=False)
+    assert changes == [
+        "sudo rules change: its drop-in, which grants nothing dev-boost can read, is removed"
+    ]

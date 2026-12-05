@@ -23,6 +23,10 @@ ARCH = OsInfo("arch", "arch", "x86_64")
 
 ACTIVE = ("systemctl", "is-active")
 DOWN = Result(3, stdout="inactive\n")
+FAILED = Result(3, stdout="failed\n")
+#: Is a daemon of root's running? Asked of the process table, never of the socket.
+DOCKERD = ["pgrep", "-x", "-u", "0", "dockerd"]
+DOCKERD_KEY = ("pgrep",)
 NO = Result(1)
 
 # Every command the step may run on a machine that has something, in full.
@@ -55,6 +59,7 @@ def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.delenv(pkg.KEEP_SERVICES_VAR, raising=False)  # the caller did not set it
     monkeypatch.setattr(os, "geteuid", lambda: 0)  # `devboost runner` runs as root
     monkeypatch.setattr(pkg, "_NEEDRESTART_CONF", f"{tmp_path}/99-devboost.conf")
+    monkeypatch.setattr(pkg, "_keyrings_there", lambda: False)
     for name in (
         "ENGINE_BINS", "CLI_BINS", "UNIT_DIRS", "SNAP_DIRS", "STATE_PATHS", "CONTAINERD_BINS",
         "RUNC_BINS",
@@ -169,8 +174,59 @@ def test_a_live_socket_is_a_running_docker(machine: Path, monkeypatch: pytest.Mo
         sock.bind("docker.sock")
         ex = Scripted(answers={ACTIVE: DOWN})
         step = docker.ensure(Ctx(os=UBUNTU, ex=ex))
-    assert step.state == "ready" and "docker.sock" in step.detail
-    assert ex.calls == [IS_SERVICE, IS_SOCKET]
+    assert step.state == "ready" and "docker.sock" in step.detail and "dockerd" in step.detail
+    assert ex.calls == [IS_SERVICE, IS_SOCKET, DOCKERD]  # asked, never connected to
+
+
+def _bound(machine: Path, monkeypatch: pytest.MonkeyPatch) -> socket.socket:
+    """A real socket at Docker's path (what a daemon that is gone leaves on disk)."""
+    run = machine / "run"
+    run.mkdir()
+    monkeypatch.chdir(run)
+    sock = socket.socket(socket.AF_UNIX)
+    sock.bind("docker.sock")
+    return sock
+
+
+def test_a_socket_left_by_a_service_that_failed_is_not_a_running_docker(
+    machine: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first run installed Docker and its daemon could not start: the socket file
+    stays on disk, docker.service and docker.socket are both failed."""
+    _put(machine, "/usr/bin/dockerd")
+    _put(machine, "/usr/lib/systemd/system/docker.service")
+    with _bound(machine, monkeypatch):
+        ex = Scripted(answers={ACTIVE: FAILED, DOCKERD_KEY: NO})
+        step = docker.ensure(Ctx(os=UBUNTU, ex=ex))
+    assert (step.state, step.fix) == ("needed", "sudo systemctl start docker")
+    assert "its service failed to start" in step.detail
+    assert "journalctl -u docker.service -n 50" in step.detail
+    assert ex.calls == [IS_SERVICE]  # read only: nothing started, enabled or connected to
+
+
+def test_a_failed_service_is_not_ready_through_a_socket_unit_that_listens(machine: Path) -> None:
+    _put(machine, "/usr/bin/dockerd")
+    ex = Scripted(answers={ACTIVE: FAILED, (*ACTIVE, "docker.socket"): Result(0)})
+    step = docker.ensure(Ctx(os=FEDORA, ex=ex))
+    assert (step.state, step.fix) == ("needed", "sudo systemctl start docker")
+
+
+def test_a_socket_without_a_dockerd_process_is_not_a_running_docker(
+    machine: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No systemd unit answers and no daemon runs: the socket file proves nothing."""
+    with _bound(machine, monkeypatch):
+        ex = Scripted(answers={ACTIVE: DOWN, DOCKERD_KEY: NO})
+        step = docker.ensure(Ctx(os=UBUNTU, ex=ex))
+    assert step.state == "needed" and "not running" in step.detail
+    assert ex.calls == [IS_SERVICE, IS_SOCKET, DOCKERD]
+
+
+def test_a_failed_snap_docker_gets_the_snap_commands(machine: Path) -> None:
+    (machine / "snap" / "docker").mkdir(parents=True)
+    step = docker.ensure(Ctx(os=UBUNTU, ex=Scripted(answers={ACTIVE: FAILED})))
+    assert (step.state, step.fix) == ("needed", "sudo snap start docker")
+    assert f"journalctl -u {docker.SNAP_UNIT} -n 50" in step.detail
 
 
 def test_socket_activated_docker_is_ready(machine: Path) -> None:
@@ -180,6 +236,22 @@ def test_socket_activated_docker_is_ready(machine: Path) -> None:
     step = docker.ensure(Ctx(os=ARCH, ex=ex))
     assert step.state == "ready" and "docker.socket" in step.detail
     assert ex.calls == [IS_SERVICE, IS_SOCKET]
+
+
+@pytest.mark.parametrize("state", ["activating", "deactivating", "maintenance"])
+def test_a_service_between_two_states_is_not_idle_behind_its_socket(
+    machine: Path, state: str
+) -> None:
+    """Starts on first use only where the service is at rest (`inactive`). One that is
+    being restarted after a crash, with its socket still listening, is not ready."""
+    _put(machine, "/usr/bin/dockerd")
+    _put(machine, "/usr/lib/systemd/system/docker.service")
+    ex = Scripted(answers={
+        ACTIVE: Result(3, stdout=f"{state}\n"), (*ACTIVE, "docker.socket"): Result(0),
+    })
+    step = docker.ensure(Ctx(os=FEDORA, ex=ex))
+    assert (step.state, step.fix) == ("needed", "sudo systemctl enable --now docker.service")
+    assert state in step.detail
 
 
 def test_a_stopped_snap_docker_beside_a_state_directory_is_not_called_leftovers(

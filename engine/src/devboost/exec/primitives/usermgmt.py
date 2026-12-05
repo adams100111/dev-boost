@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import os
 import re
 import subprocess
@@ -14,6 +15,7 @@ from devboost.core import log
 from devboost.exec.executor import (
     DemotingExecutor,
     FakeExecutor,
+    RootExecutor,
     account_name_problem,
     system_scoped,
     system_sh,
@@ -129,7 +131,7 @@ def set_authorized_keys(ctx: Ctx, user: str, keys: tuple[str, ...]) -> None:
     """
     data = "".join(f"{key}\n" for key in keys)
     if _drops_itself(ctx):
-        code, said = _write_keys_dropped(user, data)
+        code, said = _write_keys_dropped(ctx, user, data)
     else:
         res = DemotingExecutor(ctx.ex, user).run_script(
             _WRITE_KEYS, stdin=data, timeout=_KEYS_TIMEOUT
@@ -158,14 +160,24 @@ def _drops_itself(ctx: Ctx) -> bool:
     return not (elsewhere and system_scoped(ctx.ex).which("sudo"))
 
 
-def _write_keys_dropped(user: str, data: str) -> tuple[int, str]:
+#: Numbers the key writes of this process: each one's scope has a name of its own (an
+#: earlier one's may not be gone yet, and systemd starts no second unit under its name).
+_KEY_WRITES = itertools.count(1)
+
+
+def _write_keys_dropped(ctx: Ctx, user: str, data: str) -> tuple[int, str]:
     """Run ``_WRITE_KEYS`` in a child that has become *user* for good
     (``isolated.run_as_account``); (its exit status, what it printed).
 
-    The same drop as the account's bootstrap and its git key: the kernel holds the
-    write to the account's rights, and no program of another package stands between
-    root and the account. No scope: the script starts the system's own tools only, so
-    nothing of the account's runs in it, and the time limit kills its process group.
+    The same drop and the same scope as the account's bootstrap and its git key: the
+    kernel holds the write to the account's rights, no program of another package
+    stands between root and the account, and the shell and its helpers run in a scope
+    of ``user-<uid>.slice``. They run as the account, so a process the account left
+    running may be able to attach to them (ptrace) and make them start others: in the
+    scope those are held by the account's caps, and all of them are killed with it when
+    the write is over. On a host without systemd the child's process group is killed
+    instead (``run_as_account``), which also ends a helper left blocked on a FIFO when
+    the time limit fired.
     """
     acct = iso.lookup(user)
     argv = system_sh(_WRITE_KEYS)
@@ -183,6 +195,9 @@ def _write_keys_dropped(user: str, data: str) -> tuple[int, str]:
     code = iso.run_as_account(
         acct, write, env=iso.account_env(acct, os.environ),
         timeout=_KEYS_TIMEOUT + 10, relay=said.append,
+        scope=iso.slice_scope(
+            RootExecutor(ctx.ex), acct, unit_prefix=f"devboost-keys-{next(_KEY_WRITES)}"
+        ),
     )
     return code, " ".join(said) or ("timed out" if code == 124 else "")
 
@@ -199,12 +214,36 @@ def lock(ctx: Ctx, user: str) -> None:
         raise AccountsError(f"could not lock {user!r} (usermod exit {res.code})")
 
 
-def unlock(ctx: Ctx, user: str) -> None:
+def lock_state(ctx: Ctx, user: str) -> tuple[bool, str] | None:
+    """(is the password locked, the expiry date field) of *user*'s shadow entry, read
+    by root; None when the entry cannot be read.
+
+    shadow(5): nine fields, "encrypted password" the second and "account expiration
+    date ... expressed as the number of days since Jan 1, 1970" the eighth; "A password
+    field which starts with an exclamation mark means that the password is locked."
+    These are the two things ``lock`` sets.
+    """
+    res = system_scoped(ctx.ex).run(["getent", "shadow", user], sudo=True)
+    fields = res.stdout.strip().split(":")
+    if not res.ok or len(fields) != 9 or fields[0] != user:
+        return None
+    return fields[1].startswith("!"), fields[7]
+
+
+def unlock(ctx: Ctx, user: str, *, password: bool = True, expire: str = "") -> None:
     """Undo ``lock``. ``usermod -U`` can refuse an account that would be left with no
     password at all (a key-only account that was never locked), so only the expiry,
-    which is what stops every kind of login, is checked."""
-    ctx.ex.run(["usermod", "-U", user], sudo=True)
-    res = ctx.ex.run(["usermod", "-e", "", user], sudo=True)
+    which is what stops every kind of login, is checked.
+
+    The defaults open the account. A caller that locked an account it found locked
+    (``lock_state``) passes what it found: *password* False leaves the password
+    locked, and *expire* is the expiry date to put back. usermod(8), ``-e``: "Integers
+    as input are interpreted as days after 1970-01-01. An input of -1 or an empty
+    string will blank the account expiration field".
+    """
+    if password:
+        ctx.ex.run(["usermod", "-U", user], sudo=True)
+    res = ctx.ex.run(["usermod", "-e", expire, user], sudo=True)
     if not res.ok:
         raise AccountsError(f"could not unlock {user!r} (usermod exit {res.code})")
 
@@ -484,6 +523,8 @@ def remove_admin_group(
 
 
 _NOT_ALLOWED = "is not allowed to run sudo"
+#: The rules every sudo reads. Where the file is there, some sudo may be too.
+_SUDOERS = "/etc/sudoers"
 _MAY_RUN = "may run the following commands"
 
 
@@ -497,11 +538,18 @@ def sudo_rights(ctx: Ctx, user: str) -> list[str] | None:
     exit status alone decides nothing here: the answer is the list under "may run the
     following commands", or the sentence "is not allowed to run sudo"; anything else is
     None ("could not check"), never "no rights". One exception: where the machine has no
-    ``sudo`` at all (the command is not found, and none is on the system PATH), nobody
-    has sudo rights, and that is said.
+    sudo at all (the command is not found, neither ``sudo`` nor ``sudo-rs`` is on the
+    system PATH, and there is no /etc/sudoers for one to read), nobody has sudo rights,
+    and that is said. A sudo under another name, or its rules without it, is "could not
+    check".
     """
     res = ctx.ex.run(["sudo", "-n", "-l", "-U", user], sudo=True)
-    if res.code == 127 and not system_scoped(ctx.ex).which("sudo"):
+    system = system_scoped(ctx.ex)
+    if (
+        res.code == 127
+        and not (system.which("sudo") or system.which("sudo-rs"))
+        and not os.path.lexists(_SUDOERS)
+    ):
         # A root login on a host without the sudo package: there is no sudo to give
         # anybody a right, and no sudoers file that is read.
         log.info(f"{user}: this machine has no sudo, so the account has no sudo rights")

@@ -529,7 +529,8 @@ def run_as_account(
     *drop* defaults to ``become_account``; a test passes one that changes no privilege.
     *relay* receives each cleaned line of the child's output (default: the log, prefixed
     with the account's name). *scope* confines the child before it starts (it waits for
-    that) and is killed when the phase is over, however it ended.
+    that) and is killed when the phase is over, however it ended; so is the child's
+    process group, which is all there is to kill on a host without systemd.
 
     The parent may be interrupted (Ctrl-C) or stopped (SIGTERM, SIGHUP): the child's
     process group and scope are killed and the child is reaped before the parent exits.
@@ -574,6 +575,12 @@ def run_as_account(
             code = _supervise(pid, read_end, timeout, _Relay(relay))
         finally:
             os.close(read_end)
+            # What the work left running. The child is reaped, so only its group is
+            # signalled, never the bare pid (which may be another process by now): a
+            # group id is not given out again while a member lives. Without a scope
+            # (no systemd) this is all that ends a helper the work did not wait for.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pid, signal.SIGKILL)
             if scope is not None:
                 scope.kill()
     if code is None:
