@@ -413,7 +413,7 @@ def test_a_failing_keygen_is_reported(home: Path, tmp_path: Path) -> None:
     step, key = _ensure(bindir)
 
     assert (step.state, key, step.fix) == ("needed", "", "")
-    assert "could not make a key" in step.detail
+    assert "could not make a key" in step.detail and step.failed is True
     assert not (home / ".ssh" / "id_ed25519").exists()
 
 
@@ -426,14 +426,20 @@ def test_a_stalled_ssh_keygen_is_stopped(
 ) -> None:
     bindir = tmp_path / "bin"
     _stub_keygen(bindir, stall=stall)
-    monkeypatch.setattr(gitkey, "KEYGEN_TIMEOUT", 0.3)
+    # Long enough for the stand-in to start and record its call on a busy machine.
+    monkeypatch.setattr(gitkey, "KEYGEN_TIMEOUT", 2.0)
     started = time.monotonic()
 
     step, key = _ensure(bindir)
 
-    assert time.monotonic() - started < 10
+    assert time.monotonic() - started < 15
     assert (step.state, key, step.fix) == ("needed", "", "")
-    assert "stalled" in step.detail
+    assert "stalled" in step.detail and step.failed is True
+    # The limit that fired is named: one ssh-keygen call's, not the whole step's.
+    assert "the 2s limit of one ssh-keygen call" in step.detail
+    assert "whole step" not in step.detail
+    # And the call that stalled was the one reached: `show` is the `-y` call.
+    assert (bindir / "argv-y").exists() == (stall == "show")
 
 
 def test_a_stalled_child_is_stopped(
@@ -455,6 +461,7 @@ def test_a_stalled_child_is_stopped(
     assert time.monotonic() - started < 10
     assert (step.state, key, step.fix) == ("needed", "", "")
     assert "stalled" in step.detail and "runner" in step.detail
+    assert "the 0s limit of the whole step" in step.detail and step.failed is True
 
 
 def test_the_step_has_a_short_limit_of_its_own(
@@ -755,6 +762,7 @@ def test_keygen_present_installs_no_package(home: Path, tmp_path: Path) -> None:
 def test_keygen_still_missing_after_the_install_is_reported(
     home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(iso, "require_readable", lambda acct, paths, **kw: None)
     monkeypatch.setattr(
         iso, "run_as_account",
         lambda *a, **kw: pytest.fail("ran as the account without ssh-keygen"),
@@ -765,6 +773,7 @@ def test_keygen_still_missing_after_the_install_is_reported(
 
     assert (step.state, key) == ("needed", "")
     assert step.fix == "sudo dnf install -y openssh"
+    assert step.failed is True  # the install was tried and did not take
 
 
 # --- its scope --------------------------------------------------------------------------
@@ -822,3 +831,104 @@ def test_an_account_that_does_not_exist_is_reported(
     step, key = _ensure(bindir)
 
     assert (step.state, key, step.fix) == ("needed", "", "")
+
+
+# --- the deferred minors ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["-rf", "a b", "../etc", "", "run\x1bner", "%wheel", "#0"])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_name_that_is_not_an_account_name_goes_nowhere(
+    monkeypatch: pytest.MonkeyPatch, name: str, dry_run: bool
+) -> None:
+    monkeypatch.setattr(gitkey, "_caller_problem", lambda: pytest.fail("went on"))
+    monkeypatch.setattr(pwd, "getpwnam", lambda n: pytest.fail("looked the name up"))
+    _no_fork(monkeypatch)
+    ex = FakeExecutor()
+
+    step, key = gitkey.ensure(Ctx(os=FEDORA, ex=ex, dry_run=dry_run), name)
+
+    assert (step.state, key, step.fix, step.failed) == ("needed", "", "", False)
+    assert ex.calls == [] and (not name or name not in step.detail)
+
+
+def test_a_private_key_file_over_the_size_cap_is_unusable_not_a_stall(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bindir = tmp_path / "bin"
+    _stub_keygen(bindir, stall="show")  # would stall if it were given the file
+    monkeypatch.setattr(gitkey, "KEYGEN_TIMEOUT", 0.3)
+    key = _plant(home, "x" * (gitkey.MAX_KEY_BYTES + 1))
+
+    step, pub = _ensure(bindir)
+
+    _unusable(step, pub)
+    assert "stalled" not in step.detail and step.failed is False
+    assert not (bindir / "argv-y").exists()  # ssh-keygen never saw it
+    assert key.stat().st_size == gitkey.MAX_KEY_BYTES + 1  # and it was left as it is
+    assert gitkey.MAX_KEY_BYTES == 64 * 1024
+
+
+def test_what_can_refuse_is_asked_before_a_package_is_installed(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unreadable(acct: Account, paths: list[Path], **kw: object) -> None:
+        raise AccountsError("runner cannot read the code")
+
+    monkeypatch.setattr(iso, "require_readable", unreadable)
+    ex = FakeExecutor()
+
+    step, key = _ensure(tmp_path / "no-keygen-here", ex=ex)
+
+    assert (step.state, key, step.failed) == ("needed", "", False)
+    assert step.detail == "runner cannot read the code"
+    assert ex.calls == []  # no package index refresh, no install
+
+    def no_such(name: str) -> object:
+        raise KeyError(name)
+
+    monkeypatch.setattr(pwd, "getpwnam", no_such)
+    step, key = _ensure(tmp_path / "no-keygen-here", ex=ex)
+    assert step.state == "needed" and ex.calls == []
+
+
+def test_the_stall_clock_starts_at_the_child_not_at_the_checks_before_it(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow check before the child (a package install, the readable probe) must not
+    turn another error of the child's into "stalled"."""
+    bindir = tmp_path / "bin"
+    _stub_keygen(bindir)
+    monkeypatch.setattr(gitkey, "STEP_TIMEOUT", 0.2)
+
+    def slow(acct: Account, paths: list[Path], **kw: object) -> None:
+        time.sleep(0.4)  # longer than the whole step's limit
+
+    def refused(*a: object, **kw: object) -> int:
+        raise AccountsError("could not fork")
+
+    monkeypatch.setattr(iso, "require_readable", slow)
+    monkeypatch.setattr(iso, "run_as_account", refused)
+
+    step, key = _ensure(bindir)
+
+    assert (step.state, key) == ("needed", "")
+    assert step.detail == "could not fork" and "stalled" not in step.detail
+
+
+def test_an_openssh_install_refused_to_keep_what_is_installed_is_not_failed(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from devboost.exec.primitives import pkg
+
+    def refuse(ctx: Ctx, *a: object, **kw: object) -> None:
+        raise pkg.WouldChangeInstalled("apt", "apt-get install", "would upgrade: libssl3")
+
+    monkeypatch.setattr(pkg, "refresh_index_once", lambda ctx: None)
+    monkeypatch.setattr(pkg, "install", refuse)
+
+    step, key = _ensure(tmp_path / "no-keygen-here", os_info=OsInfo("debian", "debian", "x86_64"))
+
+    assert (step.state, key, step.failed) == ("needed", "", False)
+    assert "would upgrade: libssl3" in step.detail
+    assert step.fix == "sudo apt-get install -y openssh-client"

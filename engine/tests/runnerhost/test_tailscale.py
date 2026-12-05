@@ -330,7 +330,7 @@ def test_a_key_join_that_times_out_waiting_for_approval_is_needed(
     step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex))
     assert (step.state, step.fix) == ("needed", fix)
     assert step.detail.startswith("installed") and state in step.detail
-    assert "admin console" in step.detail
+    assert "admin console" in step.detail and step.failed is False
     assert ex.calls[6:] == [STATUS]
 
 
@@ -343,6 +343,7 @@ def test_ctrl_c_during_the_key_join_ends_the_step_not_the_run(
     ex = Interrupted(answers={**MKTEMP, **_answers("tailscale", state)})
     step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex))  # no KeyboardInterrupt comes out
     assert step.state == "needed" and said in step.detail
+    assert step.failed is False  # the sign-in is the owner's to finish
     assert "tskey-abc" not in step.detail + step.fix
 
 
@@ -387,7 +388,7 @@ def test_a_sign_in_that_was_not_finished_is_needed(
         **MKTEMP, **_answers("tailscale", "NeedsLogin"), ("tailscale", "up"): Result(code),
     })
     step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex))
-    assert (step.state, step.fix) == ("needed", SIGN_IN)
+    assert (step.state, step.fix, step.failed) == ("needed", SIGN_IN, False)
     assert ex.calls == [*INSTALL, UP]
 
 
@@ -397,7 +398,7 @@ def test_ctrl_c_during_the_sign_in_ends_the_step_not_the_run(
     monkeypatch.setattr(tailscale, "_terminal", lambda: True)
     ex = Interrupted(answers={**MKTEMP, **_answers("tailscale", "NeedsLogin")})
     step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex))  # no KeyboardInterrupt comes out
-    assert (step.state, step.fix) == ("needed", SIGN_IN)
+    assert (step.state, step.fix, step.failed) == ("needed", SIGN_IN, False)
     assert "interrupted" in step.detail
     assert ex.calls == [*INSTALL, UP]
 
@@ -468,3 +469,56 @@ def test_the_sign_in_link_needs_a_terminal_on_stderr(
     monkeypatch.setattr("sys.stderr", _Stream(stderr))
     monkeypatch.setenv("DEVBOOST_NONINTERACTIVE", off)
     assert tailscale._terminal() is seen
+
+
+# ── this machine's name in its tailnet ───────────────────────────────────────
+def _named(state: str, me: object) -> Result:
+    return Result(0, stdout=json.dumps({"BackendState": state, "Self": me}))
+
+
+@pytest.mark.parametrize(
+    ("status", "name"),
+    [
+        (_named("Running", {"DNSName": "builder.tailnet.example."}), "builder.tailnet.example"),
+        (_named("Running", {"DNSName": "builder.tailnet.example"}), "builder.tailnet.example"),
+        (_named("NeedsLogin", {"DNSName": "builder.tailnet.example."}), ""),
+        (_named("Stopped", {"DNSName": "builder.tailnet.example."}), ""),
+        (_named("Running", {"DNSName": ""}), ""),
+        (_named("Running", {"DNSName": "."}), ""),
+        (_named("Running", {"DNSName": "a b; reboot."}), ""),
+        (_named("Running", {"DNSName": "host\x1b[31m.example."}), ""),
+        (_named("Running", {"DNSName": "-host.example."}), ""),
+        (_named("Running", {"DNSName": "h\u00f6st.example."}), ""),
+        (_named("Running", {"DNSName": 7}), ""),
+        (_named("Running", "builder"), ""),
+        (_named("Running", None), ""),
+        (Result(0, stdout="not json"), ""),
+        (Result(0, stdout='["Running"]'), ""),
+        (Result(1, stdout=json.dumps({"BackendState": "Running"})), ""),
+    ],
+)
+def test_dns_name_is_a_plain_name_of_a_running_node_or_empty(
+    machine: Path, status: Result, name: str
+) -> None:
+    cli = _put(machine, "/usr/bin/tailscale")
+    ex = Scripted(answers={(cli, "status", "--json"): status})
+    assert tailscale.dns_name(Ctx(os=UBUNTU, ex=ex)) == name
+    assert ex.calls == [[cli, "status", "--json"]]  # one read, nothing else
+
+
+def test_dns_name_is_empty_without_tailscale_and_asks_on_the_system_path_only() -> None:
+    ex = Scripted()
+    assert tailscale.dns_name(Ctx(os=UBUNTU, ex=ex)) == ""
+    assert ex.calls == []
+
+    class Unscopable:
+        """Not a fake and cannot confine itself: must be refused, never used as it is."""
+
+        def run(self, argv: object, **kw: object) -> Result:
+            raise AssertionError("ran on an unscoped executor")
+
+        def which(self, cmd: str) -> bool:
+            raise AssertionError("looked up on an unscoped executor")
+
+    with pytest.raises(TypeError):
+        tailscale.dns_name(Ctx(os=UBUNTU, ex=Unscopable()))

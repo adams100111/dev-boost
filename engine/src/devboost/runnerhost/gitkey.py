@@ -35,7 +35,12 @@ from devboost.accounts import isolated as iso
 from devboost.accounts.config import AccountsError
 from devboost.core.errors import InstallError, UnsupportedOS
 from devboost.core.osinfo import OsMap
-from devboost.exec.executor import SYSTEM_PATH, AccountExecutor, RootExecutor
+from devboost.exec.executor import (
+    SYSTEM_PATH,
+    AccountExecutor,
+    RootExecutor,
+    account_name_problem,
+)
 from devboost.exec.primitives import pkg
 from devboost.model import Ctx
 from devboost.runnerhost import Step
@@ -65,6 +70,10 @@ _BLOB_HEAD = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"
 #: One line: the type, that field, and an optional tail of at most 64 printable ASCII
 #: characters after one space (a comment), which is dropped. Bytes, explicit classes.
 _LINE = re.compile(rb"ssh-ed25519 ([A-Za-z0-9+/]{68})(?: [\x20-\x7e]{0,64})?\n?")
+
+#: The largest private key file ``ssh-keygen -y`` is given; an ed25519 one is about
+#: 400 bytes. A larger file is not a usable key, and reading it is not waited for.
+MAX_KEY_BYTES = 64 * 1024
 
 #: The most the child sends back; the longest line ``parse`` takes is 146 bytes.
 _MAX_SENT = 512
@@ -125,9 +134,11 @@ def _in_account(keygen: str, account: str, home: str, limit: float) -> int:
             return _KEYGEN_FAILED
         code = _CREATED
     try:
-        if not stat.S_ISREG(os.stat(key).st_mode):  # a directory, a FIFO (would block)
-            return _UNUSABLE
+        st = os.stat(key)
     except OSError:
+        return _UNUSABLE
+    # A directory, a FIFO (would block), or a file ssh-keygen would spend its time on.
+    if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_KEY_BYTES:
         return _UNUSABLE
     # ssh-keygen(1): "-y  This option will read a private OpenSSH format file and print
     # an OpenSSH public key to stdout." It asks for a passphrase when the key has one;
@@ -144,10 +155,11 @@ def _in_account(keygen: str, account: str, home: str, limit: float) -> int:
     return code
 
 
-def _needed(why: str, fix: str = "") -> tuple[Step, str]:
+def _needed(why: str, fix: str = "", *, failed: bool = False) -> tuple[Step, str]:
     """No ``fix`` here ever runs anything as the account or touches its home: a process
-    of the account on the owner's terminal is what this module refuses for itself."""
-    return Step(NAME, "needed", why, fix), ""
+    of the account on the owner's terminal is what this module refuses for itself.
+    *failed*: this run tried to install the tool or make the key and that did not take."""
+    return Step(NAME, "needed", why, fix, failed=failed), ""
 
 
 def _caller_problem() -> str | None:
@@ -184,34 +196,50 @@ def ensure(
     """Give *account* an SSH key of its own when it has none; return the step and the
     public key (empty when there is none to show). *search* is where ``ssh-keygen`` is
     looked for."""
+    problem = account_name_problem(account)
+    if problem is not None:  # before the name goes anywhere, a message included
+        return _needed(f"the git key step was given no usable account name ({problem})")
     if ctx.dry_run:
         return Step(NAME, "would-install", f"an SSH key for {account}, if it has none"), ""
     problem = _caller_problem()
     if problem is not None:
         return _needed(problem)  # before anything is installed or forked
+    try:  # what can refuse, before a package is installed for a step that cannot run
+        acct = iso.lookup(account)
+        env = iso.account_env(acct, os.environ)
+        iso.open_unpack_dir()
+        iso.require_readable(acct, _code_paths(), env=env)
+    except AccountsError as exc:
+        return _needed(str(exc))
     host = Ctx(os=ctx.os, ex=RootExecutor(ctx.ex), force=ctx.force)
     keygen = _find_keygen(search)
+    refused, tried = "", False
     if keygen is None:
         try:
             pkg.refresh_index_once(host)
             with pkg.keeping_services():
                 pkg.install(host, _OPENSSH)
-        except (InstallError, UnsupportedOS):
-            pass  # said below, with the command
+            tried = True
+        except pkg.WouldChangeInstalled as exc:
+            # Refused before it was tried, to leave what is installed alone: the
+            # owner's call, not a change of this run's that did not take.
+            refused = f": installing it {exc.reason}, so nothing was installed"
+        except InstallError:
+            tried = True  # said below, with the command
+        except UnsupportedOS:
+            pass  # no package manager known here: nothing was tried
         keygen = _find_keygen(search)
     if keygen is None:
         return _needed(
-            "ssh-keygen is not on this machine and could not be installed",
+            f"ssh-keygen is not on this machine and could not be installed{refused}",
             _OPENSSH_FIX.get(ctx.os) or "",
+            failed=tried,
         )
     limit, each = STEP_TIMEOUT, KEYGEN_TIMEOUT
     lines: list[str] = []
-    started = time.monotonic()
+    fired = f"the {each:.0f}s limit of one ssh-keygen call"  # the child's own report
+    started = time.monotonic()  # the clock of the stall check: nothing before the child
     try:
-        acct = iso.lookup(account)
-        env = iso.account_env(acct, os.environ)
-        iso.open_unpack_dir()
-        iso.require_readable(acct, _code_paths(), env=env)
         code = iso.run_as_account(
             acct, lambda: _in_account(keygen, acct.name, acct.home, each),
             env=env, timeout=limit,
@@ -225,13 +253,12 @@ def ensure(
             ),
         )
     except AccountsError as exc:
-        if time.monotonic() - started >= limit:
-            code = _STALLED
-        else:
+        if time.monotonic() - started < limit:
             return _needed(str(exc))
+        code, fired = _STALLED, f"the {limit:.0f}s limit of the whole step"
     stalled = (
-        f"{account}'s own processes stalled the key step (it was stopped after "
-        f"{limit:.0f}s); nothing was returned"
+        f"{account}'s own processes stalled the key step (it was stopped at {fired}); "
+        "nothing was returned"
     )
     unusable = (
         f"{account}'s ~/.ssh/id_ed25519 is not a usable key (an ed25519 private key "
@@ -249,7 +276,9 @@ def ensure(
         _KEYGEN_FAILED: f"ssh-keygen could not make a key in {account}'s ~/.ssh",
     }
     if code in failures:
-        return _needed(failures[code])
+        # A stall and a keygen that failed are changes this run tried; a key or a
+        # directory found unusable was found, and left alone.
+        return _needed(failures[code], failed=code in (_STALLED, _KEYGEN_FAILED))
     if code not in (_KEPT, _CREATED):
         return _needed(f"could not work as {account} (status {code})")
     key = ""

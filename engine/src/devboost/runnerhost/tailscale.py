@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -43,6 +44,9 @@ UNITS: tuple[str, ...] = ("tailscaled.service", "snap.tailscale.tailscaled.servi
 STATE_PATHS: tuple[str, ...] = (
     "/var/lib/tailscale", "/run/tailscale/tailscaled.sock", "/sys/class/net/tailscale0",
 )
+
+#: A plain DNS name, the only thing ``dns_name`` hands on to be printed in a command.
+_DNS_NAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
 
 _UP = "sudo tailscale up --ssh"
 #: up.go: "maximum amount of time to wait for tailscaled to enter a Running state;
@@ -151,6 +155,21 @@ def ssh_ready(ctx: Ctx) -> bool:
     return _state(ctx, cli) == "Running" and _ssh(ctx, cli) == "on"
 
 
+def dns_name(ctx: Ctx) -> str:
+    """This machine's name in its tailnet (``Self.DNSName`` of the status), without the
+    trailing dot. Empty when Tailscale is not running or the name is anything but a
+    plain DNS name (letters, digits, dots, dashes). Reads only."""
+    ctx = _scoped(ctx)
+    cli = _cli(ctx)
+    status = _json(ctx, [cli, "status", "--json"]) if cli else {}
+    me = status.get("Self")
+    name = me.get("DNSName") if isinstance(me, dict) else None
+    if status.get("BackendState") != "Running" or not isinstance(name, str):
+        return ""
+    name = name.removesuffix(".")
+    return name if _DNS_NAME.fullmatch(name) else ""
+
+
 def _ssh_detail(ctx: Ctx, cli: str) -> str:
     ssh = _ssh(ctx, cli)
     if ssh == "on":
@@ -199,6 +218,11 @@ def ensure(ctx: Ctx) -> Step:
     # so its apt-get inherits this and needrestart's hook restarts nothing.
     run_script(ctx, "tailscale", server.TS_INSTALL_URL, "sh", env=pkg.KEEP_SERVICES_ENV)
     cli = _cli(ctx) or "tailscale"
+    # A sign-in this run started and that did not finish (interrupted, or timed out
+    # waiting for the owner or for an admin's approval) is not a failure of the run
+    # (``Step.failed`` stays false): Tailscale is installed, nothing was left half done,
+    # and the sign-in is the owner's to finish, with the command in the row. A join
+    # that errors for another reason raises, which is a failure.
     key = server.secret(ctx, "TAILSCALE_AUTHKEY")
     if key:
         # Ctrl-C ends this step, not the whole run.
