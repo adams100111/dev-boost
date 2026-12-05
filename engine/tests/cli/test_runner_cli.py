@@ -927,7 +927,7 @@ def test_a_frozen_binary_outside_the_stage_dir_runs_itself_again_from_it(
     assert result.exit_code == 3  # the staged run's own status
     assert len(made) == 1
     assert spies.ex.calls == [[str(STAGED), "runner", "--ssh-key", KEY]]
-    assert spies.ex.cwds == [None]  # the same arguments in the same directory
+    assert spies.ex.cwds == [Path.cwd()]  # the same arguments in the same directory
     assert spies.steps() == []  # every step is the staged process's
     assert os.environ[pkg.KEEP_SERVICES_VAR] == "1"  # which inherits this
 

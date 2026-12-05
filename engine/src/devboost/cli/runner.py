@@ -367,7 +367,9 @@ def _restage(ctx: Ctx) -> None:
     except AccountsError as exc:
         log.error(f"runner: {log.printable(str(exc), one_line=True)}. Nothing was changed.")
         raise typer.Exit(1) from None
-    raise typer.Exit(ex.run([str(staged), *sys.argv[1:]], interactive=True).code)
+    # A system-scoped command starts in / unless told otherwise.
+    again = ex.run([str(staged), *sys.argv[1:]], interactive=True, cwd=Path.cwd())
+    raise typer.Exit(again.code)
 
 
 def _print_recipe(user: ManagedUser, containers: str, order: list[str]) -> None:
