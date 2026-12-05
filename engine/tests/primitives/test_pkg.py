@@ -499,13 +499,13 @@ def test_the_simulation_parser_reads_what_apts_source_prints() -> None:
         "Conf docker-ce (5:27.0.3-1~ubuntu.24.04~noble Docker CE:noble [arm64])\n"
     )
     assert pkg.apt_simulated(out) == (
-        ["libc6", "iptables", "tzdata", "newer"], ["runc", "old-thing:i386"], 1,
+        ["libc6", "iptables", "tzdata", "newer"], ["runc", "old-thing:i386"], 1, [],
     )
     newer_apt = (
         "Summary:\n  Upgrading: 0, Installing: 1, Removing: 0, Not Upgrading: 4\n"
         "Inst git (1:2.47 Debian:13/trixie [arm64])\n"
     )
-    assert pkg.apt_simulated(newer_apt) == ([], [], 1)
+    assert pkg.apt_simulated(newer_apt) == ([], [], 1, [])
 
 
 # apt's own expectations of `aptget install … -s`, verbatim from its test suite
@@ -552,9 +552,9 @@ Conf foobar (1.0 stable [i386])
 
 
 def test_the_simulation_parser_reads_apts_own_expected_output() -> None:
-    assert pkg.apt_simulated(_APT_UPGRADES) == (["libc6"], [], 1)
-    assert pkg.apt_simulated(_APT_REMOVES) == ([], ["libc6"], 2)
-    assert pkg.apt_simulated(_APT_ADDS) == ([], [], 1)
+    assert pkg.apt_simulated(_APT_UPGRADES) == (["libc6"], [], 1, [])
+    assert pkg.apt_simulated(_APT_REMOVES) == ([], ["libc6"], 2, [])
+    assert pkg.apt_simulated(_APT_ADDS) == ([], [], 1, [])
 
 
 def test_a_keep_mode_apt_install_with_nothing_to_install_runs_no_install(
@@ -676,3 +676,107 @@ def test_apt_add_repo_keeps_files_that_were_there_before_it(
     with pytest.raises(InstallError):
         pkg.manager_for(UBUNTU).add_repo(Ctx(os=UBUNTU, ex=ex), _BAD_REPO)
     assert ex.calls[-1] == ["sudo", "apt-get", "update"]
+
+
+# ---------------------------------------------------------------------------
+# Final review: an armored key needs no gpg; a half-configured package; pacman's 404
+# ---------------------------------------------------------------------------
+
+_ASC_REPO = AptRepo(
+    list_line="deb [signed-by=/etc/apt/keyrings/example-com.asc] https://example.com/apt s main",
+    key_url="https://example.com/gpg",
+)
+
+
+def test_a_source_that_names_an_armored_key_fetches_it_as_it_is_without_gpg() -> None:
+    ex = FakeExecutor()
+    pkg.manager_for(UBUNTU).add_repo(Ctx(os=UBUNTU, ex=ex), _ASC_REPO)
+    assert ex.calls == [
+        ["sudo", "install", "-m", "0755", "-d", "/etc/apt/keyrings"],
+        ["sudo", "curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "-o",
+         "/etc/apt/keyrings/example-com.asc", "https://example.com/gpg"],
+        ["sudo", "chmod", "a+r", "/etc/apt/keyrings/example-com.asc"],
+        ["sudo", "tee", "/etc/apt/sources.list.d/example-com.list"],
+        ["sudo", "apt-get", "update"],
+    ]
+    assert pkg.Apt().repo_files_absent(_ASC_REPO) == [
+        "/etc/apt/keyrings/example-com.asc", "/etc/apt/sources.list.d/example-com.list",
+    ]
+
+
+def test_keep_mode_leaves_a_source_that_is_already_there_as_it_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What an earlier `devboost install` wrote (a .gpg key and its list) is not written
+    again by `devboost runner`."""
+    monkeypatch.setenv(pkg.KEEP_SERVICES_VAR, "1")
+    monkeypatch.setattr("pathlib.Path.exists", lambda self: str(self).endswith(".list"))
+    ex = FakeExecutor()
+    pkg.manager_for(UBUNTU).add_repo(Ctx(os=UBUNTU, ex=ex), _ASC_REPO)
+    assert ex.calls == [["sudo", "apt-get", "update"]]
+
+
+def test_dockers_source_names_the_armored_key_only_in_keep_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from devboost.modules.docker import _docker_apt_source
+
+    ctx = Ctx(os=UBUNTU, ex=FakeExecutor())
+    line = _docker_apt_source(ctx).get(UBUNTU).list_line  # type: ignore[union-attr]
+    assert "signed-by=/etc/apt/keyrings/download-docker-com.gpg]" in line  # devboost install
+    monkeypatch.setenv(pkg.KEEP_SERVICES_VAR, "1")
+    line = _docker_apt_source(ctx).get(UBUNTU).list_line  # type: ignore[union-attr]
+    assert "signed-by=/etc/apt/keyrings/download-docker-com.asc]" in line
+
+
+_HALF = (
+    "1 not fully installed or removed.\n"
+    "0 upgraded, 1 newly installed, 0 to remove and 2 not upgraded.\n"
+    "Inst git (1:2.43 Ubuntu:24.04/noble [arm64])\n"
+    "Conf nginx-core (1.24.0-2ubuntu7 Ubuntu:24.04/noble [arm64])\n"
+    "Conf git (1:2.43 Ubuntu:24.04/noble [arm64])\n"
+)
+
+
+def test_the_simulation_names_a_package_it_would_only_configure() -> None:
+    """Left half-configured by an earlier install: the real run would configure it,
+    which can start its service."""
+    assert pkg.apt_simulated(_HALF) == ([], [], 1, ["nginx-core"])
+
+
+def test_a_keep_mode_install_that_would_configure_a_half_installed_package_is_not_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(pkg.KEEP_SERVICES_VAR, "1")
+    ex = Scripted(answers={APT_SIM: Result(0, stdout=_HALF)})
+    with pytest.raises(pkg.WouldChangeInstalled) as err:
+        pkg.install(Ctx(os=UBUNTU, ex=ex), "git")
+    assert err.value.reason == (
+        "would configure: nginx-core (installed, but left unconfigured by an earlier "
+        "install)"
+    )
+    assert not any("--no-remove" in c for c in ex.calls)
+
+
+def test_a_half_configured_package_is_not_a_reason_when_no_install_would_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Everything asked for is there: no real apt run follows, so nothing is configured."""
+    monkeypatch.setenv(pkg.KEEP_SERVICES_VAR, "1")
+    sim = (
+        "0 upgraded, 0 newly installed, 0 to remove and 2 not upgraded.\n"
+        "Conf nginx-core (1.24.0-2ubuntu7 Ubuntu:24.04/noble [arm64])\n"
+    )
+    ex = Scripted(answers={APT_SIM: Result(0, stdout=sim)})
+    pkg.install(Ctx(os=UBUNTU, ex=ex), "git")
+    assert not any("--no-remove" in c for c in ex.calls)
+
+
+def test_a_failed_pacman_install_names_the_stale_database_and_the_owners_step() -> None:
+    ex = FakeExecutor(scripts={"pacman": Result(1, stderr="error: failed retrieving file (404)")})
+    with pytest.raises(InstallError) as err:
+        pkg.install(Ctx(os=ARCH, ex=ex), "git")
+    text = str(err.value)
+    assert "404" in text and "`sudo pacman -Syu`" in text
+    assert "upgrades the whole system" in text and "never runs it" in text
+    assert not any("-Sy" in arg for c in ex.calls for arg in c)

@@ -313,7 +313,10 @@ def _install(
             raise _install_failed(
                 command, res.code,
                 f"could not be started: the temporary directory {os.path.dirname(tmp)} "
-                "does not allow running programs (it may be mounted noexec)",
+                "does not allow running programs (it may be mounted noexec). Run this "
+                "command again with TMPDIR set to a root-owned directory that can run "
+                "programs and that other users can enter: `sudo env TMPDIR=<directory> "
+                "devboost runner`",
                 res.stderr, present(),
             )
         if not res.ok:
@@ -357,11 +360,11 @@ def ensure(
     sha256 = nix_installer_pin().sha256.get(ctx.os.arch)
     if sha256 is None:
         raise UnsupportedOS(f"no pinned Nix installer binary for {ctx.os.arch!r}")
+    if ctx.dry_run:  # before the root check: a dry run says what the real run would do
+        return Step("nix", "would-install", "Determinate Nix, multi-user, by its installer")
     if os.geteuid() != 0:
         # As a user the installer re-runs itself through sudo, from that user's temp dir.
         return Step("nix", "needed", "installing Nix needs root; run this as root")
-    if ctx.dry_run:
-        return Step("nix", "would-install", "Determinate Nix, multi-user, by its installer")
     _install(ctx, ctx.os.arch, sha256, nix_root, present)
     return Step("nix", "installed", "Determinate Nix, multi-user, flakes on")
 

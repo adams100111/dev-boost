@@ -404,13 +404,13 @@ def test_arch_never_installs_through_the_omarchy_helper() -> None:
 
 
 def _apt_calls(base: str) -> list[list[str]]:
-    key = (
-        "mkdir -p /etc/apt/keyrings && "
-        f"curl -fsSL https://download.docker.com/linux/{base}/gpg "
-        "| gpg --dearmor --yes -o /etc/apt/keyrings/download-docker-com.gpg"
-    )
+    key = "/etc/apt/keyrings/download-docker-com.asc"
     return [
-        ["sudo", "sh", "-c", key],
+        # As Docker's install page does it: the armored key as it is served, no gpg.
+        ["sudo", "install", "-m", "0755", "-d", "/etc/apt/keyrings"],
+        ["sudo", "curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "-o", key,
+         f"https://download.docker.com/linux/{base}/gpg"],
+        ["sudo", "chmod", "a+r", key],
         ["sudo", "tee", "/etc/apt/sources.list.d/download-docker-com.list"],
         ["sudo", "apt-get", "update"],
         ["sudo", *APT_SIM, *CE],  # first asked what it would do
@@ -425,8 +425,8 @@ def test_absent_on_ubuntu_installs_the_ce_packages_without_restarting_services()
     ex = WithStdin(seq=dict(ADDS))
     assert docker.ensure(Ctx(os=UBUNTU, ex=ex)).state == "installed"
     assert ex.calls == _apt_calls("ubuntu")
-    assert ex.stdins[1] == (
-        "deb [arch=amd64,arm64 signed-by=/etc/apt/keyrings/download-docker-com.gpg]"
+    assert ex.stdins[3] == (
+        "deb [arch=amd64,arm64 signed-by=/etc/apt/keyrings/download-docker-com.asc]"
         " https://download.docker.com/linux/ubuntu noble stable\n"
     )
     assert pkg.keep_services() is False  # the switch was this call's only
@@ -436,8 +436,8 @@ def test_absent_on_debian_proper_uses_dockers_debian_repo() -> None:
     ex = WithStdin(seq=dict(ADDS))
     assert docker.ensure(Ctx(os=DEBIAN, ex=ex)).state == "installed"
     assert ex.calls == _apt_calls("debian")
-    assert ex.stdins[1] == (
-        "deb [arch=amd64,arm64 signed-by=/etc/apt/keyrings/download-docker-com.gpg]"
+    assert ex.stdins[3] == (
+        "deb [arch=amd64,arm64 signed-by=/etc/apt/keyrings/download-docker-com.asc]"
         " https://download.docker.com/linux/debian bookworm stable\n"
     )
 
@@ -453,7 +453,7 @@ def test_absent_on_debian_proper_uses_dockers_debian_repo() -> None:
 def test_an_install_that_would_touch_an_installed_package_is_not_run(
     monkeypatch: pytest.MonkeyPatch, sim: Result, why: str
 ) -> None:
-    added = ["/etc/apt/keyrings/download-docker-com.gpg",
+    added = ["/etc/apt/keyrings/download-docker-com.asc",
              "/etc/apt/sources.list.d/download-docker-com.list"]
     # Whatever the machine running this test has: Docker's source is not on it yet.
     monkeypatch.setattr(pkg.Apt, "repo_files_absent", lambda self, repo: list(added))
@@ -518,15 +518,24 @@ def test_dry_run_installs_nothing(os_info: OsInfo) -> None:
 
 
 # ── who runs it, and where ───────────────────────────────────────────────────
-@pytest.mark.parametrize("dry_run", [False, True])
-def test_without_root_nothing_is_installed(monkeypatch: pytest.MonkeyPatch, dry_run: bool) -> None:
+def test_without_root_nothing_is_installed(monkeypatch: pytest.MonkeyPatch) -> None:
     """Never through a nested sudo: the step says it needs root."""
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
     ex = Scripted()
-    step = docker.ensure(Ctx(os=UBUNTU, ex=ex, dry_run=dry_run))
+    step = docker.ensure(Ctx(os=UBUNTU, ex=ex))
     assert (step.state, step.fix) == ("needed", "")
     assert "must run as root" in step.detail
     assert ex.calls == []
+
+
+def test_a_dry_run_without_root_says_what_the_real_run_would_do(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dry run needs no root: its row is the real run's, not "needs root"."""
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    ex = Scripted()
+    step = docker.ensure(Ctx(os=UBUNTU, ex=ex, dry_run=True))
+    assert step.state == "would-install" and ex.calls == []
 
 
 def test_without_root_a_docker_that_is_there_is_still_reported(

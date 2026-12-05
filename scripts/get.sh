@@ -253,10 +253,17 @@ gs_on_signal() {
   exit "$1"
 }
 
-# gs_quote WORD… — the words as one shell line that pastes back unchanged.
+# gs_quote WORD… — the words as one shell line that pastes back unchanged, in any POSIX
+# shell (root's is often dash): a word that needs it goes in single quotes, a quote
+# inside it as '\''. Never `printf %q`, whose $'…' form only bash reads.
 gs_quote() {
-  local out="" word
-  for word in "$@"; do out="${out}$(printf '%q' "$word") "; done
+  local out="" word sq="'" esc="'\\''"
+  for word in "$@"; do
+    case "$word" in
+      '' | *[!A-Za-z0-9_@%+=:,./-]*) word="'${word//$sq/$esc}'" ;;
+    esac
+    out="${out}${word} "
+  done
   printf '%s' "${out% }"
 }
 
@@ -265,11 +272,10 @@ gs_quote() {
 # Debian with a root password), or a sudo that needs a password and no terminal to ask on
 # (`ssh host 'curl … | bash -s -- runner'`).
 gs_runner_sudo_ready() {
-  local inner
   if ! command -v sudo >/dev/null 2>&1; then
-    inner="$(gs_quote "$@" | sed "s/'/'\\\\''/g")"
     gs_err "sudo is not installed — as root, run:"
-    gs_err "  su -c '${inner}'"
+    # The whole command line is one word for su's shell: quoted once more.
+    gs_err "  su -c $(gs_quote "$(gs_quote "$@")")"
     return 1
   fi
   if ! sudo -n true 2>/dev/null && [ ! -t 0 ] && ! ( : <"$GS_TTY" ) 2>/dev/null; then

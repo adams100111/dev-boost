@@ -545,6 +545,40 @@ def test_failed_apply_exits_1_without_next_steps(
     assert "  nix: ready" in result.output and "  tailscale: ready" in result.output
 
 
+def test_a_refused_package_install_leaves_the_account_needed_with_the_owners_command(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """apt would upgrade something to install the profile's host package: not a failure
+    of the run. The account is there; the row says which install was refused, why, and
+    the owner's command. What does not need the profile still runs."""
+    from devboost.accounts import bootstrap as bs
+    from devboost.exec.primitives.pkg import WouldChangeInstalled
+
+    def refused(ctx: Ctx, user: ManagedUser, **kw: Any) -> None:
+        raise bs.HostInstallRefused(user.name, [
+            WouldChangeInstalled(
+                "apt", "apt-get install -s libatomic1", "would upgrade: libc6, libgcc-s1",
+                packages=("libatomic1",),
+            )
+        ])
+
+    monkeypatch.setattr("devboost.accounts.bootstrap.bootstrap_user", refused)
+    result = cli.invoke(app, ["runner", "--ssh-key", KEY])
+    assert result.exit_code == 0, result.output
+    row = _table(result.output)["account"]
+    assert row.startswith("still needed: runner exists")
+    assert "libatomic1" in row and "would upgrade: libc6, libgcc-s1" in row
+    assert "      sudo apt-get install libatomic1\n" in result.output
+    assert "run this command again" in row
+    # The account is there and enabled: its key, its group, the checks on it.
+    assert spies.steps() == [
+        "nix", "docker", "save", "apply", "bfq", "gitkey", "trusted", "tailscale",
+    ]
+    assert [c for c in spies.ex.calls if "usermod" in c]
+    assert GIT_KEY in result.output
+    assert "runners add" not in result.output  # not a runner yet: no profile
+
+
 # --- keys, privilege, input checks ----------------------------------------------------
 
 
@@ -967,10 +1001,11 @@ def test_a_second_run_with_everything_ready_issues_no_changing_command(spies: Sp
     spies.ex.calls.clear()
     result = cli.invoke(app, ["runner"])
     assert result.exit_code == 0, result.output
-    # The stale-sudoers prune and the group read; the account's own convergence is
+    # The group reads (before anything, and after the apply) and the stale-sudoers
+    # prune; the account's own convergence is
     # apply_user's (faked here, and pinned by its own tests).
     assert [c[:2] if c[0] == "sudo" else c[:1] for c in spies.ex.calls] == [
-        ["sudo", "find"], ["id"]
+        ["id"], ["sudo", "find"], ["id"]
     ]
     assert "still needed" not in result.output
 
@@ -1487,6 +1522,16 @@ def test_the_callers_temp_directory_is_dropped_before_any_step(
     assert "TMPDIR" not in os.environ and tempfile.tempdir is None
 
 
+def test_a_temp_directory_that_is_roots_alone_stays_for_every_step(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A machine whose /tmp is mounted noexec: the owner names a root-owned directory."""
+    monkeypatch.setattr("devboost.exec.executor.chain_problem", lambda path: None)
+    monkeypatch.setenv("TMPDIR", "/var/lib/roots-tmp")
+    assert cli.invoke(app, ["runner", "--ssh-key", KEY]).exit_code == 0
+    assert os.environ["TMPDIR"] == "/var/lib/roots-tmp" and tempfile.tempdir is None
+
+
 # --- a change that was tried and did not take ------------------------------------------
 
 
@@ -1572,7 +1617,8 @@ def test_a_settings_file_that_is_not_roots_or_not_a_file_is_ignored(tmp_path: Pa
     assert inspect.signature(rn.docker_root).parameters["owner"].default == 0
     link = tmp_path / "link.json"
     link.symlink_to(conf)
-    assert "it cannot be read" in rn.docker_root(str(link), owner=os.getuid())[1]
+    # A link in a directory that is not root's alone (a test's tmp dir) is not followed.
+    assert "it is a link" in rn.docker_root(str(link), owner=os.getuid())[1]
     fifo = tmp_path / "fifo.json"
     os.mkfifo(fifo)  # never waited on
     assert "it is not a regular file" in rn.docker_root(str(fifo), owner=os.getuid())[1]
@@ -1654,3 +1700,145 @@ def test_a_run_that_applies_stands_in_a_directory_only_root_can_write(spies: Spi
     for flag in ("--dry-run", "--no-apply"):  # nothing is started that could inherit it
         assert cli.invoke(app, ["runner", "--ssh-key", KEY, flag]).exit_code == 0
     assert spies.chdir == []
+
+
+ENDS = "this ends its sessions and jobs"
+KEY2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherKeyOfTheOwners noura@desk"
+
+
+def test_the_dry_run_says_when_a_flagless_run_takes_the_docker_group_away(
+    spies: Spies,
+) -> None:
+    """Stored `containers = "none"`, put in the docker group by hand: the real run takes
+    it out, which locks the account and ends everything it runs. Never "nothing to
+    change"."""
+    _seed(spies, _runner(containers="none"))
+    spies.ex.scripts["id"] = Result(0, stdout="runner docker\n")
+    result = cli.invoke(app, ["runner", "--dry-run"])
+    assert result.exit_code == 0, result.output
+    assert _table(result.output)["account"] == (
+        f"would install (change runner: leaves the docker group; {ENDS})"
+    )
+    assert spies.save == [] and spies.apply == []
+    assert spies.group_calls() == [["id", "-nG", "runner"]]  # read, never changed
+
+
+def test_the_dry_run_says_a_replaced_key_list_and_changed_sudo_commands(spies: Spies) -> None:
+    _seed(spies, _runner(privilege="allowlist", sudo_commands=("/usr/bin/a", "/usr/bin/b")))
+    spies.ex.scripts["id"] = Result(0, stdout="runner docker\n")
+    result = cli.invoke(
+        app, ["runner", "--dry-run", "--ssh-key", KEY2, "--sudo-cmd", "/usr/bin/a"]
+    )
+    assert result.exit_code == 0, result.output
+    assert _table(result.output)["account"] == (
+        "would install (change runner: ssh keys: the list is replaced (1 -> 1), "
+        f"sudo commands /usr/bin/a, /usr/bin/b -> /usr/bin/a; {ENDS})"
+    )
+    # A command that is only added ends nothing; the same key typed again changes nothing.
+    result = cli.invoke(
+        app, ["runner", "--dry-run", "--ssh-key", KEY, "--sudo-cmd", "/usr/bin/a",
+              "--sudo-cmd", "/usr/bin/b", "--sudo-cmd", "/usr/bin/c"],
+    )
+    assert _table(result.output)["account"] == (
+        "would install (change runner: sudo commands /usr/bin/a, /usr/bin/b -> "
+        "/usr/bin/a, /usr/bin/b, /usr/bin/c)"
+    )
+
+
+def test_the_dry_run_says_an_admin_group_given_by_hand_and_a_pending_kill(spies: Spies) -> None:
+    _seed(spies, _runner())
+    spies.ex.scripts["id"] = Result(0, stdout="runner docker wheel\n")
+    reconcile.kill_marker("runner").touch()
+    result = cli.invoke(app, ["runner", "--dry-run"])
+    assert _table(result.output)["account"] == (
+        f"would install (change runner: leaves the wheel group; {ENDS}, an earlier run "
+        f"could not end its processes; {ENDS})"
+    )
+
+
+def test_the_dry_run_of_a_take_over_says_what_the_account_loses(spies: Spies) -> None:
+    spies.existing.add("alice")
+    spies.ex.scripts["id"] = Result(0, stdout="alice docker sudo\n")
+    result = cli.invoke(
+        app, ["runner", "--dry-run", "--name", "alice", "--adopt", "--containers", "none"]
+    )
+    assert _table(result.output)["account"] == (
+        "would install (take over the existing account alice: leaves the sudo group; "
+        f"{ENDS}, leaves the docker group; {ENDS})"
+    )
+
+
+def test_the_real_run_says_the_same_line_before_the_account_is_applied(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed(spies, _runner(containers="none"))
+    spies.ex.scripts["id"] = Result(0, stdout="runner docker\n")
+    from devboost.core import log
+
+    warn = log.warn
+
+    def heard(msg: str) -> None:
+        spies.order.append(msg)
+        warn(msg)
+
+    monkeypatch.setattr(log, "warn", heard)
+    result = cli.invoke(app, ["runner"])
+    assert result.exit_code == 0, result.output
+    line = f"runner: runner changes: leaves the docker group; {ENDS}"
+    assert spies.order.count(line) == 1
+    assert spies.order.index(line) < spies.order.index("apply")
+    assert spies.apply_kw[0]["drop_groups"] == ("docker",)
+
+
+def test_groups_that_cannot_be_read_stop_the_run_before_anything_is_changed(
+    spies: Spies,
+) -> None:
+    _seed(spies, _runner())
+    spies.ex.scripts["id"] = Result(1)
+    result = cli.invoke(app, ["runner"])
+    assert result.exit_code == 1 and "Nothing was changed" in result.output
+    assert spies.save == [] and spies.apply == []
+
+
+def test_a_linked_settings_file_is_followed_only_through_roots_own_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Config management links /etc/docker/daemon.json to its own copy: read when the
+    link, its directory and the target's directory are root's alone, as the data root."""
+    me = os.getuid()
+    real = tmp_path / "managed" / "daemon.json"
+    real.parent.mkdir()
+    real.write_text('{"data-root": "/srv/docker"}')
+    link = tmp_path / "daemon.json"
+    link.symlink_to("managed/daemon.json")  # relative, as such tools write them
+    asked: list[str] = []
+    monkeypatch.setattr("devboost.accounts.isolated.chain_problem", lambda path: asked.append(path))
+    assert rn.docker_root(str(link), owner=me) == ("/srv/docker", "")
+    assert asked == [str(tmp_path), str(real.parent)]
+    # The target's directory is somebody else's to change: not followed, and said.
+    monkeypatch.setattr(
+        "devboost.accounts.isolated.chain_problem",
+        lambda path: f"{path} is writable by others than root" if "managed" in path else None,
+    )
+    where, note = rn.docker_root(str(link), owner=me)
+    assert where == rn.DOCKER_ROOT
+    assert "it is a link" in note and "is writable by others than root" in note
+    # A link that is not root's own.
+    monkeypatch.setattr("devboost.accounts.isolated.chain_problem", lambda path: None)
+    assert "it is a link that does not belong to root" in rn.docker_root(
+        str(link), owner=me + 1
+    )[1]
+    loop = tmp_path / "loop.json"
+    loop.symlink_to("loop.json")
+    assert "too many links" in rn.docker_root(str(loop), owner=me)[1]
+
+
+def test_a_machine_without_a_docker_group_says_so_and_adds_nobody(spies: Spies) -> None:
+    """Docker from a snap has no docker group: `usermod -aG docker` would only fail."""
+    spies.ex.scripts["getent"] = Result(2)
+    result = cli.invoke(app, ["runner", "--ssh-key", KEY])
+    assert result.exit_code == 0, result.output
+    row = _table(result.output)["account"]
+    assert "this machine has no docker group" in row and "cannot use Docker" in row
+    assert "Run this command again" not in row
+    assert not [c for c in spies.ex.calls if "usermod" in c or "groupadd" in c]

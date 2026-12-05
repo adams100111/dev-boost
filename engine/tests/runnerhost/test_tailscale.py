@@ -347,16 +347,38 @@ def test_ctrl_c_during_the_key_join_ends_the_step_not_the_run(
     assert "tskey-abc" not in step.detail + step.fix
 
 
-@pytest.mark.parametrize("dry_run", [False, True])
-def test_without_root_nothing_is_installed(monkeypatch: pytest.MonkeyPatch, dry_run: bool) -> None:
+def test_without_root_nothing_is_installed(monkeypatch: pytest.MonkeyPatch) -> None:
     """Never through a nested sudo: the step says it needs root."""
     _has_key(monkeypatch)
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
     ex = Scripted()
-    step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex, dry_run=dry_run))
+    step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex))
     assert (step.state, step.fix) == ("needed", "")
     assert "must run as root" in step.detail
     assert ex.calls == []
+
+
+def test_a_dry_run_without_root_says_what_the_real_run_would_do(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    ex = Scripted()
+    step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex, dry_run=True))
+    assert step.state == "would-install" and ex.calls == []
+
+
+def test_a_key_join_that_exits_non_zero_while_running_is_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`tailscale up` can end non-zero after the node is up (a warning it treats as an
+    error): the state decides, and Running is what the step is for."""
+    _has_key(monkeypatch)
+    ex = Scripted(answers={
+        **MKTEMP, **_answers("tailscale", "Running"),
+        ("tailscale", "up"): Result(1, stderr="some warning"),
+    })
+    step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex))
+    assert (step.state, step.failed) == ("installed", False)
 
 
 def test_without_root_a_tailscale_that_is_there_is_still_reported(

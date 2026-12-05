@@ -138,6 +138,18 @@ def test_set_slice_writes_dropin_reloads_and_sets_property() -> None:
     assert any(c[1:4] == ["systemctl", "set-property", "user-1005.slice"] for c in calls)
 
 
+def test_set_slice_with_an_unchanged_dropin_writes_and_reloads_nothing() -> None:
+    """A re-run: the caps are applied again, but no file is rewritten and systemd is not
+    told to read every unit file of the machine again."""
+    text = usermgmt.slice_dropin_text("4G", "50%", 200)
+    assert text is not None
+    ctx = _ctx(scripts={"cat": Result(0, stdout=text)})
+    usermgmt.set_slice(ctx, 1005, ram="4G", cpu="50%", tasks=200)
+    calls = ctx.ex.calls  # type: ignore[attr-defined]
+    assert not [c for c in calls if {"tee", "install", "daemon-reload"} & set(c)]
+    assert [c for c in calls if c[1:4] == ["systemctl", "set-property", "user-1005.slice"]]
+
+
 CONTROL = "/etc/systemd/system.control/user-1005.slice.d"
 DROPIN = "/etc/systemd/system/user-1005.slice.d/50-devboost.conf"
 RELOAD = ["sudo", "systemctl", "daemon-reload"]

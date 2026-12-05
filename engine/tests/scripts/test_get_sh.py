@@ -678,10 +678,46 @@ def test_linux_runner_without_sudo_prints_the_su_command(
     assert proc.returncode not in (0, 127)
     err = _stderr(proc)
     assert "get.sh: sudo is not installed" in err
-    assert f"  su -c '{h.installed} runner --name my\\ runner'" in err
+    assert f"  su -c '{h.installed} runner --name '\\''my runner'\\'''" in err
     assert "not found" not in err
     assert h.exec_lines() == []
     assert h.leaked_temp_dirs() == []
+
+
+def test_the_su_line_is_read_back_unchanged_by_a_posix_shell(
+    stub_path: StubPath, tmp_path: Path
+) -> None:
+    # Root's shell on such a machine is often dash: single quotes only, never bash's
+    # `$'…'`. The printed line, run by sh with a `su` that does what su does with -c,
+    # starts devboost with exactly the arguments that were given.
+    h = _linux_runner(stub_path, tmp_path)
+    (tmp_path / "stubs" / "sudo").unlink()
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for d in ("/usr/bin", "/bin"):
+        for q in Path(d).iterdir():
+            if q.name != "sudo" and not (tools / q.name).exists():
+                (tools / q.name).symlink_to(q)
+    h.env["PATH"] = f"{tmp_path / 'stubs'}:{tools}"
+    args = ["--name", "my runner", "--ssh-key", "ssh-ed25519 AAAA it's $HOME `id` \\ *", ""]
+    proc = _run_get_sh(h, "runner", *args)
+    (line,) = [ln.split(": ", 1)[1] for ln in _stderr(proc).splitlines() if "  su -c " in ln]
+    assert "$'" not in line
+    seen = tmp_path / "seen"
+    shown = tmp_path / "show-args"
+    shown.write_text(f'#!/bin/sh\nfor a in "$@"; do printf "%s\\n" "$a"; done > {seen}\n')
+    shown.chmod(0o755)
+    su = tmp_path / "su-bin" / "su"
+    su.parent.mkdir()
+    su.write_text('#!/bin/sh\n[ "$1" = -c ] && exec /bin/sh -c "$2"\n')
+    su.chmod(0o755)
+    done = subprocess.run(  # noqa: S603
+        ["/bin/sh", "-c", line.replace(str(h.installed), str(shown))],
+        env={"PATH": f"{su.parent}:/usr/bin:/bin", "HOME": "/nowhere"},
+        capture_output=True, text=True, timeout=20, check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert seen.read_text().split("\n")[:-1] == ["runner", *args]
 
 
 def _password_sudo(stub: StubPath, h: Harness) -> None:
@@ -750,7 +786,7 @@ def test_linux_runner_running_line_pastes_back(
     _real_sudo(stub_path, h)
     proc = _run_get_sh(h, "runner", "--ssh-key", "ssh-ed25519 AAAA f@l")
     assert proc.returncode == 0, _stderr(proc)
-    assert f"running: {prefix} runner --ssh-key ssh-ed25519\\ AAAA\\ f@l" in _stderr(proc)
+    assert f"running: {prefix} runner --ssh-key 'ssh-ed25519 AAAA f@l'" in _stderr(proc)
 
 
 # --------------------------------------------------------------------------- base override

@@ -56,11 +56,14 @@ def _docker_apt_source(ctx: Ctx) -> pkg.Source:
     else:
         base = "https://download.docker.com/linux/debian"
         suite = os_info.debian_codename or os_info.codename
+    # Keep mode (`devboost runner`): the armored key as Docker serves it, which needs no
+    # gpg on the machine. `devboost install` keeps the binary keyring it always wrote.
+    key = "asc" if pkg.keep_services() else "gpg"
     return OsMap(
         debian=AptRepo(
             list_line=(
                 "deb [arch=amd64,arm64"
-                " signed-by=/etc/apt/keyrings/download-docker-com.gpg]"
+                f" signed-by=/etc/apt/keyrings/download-docker-com.{key}]"
                 f" {base} {suite} stable"
             ),
             key_url=f"{base}/gpg",

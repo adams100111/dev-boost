@@ -77,7 +77,7 @@ D3 of `docs/superpowers/specs/2026-12-04-runner-profile-design.md`.
 **Produces:** `ensure(ctx: Ctx, paths: Sequence[str]) -> Step` (name `io-scheduler`)
 
 - Mirror the runners doctor so its `io-scheduler` line goes green. Read it first, read-only:
-  `/private/tmp/claude-501/-Users-abdelrahmaneltahir-repos-skills/79cc8354-6a31-451a-bd82-6a86e297d84f/scratchpad/install/skills/runners/scripts/runners`
+  the `runners` tool's own script (`skills/runners/scripts/runners` in its repository),
   lines 470-540 and `runners-agent.sh` lines 835-860 and 1485-1500 (how it finds the disks).
 - Disks: the physical disks under each existing path in *paths* (device-mapper, LVM, LUKS and btrfs
   resolved through sysfs `slaves` / `lsblk`), only those with a scheduler choice (`[` in

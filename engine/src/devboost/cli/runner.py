@@ -54,11 +54,11 @@ from devboost.core.errors import DevbootError
 from devboost.core.settings import settings
 from devboost.exec import invoker
 from devboost.exec.executor import (
-    _TEMP_ENV,
     RealExecutor,
     RootExecutor,
     _system_env,
     account_name_problem,
+    drop_unsafe_temp_env,
 )
 from devboost.exec.invoker import UnknownInvoker
 from devboost.exec.primitives import pkg
@@ -317,16 +317,22 @@ def docker_root(conf: str | None = None, *, owner: int = 0) -> tuple[str, str]:
     """(Docker's data root, why its settings file was left out or "").
 
     ``data-root`` of ``daemon.json`` when that is a regular file of *owner* (root) and a
-    small JSON object; else the default. A file that is anything else is not followed,
-    waited on or believed: the default is used and the reason comes back.
+    small JSON object; else the default. A link (config management keeps the file
+    elsewhere) is followed only when it is *owner*'s and nobody but root could have put
+    it, or a directory on the way to what it names, there (``_through_links``, as for
+    the data root). A file that is anything else is not followed, waited on or
+    believed: the default is used and the reason comes back.
     """
     conf = conf or DOCKER_CONF
 
     def odd(why: str) -> tuple[str, str]:
         return DOCKER_ROOT, f"{conf} was not used ({why}); {DOCKER_ROOT} was assumed"
 
+    target, why = _through_links(conf, owner)
+    if why:
+        return odd(why)
     try:
-        fd = os.open(conf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
     except FileNotFoundError:
         return DOCKER_ROOT, ""
     except OSError as exc:
@@ -356,6 +362,33 @@ def docker_root(conf: str | None = None, *, owner: int = 0) -> tuple[str, str]:
     if not isinstance(root, str) or not root.startswith("/") or ".." in root.split("/"):
         return odd("its data-root is not a plain absolute path")
     return os.path.normpath(root), ""
+
+
+def _through_links(path: str, owner: int) -> tuple[str, str]:
+    """(what *path* names once its links are followed, why it was not followed or "").
+
+    Each link on the way must be *owner*'s and sit in a directory reached through
+    root's directories only, and so must the file at the end: then nobody but root
+    chose where the name leads. A path that is no link comes back as it is.
+    """
+    here = path
+    for hop in range(41):
+        try:
+            st = os.lstat(here)
+        except OSError:
+            return here, ""  # not there, or not readable: the open says which
+        if not stat.S_ISLNK(st.st_mode):
+            problem = iso.chain_problem(os.path.dirname(here)) if hop else None
+            return here, f"it is a link to {here}: {problem}" if problem else ""
+        if st.st_uid != owner:
+            return "", "it is a link that does not belong to root"
+        folder = os.path.dirname(here)
+        problem = iso.chain_problem(folder)
+        if problem is not None:
+            return "", f"it is a link, and {problem}"
+        # From the real directory: only root can change where that leads.
+        here = os.path.normpath(os.path.join(os.path.realpath(folder), os.readlink(here)))
+    return "", "it goes through too many links"
 
 
 def _scheduler(
@@ -425,8 +458,17 @@ def _account(
     # What the account loses (sudo, the admin groups, the docker group) it loses in
     # apply_user, before anything runs as it; apply_user says what it really removed,
     # and on every run what sudo rights the account has from elsewhere.
+    refused: list[bs.HostInstallRefused] = []
+
+    def install_profile(c: Ctx, u: ManagedUser) -> None:
+        # The last thing apply_user does: the account is there and applied by now.
+        try:
+            bootstrap(c, u, root=root)
+        except bs.HostInstallRefused as exc:
+            refused.append(exc)
+
     if not apply_one(
-        ctx, user, bootstrap=lambda c, u: bootstrap(c, u, root=root),
+        ctx, user, bootstrap=install_profile,
         drop_groups=("docker",) if user.containers == "none" else (), check_sudo=True,
     ):
         raise AccountsError(f"{name} could not be created or updated (the error is above)")
@@ -437,6 +479,18 @@ def _account(
             f"sudo devboost accounts enable {name}",
         ), groups
     step = Step("account", "ready", name)
+    if refused:
+        # Refused before it was tried, to leave what is installed alone: the owner's
+        # call, not a change of this run's that did not take (``Step.failed``).
+        no = refused[0]
+        log.warn(f"runner: {log.printable(str(no), one_line=True)}")
+        step = Step(
+            "account", "needed",
+            f"{name} exists, with its caps and rights, but its profile was not installed: "
+            f"installing {', '.join(no.packages)} {no.reason}, so nothing was installed. "
+            "Install it yourself, then run this command again",
+            no.fix,
+        )
     if user.containers == "root-daemon" and "docker" not in groups:
         # The account is there, applied and bootstrapped whatever happens here.
         if not docker_ok:
@@ -447,8 +501,18 @@ def _account(
             )
             step = replace(
                 step,
-                detail=f"{name}; not in the docker group yet: Docker is not ready. Run "
-                "this command again once it is (no flag needed)",
+                detail=f"{step.detail}; not in the docker group yet: Docker is not ready. "
+                "Run this command again once it is (no flag needed)",
+            )
+        elif ctx.ex.run(["getent", "group", "docker"]).code == 2:  # getent(1): key not found
+            # A Docker installed as a snap creates no docker group. Not made here: who
+            # may reach an existing Docker's socket is its owner's decision.
+            step = replace(
+                step,
+                detail=f"{step.detail}; this machine has no docker group (a Docker "
+                f"installed as a snap creates none), so {name} cannot use Docker: only "
+                "root can reach its socket. Giving a group that access is your decision; "
+                "this command does not create the group",
             )
         else:
             added = ctx.ex.run(["usermod", "-aG", "docker", name], sudo=True)
@@ -458,8 +522,8 @@ def _account(
                 why = added.stderr.strip().splitlines()[-1:] or [f"exit {added.code}"]
                 step = replace(
                     step, failed=True,
-                    detail=f"{name}; adding it to the docker group failed ({why[0]}). "
-                    "Run this command again",
+                    detail=f"{step.detail}; adding it to the docker group failed "
+                    f"({why[0]}). Run this command again",
                 )
     if user.containers == "root-daemon" and "docker" in groups:
         log.warn(
@@ -535,6 +599,41 @@ def _print_recipe(user: ManagedUser, mode_from: str, order: list[str]) -> None:
     typer.echo("\n".join(lines))
 
 
+#: Said with every change that makes root lock the account and end what it runs
+#: (``reconcile.apply_user``: a right that is removed stays in a running process).
+_ENDS = "this ends its sessions and jobs"
+
+
+def _would_change(
+    stored: ManagedUser | None, user: ManagedUser, held: Collection[str], *, pending: bool
+) -> list[str]:
+    """What applying *user* changes for an account that exists, besides its caps: the
+    key list, the sudo commands, and every right ``apply_user`` would take away (with
+    what that ends). *held* are the account's groups now. Reads nothing: one list for
+    the dry run's row and for the line a real run prints before it applies."""
+    out: list[str] = []
+    if stored is not None:
+        old, new = stored.ssh_authorized_keys, user.ssh_authorized_keys
+        if old != new:
+            out.append(f"ssh keys: the list is replaced ({len(old)} -> {len(new)})")
+        old, new = stored.sudo_commands, user.sudo_commands
+        if old != new:
+            # Gone unless the new tier allows everything without a password anyway.
+            gone = set(old) - set(new) and user.privilege != "nopasswd"
+            out.append(
+                f"sudo commands {', '.join(old) or 'none'} -> {', '.join(new) or 'none'}"
+                + (f"; {_ENDS}" if gone else "")
+            )
+        if stored.privilege == "nopasswd" != user.privilege:
+            out.append(f"loses sudo without a password; {_ENDS}")
+    lost = [g for g in um.ADMIN_GROUPS if user.privilege not in ("full", "nopasswd")]
+    lost += ["docker"] if user.containers == "none" else []
+    out += [f"leaves the {group} group; {_ENDS}" for group in lost if group in held]
+    if pending:
+        out.append(f"an earlier run could not end its processes; {_ENDS}")
+    return out
+
+
 def _account_preview(
     user: ManagedUser, *, stored: ManagedUser | None, present: bool, changed: list[str],
     groups: Collection[str],
@@ -553,7 +652,10 @@ def _account_preview(
     if not present:
         return Step("account", "would-install", f"create {name}{join}")
     if stored is None:
-        return Step("account", "would-install", f"take over the existing account {name}{join}")
+        loses = f": {', '.join(changed)}" if changed else ""
+        return Step(
+            "account", "would-install", f"take over the existing account {name}{loses}{join}"
+        )
     if changed or join:
         what = ", ".join(changed) or "its caps and rights stay as they are"
         return Step("account", "would-install", f"change {name}: {what}{join}")
@@ -662,6 +764,8 @@ def provision(
     # a lookup that refuses refuses with nothing changed.
     try:
         mode, mode_from = _mode(ctx, name, asked_mode, stored, present)
+        # A read, and only for a run that shows or applies what the account loses.
+        held = um.groups_of(ctx, name) if present and (dry_run or apply) else set()
     except AccountsError as exc:
         log.error(f"runner: {log.printable(str(exc), one_line=True)}. Nothing was changed.")
         raise typer.Exit(1) from None
@@ -695,18 +799,24 @@ def provision(
         ]
         if stored.containers not in (None, mode):
             changed.append(f"containers {stored.containers} -> {mode}")
+    # Everything a real run would change or take away, known before the first write:
+    # the dry run's account row, and the line a real run prints before it applies.
+    changed += _would_change(
+        stored, user, held, pending=present and reconcile.kill_marker(name).exists()
+    )
     if applying:
         # From here every package install, by this process and by the ones it starts
         # (the staged copy, the account's bootstrap), restarts no running service, and
-        # no temporary file of root's goes to a directory the caller chose (`sudo -E`).
+        # no temporary file of root's goes to a directory the caller chose (`sudo -E`)
+        # unless that directory is root's alone (the way out of a noexec /tmp).
         os.environ[pkg.KEEP_SERVICES_VAR] = "1"
-        for var in _TEMP_ENV:
-            os.environ.pop(var, None)
+        drop_unsafe_temp_env()
         tempfile.tempdir = None  # asked again, from the environment as it is now
         _restage(ctx, root)
 
-    if changed:
-        log.info(f"runner: {name} changes: {', '.join(changed)}")
+    if changed and user.enabled:  # a disabled account's row says it stays disabled
+        say = log.warn if any(_ENDS in what for what in changed) else log.info
+        say(f"runner: {name} changes: {', '.join(changed)}")
     if adopting:
         log.warn(
             f"runner: taking over {name}: its sudo and docker rights will be set to "
@@ -738,9 +848,9 @@ def provision(
             "io-scheduler", lambda: _scheduler(ctx, user, home=True, docker=with_docker)
         )
 
+        groups = set(held)
+
         def preview() -> Step:
-            nonlocal groups
-            groups = um.groups_of(ctx, name) if present else set()
             return _account_preview(
                 user, stored=stored, present=present, changed=changed, groups=groups
             )
@@ -786,7 +896,8 @@ def provision(
         return step
 
     report.run("account", account)
-    usable = report.ok("account")
+    usable = report.ok("account")  # with its profile: a runner
+    enabled = made and user.enabled  # there to be given a key, whatever its profile
     no_account = () if made else (f"the disk under {name}'s home was not looked at: no account",)
     report.run(
         "io-scheduler",
@@ -799,7 +910,7 @@ def provision(
         step, key = gitkey.ensure(ctx, name)
         return step
 
-    if usable:
+    if enabled:
         report.run("git-key", git_key)
     else:
         why = "the account is disabled" if made else "the account step failed"

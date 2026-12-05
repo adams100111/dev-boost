@@ -206,14 +206,14 @@ def ensure(ctx: Ctx) -> Step:
         if state == "Running":
             return Step("tailscale", "ready", _ssh_detail(ctx, cli))
         return _not_running("installed but", state)
+    if ctx.dry_run:  # before the root check: a dry run says what the real run would do
+        return Step("tailscale", "would-install", "Tailscale, then the sign-in")
     if os.geteuid() != 0:  # never through a nested sudo
         return Step(
             "tailscale", "needed",
             "Tailscale is not installed, and installing it must run as root (this command "
             "was started without root)",
         )
-    if ctx.dry_run:
-        return Step("tailscale", "would-install", "Tailscale, then the sign-in")
     # As root the script calls apt-get itself (install.sh: `SUDO=""` when `id -u` is 0),
     # so its apt-get inherits this and needrestart's hook restarts nothing.
     run_script(ctx, "tailscale", server.TS_INSTALL_URL, "sh", env=pkg.KEEP_SERVICES_ENV)
@@ -230,8 +230,10 @@ def ensure(ctx: Ctx) -> Step:
             code = server.up_with_key(ctx, key, timeout=_KEY_TIMEOUT).code
         except KeyboardInterrupt:
             code = None
-        if code != 0:
-            state = _state(ctx, cli)
+        # A join that ends non-zero with the node Running did what the step is for: the
+        # state decides, below, as for a join that ended 0.
+        state = _state(ctx, cli) if code != 0 else "Running"
+        if state != "Running":
             if state == "NeedsMachineAuth":
                 return _not_running("installed;", state)
             if state == "Starting":
@@ -244,7 +246,7 @@ def ensure(ctx: Ctx) -> Step:
                 )
             if code is None:
                 return Step("tailscale", "needed", "installed; the sign-in was interrupted", _UP)
-            raise InstallError("tailscale", "tailscale up --ssh --auth-key=file:…", code)
+            raise InstallError("tailscale", "tailscale up --ssh --auth-key=file:…", code or 1)
     elif _terminal():
         # On the owner's terminal, so the sign-in link is seen. It waits for the sign-in,
         # for 15 minutes at most; Ctrl-C ends this step, not the whole run.
