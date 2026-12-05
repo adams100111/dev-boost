@@ -389,6 +389,7 @@ def test_nix_installer_pin_reads_the_block(tmp_path: Path, monkeypatch: pytest.M
         '\n[nix-installer]\nversion = "latest"\n' + _NIX_SHA,
         '\n[nix-installer]\nversion = "v3.24.5"\n' + _NIX_SHA,
         '\n[nix-installer]\nversion = "3.24.5/../x"\n' + _NIX_SHA,  # it goes into a URL root runs
+        '\n[nix-installer]\nversion = "3.24.\u0665"\n' + _NIX_SHA,  # a digit, but not an ASCII one
         '\n[nix-installer]\nversion = "3.24.5"\nurl = "https://example.invalid/nix"\n' + _NIX_SHA,
         '\n[nix-installer]\nversion = "3.24.5"\n',  # no digests: nothing to verify against
         '\n[nix-installer]\nversion = "3.24.5"\n' + _NIX_SHA.split("aarch64")[0],  # one arch

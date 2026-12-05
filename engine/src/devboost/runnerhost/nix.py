@@ -11,13 +11,17 @@ behind by a daemon that is no longer running also reads as ready here.
 
 from __future__ import annotations
 
+import errno
+import json
 import os
 import stat
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from devboost.core import log
 from devboost.core.errors import InstallError, UnsupportedOS
+from devboost.exec.executor import system_scoped
 from devboost.exec.primitives import tmpdir
 from devboost.exec.primitives.remote_script import DOWNLOAD
 from devboost.media.catalog import nix_installer_pin
@@ -60,7 +64,8 @@ _SOCKET = "var/nix/daemon-socket/socket"
 _ENABLE = "sudo systemctl enable --now"
 #: The package that ships nix-daemon.socket where the binaries come without it (Fedora's
 #: nix.spec `%files daemon`; Debian and Ubuntu's `nix-setup-systemd` file list). Arch's
-#: `nix` package ships the units itself.
+#: `nix` package ships the units itself. Fedora's is looked up by distro id, not family:
+#: RHEL, CentOS, Rocky and AlmaLinux do not carry it.
 _DAEMON_PACKAGE = {
     "fedora": "sudo dnf install nix-daemon",
     "debian": "sudo apt-get install nix-setup-systemd",
@@ -72,8 +77,19 @@ INSTALLER_ARGS = ("install", "linux", "--no-confirm")
 #: `--diagnostic-endpoint=` is not one: an empty endpoint fails to build its transport and
 #: `build_or_default` then falls back to the default endpoint.
 INSTALLER_ENV = "DETSYS_IDS_TELEMETRY=disabled"
+#: The download's limits, added to `remote_script.DOWNLOAD`'s flags: seconds to connect,
+#: seconds in all.
+DOWNLOAD_LIMITS = ("--connect-timeout", "30", "--max-time", "600")
 #: A config file larger than this is reported, not searched.
 MAX_CONF_BYTES = 1 << 20
+#: The installer's receipt is its whole plan as JSON (an SELinux policy's bytes included,
+#: `ProvisionSelinux.policy_content`); one larger than this is not read.
+MAX_RECEIPT_BYTES = 8 << 20
+#: Who must own the receipt for what it says to count: /nix/receipt.json is root's.
+RECEIPT_OWNER = 0
+#: `ActionState` (v3.24.5 `src/action/stateful.rs`), as serde writes it in the receipt.
+_DONE = ("Completed", "Skipped")
+_NOT_DONE = ("Progress", "Uncompleted")
 
 
 def installer_url(arch: str) -> str:
@@ -91,14 +107,54 @@ def _daemon_socket(nix_root: Path) -> bool:
         return False
 
 
+def _exists(path: Path) -> bool:
+    """Whether *path* is there, of any kind (the installer links its units out of /nix,
+    and a dangling link is still Nix). Only not-found is absent: a path that cannot be
+    examined (a dead FUSE or network mount, no permission) counts as present."""
+    try:
+        os.lstat(path)
+    except OSError as exc:
+        return exc.errno not in (errno.ENOENT, errno.ENOTDIR)
+    return True
+
+
 def _unit(unit: str, unit_dirs: Sequence[Path]) -> Path | None:
-    """The file systemd would load for *unit*, or None. lexists: the installer links its
-    units out of /nix, and a dangling link is still Nix."""
-    return next((d / unit for d in unit_dirs if os.path.lexists(d / unit)), None)
+    """The file systemd would load for *unit*, or None."""
+    return next((d / unit for d in unit_dirs if _exists(d / unit)), None)
 
 
-def _masked(path: Path) -> bool:
-    return path.is_symlink() and os.readlink(path) == "/dev/null"
+def _masked(path: Path) -> str:
+    """How *path* masks its unit, "" when it does not. systemd.unit(5): a unit file that
+    is empty or a link to /dev/null is masked."""
+    try:
+        st = os.stat(path)
+    except OSError:  # a dangling link masks nothing
+        return ""
+    if os.path.realpath(path) == "/dev/null":
+        return "links to /dev/null"
+    return "is empty" if stat.S_ISREG(st.st_mode) and st.st_size == 0 else ""
+
+
+def _receipt(path: Path) -> tuple[str, bool] | None:
+    """What the installer's receipt records: (the init system it was told to set up,
+    whether every action is done). None when that cannot be read from it.
+
+    The receipt is the `InstallPlan` as JSON (v3.24.5 `src/plan.rs`): `planner.init.init`
+    is "Systemd" or "None" (`--init none`, a root-only Nix), and each of `actions` has
+    its `state`. It is written when an action fails or the install is cancelled, and
+    again after the last action: so an action that is not done means a failed install.
+    """
+    text = _read(path, limit=MAX_RECEIPT_BYTES, owner=RECEIPT_OWNER)
+    try:
+        plan = json.loads(text or "")
+        init = plan["planner"]["init"]["init"]
+        states = [action["state"] for action in plan["actions"]]
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return None
+    known = isinstance(init, str) and states and all(
+        isinstance(s, str) and s in (*_DONE, *_NOT_DONE) for s in states
+    )
+    return (init, all(s in _DONE for s in states)) if known else None
 
 
 def _units_step(units: dict[str, Path]) -> Step:
@@ -110,7 +166,7 @@ def _units_step(units: dict[str, Path]) -> Step:
         return Step(
             "nix", "needed",
             f"Nix is installed but its daemon is not up: {' and '.join(masked)} is masked "
-            f"({units[masked[0]]} links to /dev/null), which is the owner's decision",
+            f"({units[masked[0]]} {_masked(units[masked[0]])}), which is the owner's decision",
         )
     return Step(
         "nix", "needed", "Nix is installed but its daemon is not up",
@@ -118,32 +174,123 @@ def _units_step(units: dict[str, Path]) -> Step:
     )
 
 
+def _recorded(nix_root: Path, units: dict[str, Path]) -> Step | None:
+    """The step for a machine whose /nix holds an installer receipt and no daemon socket,
+    read from what the receipt records. None: the units decide (a finished install)."""
+    path = nix_root / "receipt.json"
+    recorded = _receipt(path)
+    if recorded is None:
+        # Nothing is known about that install, so nothing that removes it is named.
+        enable = _units_step(units).fix if units else ""
+        return Step(
+            "nix", "needed",
+            f"{path} is there but could not be read as the Nix installer's receipt "
+            "(not a regular file of root's, too large, or not its format), so whether "
+            "that install finished cannot be told; it was left as it is"
+            + (f". If it did finish, `{enable}` brings its daemon up" if enable else ""),
+        )
+    init, finished = recorded
+    uninstaller = nix_root / "nix-installer"
+    if not finished and _exists(uninstaller):
+        return Step(
+            "nix", "needed",
+            "a Nix install on this machine did not finish (its receipt records steps "
+            "that were not completed); uninstall it, then run this again",
+            f"sudo {uninstaller} uninstall",
+        )
+    if not finished:
+        return Step(
+            "nix", "needed",
+            "a Nix install on this machine did not finish (its receipt records steps "
+            f"that were not completed) and left no uninstaller at {uninstaller}; it was "
+            "left as it is",
+        )
+    if units:
+        return None
+    if init == "None":
+        return Step(
+            "nix", "needed",
+            "this machine has a root-only Nix, installed without a daemon (`--init "
+            "none`); a runner needs multi-user Nix, so it was left as it is",
+        )
+    return Step(
+        "nix", "needed",
+        f"{path} records a finished Nix install, but neither its systemd units nor its "
+        "daemon socket are there; it was left as it is",
+    )
+
+
+def _links_into(path: Path, root: Path) -> bool:
+    return path.is_symlink() and Path(os.path.realpath(path)).is_relative_to(
+        os.path.realpath(root)
+    )
+
+
+def _present(ctx: Ctx, nix_root: Path, unit_dirs: Sequence[Path], fs_root: Path) -> Step | None:
+    """The step for a Nix that is there without a daemon socket; None when there is no
+    Nix at all. One reading of the disk for `ensure` and for a failed install's message,
+    so the two cannot disagree."""
+    units = {u: p for u in (*_SOCKETS, *_SERVICES) if (p := _unit(u, unit_dirs)) is not None}
+    if _exists(nix_root / "receipt.json"):
+        step = _recorded(nix_root, units)
+        if step is not None:
+            return step
+    if units:
+        return _units_step(units)
+    # /nix of any kind counts, an empty directory too: the installer would accept one, but
+    # it may be a mount point whose volume is not mounted, so it is the owner's to explain.
+    signs = [p for p in (nix_root, *(fs_root / s for s in SIGNS)) if _exists(p)]
+    if not signs:
+        return None
+    # The distro's package: not a link the Nix in /nix put in /usr/bin.
+    packaged = [
+        p for b in _PACKAGED if _exists(p := fs_root / b) and not _links_into(p, nix_root)
+    ]
+    package = _DAEMON_PACKAGE.get(
+        ctx.os.distro if ctx.os.family == "fedora" else ctx.os.family, ""
+    )
+    interrupted = ", an install that was interrupted" if _exists(nix_root) else ""
+    unitless = f"; {packaged[0]} comes with no daemon unit" if packaged and not package else ""
+    return Step(
+        "nix", "needed",
+        f"{signs[0]} is there but no Nix daemon is (a single-user Nix, a package "
+        f"without its daemon, one installed with no init system{interrupted}, or what an "
+        f"uninstall left){unitless}; a runner needs the multi-user daemon, so it was left "
+        "as it is",
+        f"{package} && {_ENABLE} nix-daemon.socket" if packaged and package else "",
+    )
+
+
 def _install_failed(
-    command: str, code: int, why: str, said: str, nix_root: Path
+    command: str, code: int, why: str, said: str, left: Step | None
 ) -> InstallError:
-    """The installer's failure, with what the owner does next. With `--no-confirm` a
-    failed install is not reverted: its receipt and a copy of the installer stay in /nix.
+    """The installer's failure, with what the owner does next: what the next run will
+    report (*left*). With `--no-confirm` a failed install is not reverted.
     Its output is captured, so the end of what it *said* is quoted."""
     err = InstallError("nix", command, code)
-    uninstaller = nix_root / "nix-installer"
-    remedy = (
-        f"What it installed was left in place: run `sudo {uninstaller} uninstall`, then "
-        "run this again"
-        if os.path.lexists(uninstaller)
-        else "It left no uninstaller in /nix, so there is nothing to uninstall"
-    )
+    if left is None:
+        remedy = "It left nothing of Nix on this machine, so there is nothing to uninstall"
+    else:
+        remedy = f"Now: {left.detail}" + (f" (`{left.fix}`)" if left.fix else "")
     last = log.quoted(said.strip()[-300:])
     told = f" It said: {last!r}." if last else ""
     err.args = (f"module 'nix': the Nix installer {why} ({command}).{told} {remedy}",)
     return err
 
 
-def _install(ctx: Ctx, arch: str, sha256: str, nix_root: Path) -> None:
+def _install(
+    ctx: Ctx, arch: str, sha256: str, nix_root: Path, present: Callable[[], Step | None]
+) -> None:
     """Download the pinned installer binary, check its digest, run it.
 
     The upstream shell script only picks the architecture, downloads this same binary
     and runs it; running the binary directly is what lets its digest be checked.
+
+    Everything here, the temp dir's `mktemp` and `rm` and the installer's own lookups
+    (`systemctl`, `useradd`, …) included, runs on the system PATH with root's passwd
+    home: a `sha256sum` in some `$HOME/.local/bin` never checks the digest.
     """
+    ctx = replace(ctx, ex=system_scoped(ctx.ex))
     # The installer reads its settings from NIX_INSTALLER_* (a package URL, --force, …):
     # none of the caller's reach it. `env` does it because an executor only adds variables.
     unset = [arg for name in sorted(os.environ) if name.startswith("NIX_INSTALLER")
@@ -152,7 +299,7 @@ def _install(ctx: Ctx, arch: str, sha256: str, nix_root: Path) -> None:
         binary = f"{tmp}/nix-installer"
         run = ["env", *unset, INSTALLER_ENV, binary, *INSTALLER_ARGS]
         for argv, stdin in (
-            ([*DOWNLOAD, binary, installer_url(arch)], None),
+            ([DOWNLOAD[0], *DOWNLOAD_LIMITS, *DOWNLOAD[1:], binary, installer_url(arch)], None),
             (["sha256sum", "-c", "-"], f"{sha256}  {binary}\n"),
             (["chmod", "700", binary], None),
         ):
@@ -161,14 +308,21 @@ def _install(ctx: Ctx, arch: str, sha256: str, nix_root: Path) -> None:
                 raise InstallError("nix", " ".join(argv), res.code)
         res = ctx.ex.run(run)
         command = " ".join(run)
+        if res.code == 126:  # env(1): the command was found but could not be invoked
+            raise _install_failed(
+                command, res.code,
+                f"could not be started: the temporary directory {os.path.dirname(tmp)} "
+                "does not allow running programs (it may be mounted noexec)",
+                res.stderr, present(),
+            )
         if not res.ok:
             raise _install_failed(
-                command, res.code, f"failed (exit {res.code})", res.stderr, nix_root
+                command, res.code, f"failed (exit {res.code})", res.stderr, present()
             )
         if not _daemon_socket(nix_root):
             raise _install_failed(
                 command, 1, f"exited 0 but left no daemon socket at {nix_root / _SOCKET}",
-                res.stderr, nix_root,
+                res.stderr, present(),
             )
 
 
@@ -180,36 +334,20 @@ def ensure(
     fs_root: Path = FS_ROOT,
 ) -> Step:
     """Install multi-user Nix when the machine has none; never change one that is there."""
-    determinate = any(
-        os.path.lexists(p)
-        for p in (fs_root / "usr/local/bin/determinate-nixd", nix_root / "receipt.json")
-    )
     if _daemon_socket(nix_root):
+        determinate = any(
+            _exists(p)
+            for p in (fs_root / "usr/local/bin/determinate-nixd", nix_root / "receipt.json")
+        )
         kind = "Determinate Nix, multi-user" if determinate else "multi-user"
         return Step("nix", "ready", f"{kind} (daemon socket present)")
-    found = {u: p for u in (*_SOCKETS, *_SERVICES) if (p := _unit(u, unit_dirs)) is not None}
-    uninstaller = nix_root / "nix-installer"
-    if not found and all(os.path.lexists(p) for p in (uninstaller, nix_root / "receipt.json")):
-        return Step(
-            "nix", "needed",
-            "an earlier Nix install did not finish; uninstall it, then run this again",
-            f"sudo {uninstaller} uninstall",
-        )
-    if found:
-        return _units_step(found)
-    # /nix of any kind counts, an empty directory too: the installer would accept one, but
-    # it may be a mount point whose volume is not mounted, so it is the owner's to explain.
-    signs = [p for p in (nix_root, *(fs_root / s for s in SIGNS)) if os.path.lexists(p)]
-    if signs:
-        package = _DAEMON_PACKAGE.get(ctx.os.family, "")
-        packaged = any(os.path.lexists(fs_root / b) for b in _PACKAGED)
-        return Step(
-            "nix", "needed",
-            f"{signs[0]} is there but no Nix daemon is (a single-user Nix, a package "
-            "without its daemon, one installed with no init system, or what an "
-            "uninstall left); a runner needs the multi-user daemon, so it was left as it is",
-            f"{package} && {_ENABLE} nix-daemon.socket" if packaged and package else "",
-        )
+
+    def present() -> Step | None:
+        return _present(ctx, nix_root, unit_dirs, fs_root)
+
+    found = present()
+    if found is not None:
+        return found
     if not (fs_root / SYSTEMD_RUNNING).is_dir():
         return Step(
             "nix", "needed",
@@ -218,29 +356,36 @@ def ensure(
     sha256 = nix_installer_pin().sha256.get(ctx.os.arch)
     if sha256 is None:
         raise UnsupportedOS(f"no pinned Nix installer binary for {ctx.os.arch!r}")
+    if os.geteuid() != 0:
+        # As a user the installer re-runs itself through sudo, from that user's temp dir.
+        return Step("nix", "needed", "installing Nix needs root; run this as root")
     if ctx.dry_run:
         return Step("nix", "would-install", "Determinate Nix, multi-user, by its installer")
-    _install(ctx, ctx.os.arch, sha256, nix_root)
+    _install(ctx, ctx.os.arch, sha256, nix_root, present)
     return Step("nix", "installed", "Determinate Nix, multi-user, flakes on")
 
 
-def _read(path: Path) -> str | None:
-    """The text of a regular file of at most MAX_CONF_BYTES; "" when there is nothing to
-    read (missing, or not a regular file: a FIFO or device is opened without blocking and
-    never read), None when it is larger."""
+def _read(path: Path, *, limit: int | None = None, owner: int | None = None) -> str | None:
+    """The text of a regular file of at most *limit* bytes (MAX_CONF_BYTES when not
+    given); "" when there is nothing to read (missing, or not a regular file: a FIFO or
+    device is opened without blocking and never read), None when it is larger. With
+    *owner*, a link is not followed and a file of anyone else's is nothing to read."""
+    limit = MAX_CONF_BYTES if limit is None else limit
+    follow = 0 if owner is None else os.O_NOFOLLOW
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | follow)
     except OSError:  # a missing `!include` target, or no config at all
         return ""
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or owner not in (None, st.st_uid):
         os.close(fd)
         return ""
     with os.fdopen(fd, "rb") as handle:
         try:
-            data = handle.read(MAX_CONF_BYTES + 1)
+            data = handle.read(limit + 1)
         except OSError:
             return ""
-    return None if len(data) > MAX_CONF_BYTES else data.decode("utf-8", errors="replace")
+    return None if len(data) > limit else data.decode("utf-8", errors="replace")
 
 
 def _settings(
