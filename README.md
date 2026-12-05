@@ -52,6 +52,11 @@ verifies SHA256, **installs it onto PATH** (links `devboost` into `~/.local/bin`
 curl -fsSL https://raw.githubusercontent.com/adams100111/dev-boost/main/scripts/get.sh | bash -s -- terminal devtools
 ```
 
+**Or set up a Linux machine as a test runner** (Nix, Docker, Tailscale, a capped `runner` account; installs only what is absent; see [docs/runner.md](docs/runner.md)):
+```bash
+curl -fsSL https://raw.githubusercontent.com/adams100111/dev-boost/main/scripts/get.sh | bash -s -- runner
+```
+
 **Or build a bootable USB online** (install the builder without configuring this machine, then build):
 ```bash
 curl -fsSL https://raw.githubusercontent.com/adams100111/dev-boost/main/scripts/get.sh | bash -s -- usb
