@@ -1,20 +1,27 @@
 """The BFQ disk scheduler for the disks a runner's jobs write to.
 
 Disk weights (ionice, --blkio-weight) are accepted and ignored under any other scheduler,
-so a job's disk use would not be kept behind the owner's. This mirrors `runners doctor`'s
-io-scheduler check: the same disks, the same rule line, the same module-load file.
-Nothing that already exists and is not exactly ours is changed.
+so a job's disk use would not be kept behind the owner's. The rule line and the module-load
+file are the ones `runners doctor` names, so its io-scheduler check goes green.
+
+The machine may host live services. Only the disks that hold the given paths are touched,
+never "every disk" when a path cannot be traced, and nothing that already exists and is not
+exactly ours is changed: a disk whose scheduler something else sets, a rule file with other
+content, or a file that cannot be read is reported with the owner's command.
 """
 
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
-from collections.abc import Sequence
+import stat
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
-from devboost.exec.primitives import fs
+from devboost.exec.executor import Result
 from devboost.model import Ctx
 from devboost.runnerhost import Step
 
@@ -26,36 +33,101 @@ _OUR_LINE = re.compile(
     r'ACTION=="add\|change", KERNEL=="([A-Za-z0-9_-]+)", ATTR\{queue/scheduler\}="bfq"'
 )
 _KERNEL = re.compile(r"KERNEL==\"([^\"]*)\"")
-_UUID = re.compile(r"[0-9A-Fa-f-]+")
+_PROFILE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 # Not disks to weigh: loop, ram, zram, device mapper, software RAID, optical, network block, ZFS.
 _NOT_DISKS = ("loop", "ram", "zram", "dm-", "md", "sr", "nbd", "zd")
+
+#: Who else sets a disk's scheduler: (what to tell the owner, whether it covers a disk).
+_Setter = tuple[str, Callable[[str], bool]]
 
 
 @dataclass(frozen=True)
 class Roots:
-    """Where /sys, /etc, udev's other rule trees and /dev live; tests use a tmp tree."""
+    """Where the trees this reads and writes live; tests use a tmp tree."""
 
     sys: Path = Path("/sys")
     etc: Path = Path("/etc")
-    udev_lib: Path = Path("/usr/lib/udev")
-    udev_run: Path = Path("/run/udev")
     dev: Path = Path("/dev")
+    proc: Path = Path("/proc")
+    run: Path = Path("/run")
+    usr_lib: Path = Path("/usr/lib")
+    usr_local_lib: Path = Path("/usr/local/lib")
+    lib: Path = Path("/lib")
 
 
 def _rule_line(disk: str) -> str:
     return f'ACTION=="add|change", KERNEL=="{disk}", ATTR{{queue/scheduler}}="bfq"\n'
 
 
-def _read(p: Path) -> str:
+def _show(text: str) -> str:
+    """*text* for a line the owner reads: a mount source or a path may carry control bytes."""
+    return "".join(c if c.isprintable() else "?" for c in text)[:300]
+
+
+def _all(disk: str) -> bool:
+    return True
+
+
+def _kernel_covers(pats: Sequence[str], disk: str) -> bool:
+    """Whether a rule's KERNEL== patterns match *disk*; a rule with none matches every disk."""
+    return not pats or any(fnmatch.fnmatchcase(disk, pat) for pat in pats)
+
+
+def _file_covers(target: str, disk: str) -> bool:
+    return fnmatch.fnmatchcase(f"/sys/block/{disk}/queue/scheduler", target)
+
+
+def _read(ctx: Ctx, p: Path) -> str | None:
+    """The text of *p*: "" when it is absent, None when not even root can read it.
+
+    A file the invoking user cannot open (0600 root) is read by root, so it is never taken
+    for an empty one and written over."""
     try:
         return p.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return ""
+    except OSError:
+        res = ctx.ex.run(["cat", str(p)], sudo=True)
+        return res.stdout if res.ok else None
+
+
+def _names(ctx: Ctx, d: Path) -> list[str] | None:
+    """The entries of directory *d*: none when it is absent, None when it cannot be listed."""
+    try:
+        return sorted(e.name for e in d.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError:
+        res = ctx.ex.run(["ls", "-1A", str(d)], sudo=True)
+        return sorted(res.stdout.splitlines()) if res.ok else None
+
+
+def _kind(p: Path) -> str:
+    """absent, link, there, or unknown when *p* cannot be looked at. Never follows a link."""
+    try:
+        mode = os.lstat(p).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent"
+    except OSError:
+        return "unknown"
+    return "link" if stat.S_ISLNK(mode) else "there"
+
+
+def _tee(ctx: Ctx, p: Path, content: str) -> Result:
+    return ctx.ex.run(["tee", str(p)], sudo=True, stdin=content)
+
+
+def _why(res: Result) -> str:
+    lines = res.stderr.strip().splitlines()
+    return _show(lines[-1]) if lines else f"exit {res.code}"
 
 
 def _scheduler(roots: Roots, disk: str) -> tuple[str, list[str]] | None:
     """(the scheduler in force, every one offered), or None when the disk has no choice."""
-    text = _read(roots.sys / "block" / disk / "queue" / "scheduler")
+    try:
+        text = (roots.sys / "block" / disk / "queue" / "scheduler").read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
     if "[" not in text:
         return None
     cur = re.search(r"\[([^\]]*)\]", text)
@@ -63,8 +135,8 @@ def _scheduler(roots: Roots, disk: str) -> tuple[str, list[str]] | None:
 
 
 def _blk_disks(roots: Roots, name: str, depth: int = 0) -> set[str]:
-    """The whole disks behind block device *name*: itself, a partition's disk, or a device-mapper
-    device's slaves (LUKS, LVM), followed down."""
+    """The whole disks behind block device *name*: itself, a partition's disk, or the slaves of
+    a device-mapper or software-RAID device (LUKS, LVM, md), followed down."""
     if not name or "/" in name or name.startswith(".") or depth > 8:
         return set()
     d = roots.sys / "class" / "block" / name
@@ -81,120 +153,273 @@ def _blk_disks(roots: Roots, name: str, depth: int = 0) -> set[str]:
     return {name}
 
 
-def _disks_of(ctx: Ctx, roots: Roots, path: str) -> set[str]:
+def _disks_of(ctx: Ctx, roots: Roots, path: str) -> tuple[set[str], str]:
+    """(the disks that hold *path*, "") or (nothing, why it could not be traced to a disk)."""
     p = Path(path)
-    while not p.exists() and p != p.parent:
-        p = p.parent
-    r = ctx.ex.run(["findmnt", "-n", "-o", "SOURCE,FSTYPE,UUID", "--target", str(p)])
-    fields = r.stdout.split() if r.ok else []
-    if not fields or not fields[0].startswith("/dev/"):
-        return set()
-    source = fields[0].split("[", 1)[0]
-    names = {(roots.dev / source[len("/dev/") :]).resolve().name}
-    # btrfs: df and findmnt name one member; every member holds the data.
-    if len(fields) > 1 and fields[1] == "btrfs" and len(fields) > 2 and _UUID.fullmatch(fields[2]):
-        members = roots.sys / "fs" / "btrfs" / fields[2] / "devices"
-        if members.is_dir():
-            names |= {m.name for m in members.iterdir()}
-    return {d for n in names for d in _blk_disks(roots, n)}
+    if not p.is_absolute() or ".." in p.parts:
+        return set(), "it is not a plain absolute path"
+    # Not followed: a link in the path could point this at a disk that does not hold it.
+    for part in (*reversed(p.parents), p):
+        kind = _kind(part)
+        if kind == "link":
+            return set(), f"{_show(str(part))} is a symbolic link, which is not followed"
+        if kind == "unknown":
+            return set(), f"{_show(str(part))} cannot be looked at"
+        if kind == "absent":
+            break  # not there yet: traced from the nearest existing parent
+        p = part
+    # One column, so nothing in it can be taken for another; -v keeps a btrfs subvolume or a
+    # bind mount's "[/dir]" out of it; --target answers with one filesystem at most.
+    res = ctx.ex.run(["findmnt", "-n", "-v", "-o", "SOURCE", "--target", str(p)])
+    lines = res.stdout.splitlines() if res.ok else []
+    source = lines[0].strip() if lines else ""
+    if not source:
+        return set(), f"findmnt named no source ({_why(res)})"
+    if not source.startswith("/dev/"):
+        return set(), f"its source is {_show(source)}, not a block device"
+    name = (roots.dev / source[len("/dev/") :]).resolve().name
+    names = {name}
+    # btrfs: findmnt names one member; every member holds the data. The kernel lists them.
+    for members in (roots.sys / "fs" / "btrfs").glob("*/devices"):
+        held = {m.name for m in members.iterdir()}
+        if name in held:
+            names |= held
+    disks = {d for n in names for d in _blk_disks(roots, n)}
+    disks = {d for d in disks if _DISK.fullmatch(d) and not d.startswith(_NOT_DISKS)}
+    if not disks:
+        return set(), f"{_show(source)} is not on a disk whose scheduler can be set"
+    return disks, ""
 
 
-def _real_disks(roots: Roots) -> set[str]:
-    return {
-        d.name
-        for d in (roots.sys / "block").glob("*")
-        if not d.name.startswith(_NOT_DISKS) and _scheduler(roots, d.name) is not None
-    }
-
-
-def _foreign_rule(roots: Roots, disk: str) -> Path | None:
-    """An udev rule that is not ours and sets queue/scheduler for *disk*."""
-    ours = roots.etc / "udev" / "rules.d" / _RULE_NAME
-    for tree in (roots.etc / "udev", roots.udev_lib, roots.udev_run):
-        for f in sorted((tree / "rules.d").glob("*.rules")):
-            if f == ours:
+def _udev_setters(ctx: Ctx, roots: Roots, ours: Path) -> list[_Setter]:
+    out: list[_Setter] = []
+    seen: set[Path] = set()
+    for tree in (roots.etc, roots.usr_lib, roots.run, roots.usr_local_lib, roots.lib):
+        d = tree / "udev" / "rules.d"
+        if d.resolve() in seen:  # /lib is /usr/lib on a merged-usr system
+            continue
+        seen.add(d.resolve())
+        names = _names(ctx, d)
+        if names is None:
+            out.append((f"{d} cannot be listed, so a rule in it may set its I/O scheduler", _all))
+            continue
+        for n in names:
+            f = d / n
+            if not n.endswith(".rules") or f == ours:
                 continue
-            for line in _read(f).splitlines():
+            text = _read(ctx, f)
+            if text is None:
+                out.append((f"{f} cannot be read, so it may set its I/O scheduler", _all))
+                continue
+            for line in text.replace("\\\n", " ").splitlines():
                 if line.lstrip().startswith("#") or "queue/scheduler" not in line:
                     continue
-                k = _KERNEL.search(line)
-                pats = k.group(1).split("|") if k else []
-                if k is None or any(fnmatch.fnmatchcase(disk, pat) for pat in pats):
-                    return f
-    return None
+                # udev's fnmatch(3) reads [^a] as "not a"; Python's fnmatch only reads [!a] so.
+                pats = [
+                    pat.replace("[^", "[!")
+                    for k in _KERNEL.finditer(line)
+                    for pat in k.group(1).split("|")
+                ]
+                out.append((f"{f} sets its I/O scheduler", partial(_kernel_covers, pats)))
+    return out
+
+
+def _tmpfiles_setters(ctx: Ctx, roots: Roots) -> list[_Setter]:
+    out: list[_Setter] = []
+    for d in (t / "tmpfiles.d" for t in (roots.etc, roots.usr_lib, roots.run)):
+        names = _names(ctx, d)
+        if names is None:
+            out.append((f"{d} cannot be listed, so a line in it may set its I/O scheduler", _all))
+            continue
+        for n in names:
+            if not n.endswith(".conf"):
+                continue
+            text = _read(ctx, d / n)
+            if text is None:
+                out.append((f"{d / n} cannot be read, so it may set its I/O scheduler", _all))
+                continue
+            for line in text.splitlines():
+                fields = line.split()
+                if len(fields) < 2 or fields[0].startswith("#"):
+                    continue
+                target = fields[1].strip("\"'")
+                what = f"{d / n} writes its I/O scheduler"
+                if target.startswith("/sys/block/"):
+                    out.append((what, partial(_file_covers, target)))
+                elif "queue/scheduler" in target:
+                    out.append((what, _all))
+    return out
+
+
+def _tuned_setters(ctx: Ctx, roots: Roots) -> list[_Setter]:
+    """tuned's active profiles, and the ones they include: an `elevator` key sets every disk."""
+    if not any(
+        _kind(base / "systemd" / "system" / "tuned.service") != "absent"
+        for base in (roots.etc, roots.usr_lib, roots.lib)
+    ):
+        return []
+    active = _read(ctx, roots.etc / "tuned" / "active_profile")
+    if active is None:
+        return [("tuned's active profile cannot be read, so it may set the elevator", _all)]
+    todo = active.split()
+    seen: set[str] = set()
+    while todo:
+        name = todo.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        if _PROFILE.fullmatch(name) is None:  # a path or a variable: never opened by root
+            return [(f"tuned's profile {_show(name)} cannot be checked for an elevator", _all)]
+        for base in (roots.etc / "tuned", roots.usr_lib / "tuned"):
+            for conf in (base / "profiles" / name / "tuned.conf", base / name / "tuned.conf"):
+                text = _read(ctx, conf)
+                if text is None:
+                    return [(f"{conf} (tuned) cannot be read, so it may set the elevator", _all)]
+                section = ""
+                for line in text.splitlines():
+                    key, _, value = line.strip().partition("=")
+                    key = key.strip()
+                    if key.startswith("[") and key.endswith("]"):
+                        section = key[1:-1].strip()
+                    elif key == "elevator":
+                        return [(f"{conf} (tuned's active profile) sets the elevator", _all)]
+                    elif key == "include" and section == "main":
+                        todo += value.replace(",", " ").split()
+    return []
+
+
+def _setters(ctx: Ctx, roots: Roots, ours: Path) -> list[_Setter]:
+    out = _udev_setters(ctx, roots, ours)
+    cmdline = _read(ctx, roots.proc / "cmdline")
+    if cmdline is None or any(w.startswith("elevator=") for w in cmdline.split()):
+        out.append((f"the kernel command line ({roots.proc / 'cmdline'}) sets elevator=", _all))
+    return out + _tmpfiles_setters(ctx, roots) + _tuned_setters(ctx, roots)
 
 
 def ensure(ctx: Ctx, paths: Sequence[str], roots: Roots | None = None) -> Step:
+    """Put the disks that hold *paths* on bfq, now and at every boot.
+
+    *paths* are plain absolute paths owned by root down to the nearest existing directory
+    (never one the runner account controls). A path that does not exist yet is traced from
+    its nearest existing parent; a symbolic link anywhere in it is reported, not followed.
+    """
     roots = roots or Roots()
     name = "io-scheduler"
+    notes: list[str] = []
+    fixes: list[str] = []
     found: set[str] = set()
     for p in paths:
-        found |= _disks_of(ctx, roots, p)
-    disks = sorted(d for d in found if _DISK.fullmatch(d) and _scheduler(roots, d) is not None)
-    if not disks:
-        disks = sorted(_real_disks(roots))
-    if not disks:
-        return Step(name, "ready", "no disk with a choice of I/O scheduler")
+        disks, why = _disks_of(ctx, roots, p)
+        found |= disks
+        if why:
+            notes.append(f"the disk under {_show(p)} could not be traced: {why}")
+
+    def sched(d: str) -> tuple[str, list[str]]:
+        return _scheduler(roots, d) or ("", [])
+
+    def sysfs(d: str) -> Path:
+        return roots.sys / "block" / d / "queue" / "scheduler"
+
+    # A traced disk with no choice of scheduler has nothing to set; no other disk stands in.
+    fixed = sorted(d for d in found if _scheduler(roots, d) is None)
+    off = sorted(d for d in found - set(fixed) if sched(d)[0] != "bfq")
+    on = sorted(found - set(fixed) - set(off))
 
     rules = roots.etc / "udev" / "rules.d" / _RULE_NAME
     modules = roots.etc / "modules-load.d" / _MODULES_FILE
-    notes: list[str] = []
-    fixes: list[str] = []
     todo: list[str] = []
-    for d in disks:
-        cur, _ = _scheduler(roots, d) or ("", [])
-        if cur == "bfq":
-            continue
-        foreign = _foreign_rule(roots, d)
-        if foreign is not None:
-            notes.append(f"{d} is on {cur}: {foreign} sets its I/O scheduler")
-            fixes.append(f"echo bfq | sudo tee {roots.sys}/block/{d}/queue/scheduler")
-        else:
-            todo.append(d)
-
-    existing = _read(rules).splitlines() if rules.exists() else []
-    if todo and any(_OUR_LINE.fullmatch(ln) is None for ln in existing if ln.strip()):
-        for d in todo:
-            notes.append(f"{d} is not on bfq: {rules} holds other content")
-        fixes.append(f"add the rule for {', '.join(todo)} to {rules} by hand")
-        todo = []
-
-    def offers(d: str) -> bool:
-        return "bfq" in (_scheduler(roots, d) or ("", []))[1]
-
-    missing = [d for d in todo if not offers(d)]
-    if missing and ctx.dry_run:
-        return Step(name, "would-install", f"bfq on {', '.join(todo)}")
-    if missing:
-        r = ctx.ex.run(["modprobe", "bfq"], sudo=True)
-        if r.ok and not modules.exists():
-            fs.write(ctx, str(modules), "bfq\n", sudo=True)
-        todo2 = [d for d in todo if offers(d)]
-        for d in todo:
-            if d not in todo2:
-                notes.append(f"{d} is not on bfq and the kernel does not offer it")
-        if len(todo2) < len(todo):
-            fixes.append(f"sudo modprobe bfq && echo bfq | sudo tee {modules}")
-        todo = todo2
-
-    if todo and ctx.dry_run:
-        return Step(name, "would-install", f"bfq on {', '.join(todo)}")
-    done: list[str] = []
+    have: set[str] = set()
+    if off:  # nothing below is read on a machine that is already set
+        setters = _setters(ctx, roots, rules)
+        for d in off:
+            what = next((w for w, covers in setters if covers(d)), None)
+            if what is None:
+                todo.append(d)
+            else:
+                notes.append(f"{d} is on {sched(d)[0]}: {what}")
+                fixes.append(f"echo bfq | sudo tee {sysfs(d)}")
     if todo:
-        have = {m.group(1) for ln in existing if (m := _OUR_LINE.fullmatch(ln))}
+        kind = _kind(rules)
+        text = _read(ctx, rules) if kind == "there" else None
+        lines = [ln for ln in (text or "").splitlines() if ln.strip()]
+        problem = ""
+        if kind == "link":
+            problem = "is a symbolic link, which is not written through"
+        elif kind == "unknown" or (kind == "there" and text is None):
+            problem = "cannot be read"
+        elif kind == "there" and not lines:
+            problem = "is an empty file, which this never writes (it masks a rule of that name)"
+        elif any(_OUR_LINE.fullmatch(ln) is None for ln in lines):
+            problem = "holds other content"
+        if problem:
+            notes += [f"{d} is not on bfq: {rules} {problem}" for d in todo]
+            fixes.append(f"add the rule for {', '.join(todo)} to {rules} by hand")
+            todo = []
+        have = {m.group(1) for ln in lines if (m := _OUR_LINE.fullmatch(ln))}
+
+    missing = [d for d in todo if "bfq" not in sched(d)[1]]
+    if missing:
+        kind = _kind(modules)
+        if kind in ("link", "unknown"):
+            state = "is a symbolic link" if kind == "link" else "cannot be looked at"
+            notes += [
+                f"{d} is not on bfq and the kernel does not offer it: {modules} {state}, "
+                "so the module is not loaded"
+                for d in missing
+            ]
+            fixes.append("sudo modprobe bfq")
+        elif ctx.dry_run:
+            missing = []  # loading the module is the change a dry run does not make
+        else:
+            loaded = ctx.ex.run(["modprobe", "bfq"], sudo=True)
+            if loaded.ok and kind == "absent":
+                wrote = _tee(ctx, modules, "bfq\n")
+                if not wrote.ok:
+                    notes.append(
+                        f"bfq is loaded now but not at the next boot: writing {modules} "
+                        f"failed ({_why(wrote)})"
+                    )
+                    fixes.append(f"echo bfq | sudo tee {modules}")
+            still = [d for d in missing if "bfq" not in sched(d)[1]]
+            # The owner's command never truncates a modules file that is already there.
+            kept = "" if kind == "absent" else f" ({modules} exists and is left as it is)"
+            notes += [f"{d} is not on bfq and the kernel does not offer it{kept}" for d in still]
+            if still:
+                tee = f" && echo bfq | sudo tee {modules}" if kind == "absent" else ""
+                fixes.append(f"sudo modprobe bfq{tee}")
+            missing = still
+        todo = [d for d in todo if d not in missing]
+
+    done: list[str] = []
+    if todo and not ctx.dry_run:
         if not set(todo) <= have:
             body = "".join(_rule_line(d) for d in sorted(have | set(todo)))
-            fs.write(ctx, str(rules), body, sudo=True)
+            wrote = _tee(ctx, rules, body)
+            if not wrote.ok or _read(ctx, rules) != body:
+                reason = _why(wrote) if not wrote.ok else "it does not hold what was written"
+                notes.append(f"{', '.join(todo)} not set: writing {rules} failed ({reason})")
+                fixes.append(f"add the rule for {', '.join(todo)} to {rules} by hand")
+                todo = []
         for d in todo:
-            fs.write(ctx, f"{roots.sys}/block/{d}/queue/scheduler", "bfq\n", sudo=True)
-            if (_scheduler(roots, d) or ("", []))[0] == "bfq":
+            _tee(ctx, sysfs(d), "bfq\n")
+            if sched(d)[0] == "bfq":  # the kernel's answer, not tee's exit code
                 done.append(d)
             else:
                 notes.append(f"{d} did not take bfq")
-                fixes.append(f"echo bfq | sudo tee {roots.sys}/block/{d}/queue/scheduler")
+                fixes.append(f"echo bfq | sudo tee {sysfs(d)}")
 
     if notes:
+        if done:
+            notes.insert(0, f"bfq set on {', '.join(done)}")
+        elif todo and ctx.dry_run:
+            notes.insert(0, f"would set bfq on {', '.join(todo)}")
         return Step(name, "needed", "; ".join(notes), " && ".join(dict.fromkeys(fixes)))
+    if todo and ctx.dry_run:
+        return Step(name, "would-install", f"bfq on {', '.join(todo)}")
     if done:
         return Step(name, "installed", f"bfq on {', '.join(done)}")
-    return Step(name, "ready", f"bfq on {', '.join(disks)}")
+    if on:
+        return Step(name, "ready", f"bfq on {', '.join(on)}")
+    if fixed:
+        return Step(name, "ready", f"no choice of I/O scheduler on {', '.join(fixed)}")
+    return Step(name, "ready", "no disk to set")
