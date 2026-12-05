@@ -328,6 +328,13 @@ _WHICH_PROBE = f'{_ACCOUNT_PATH}; command -v "$1" >/dev/null'
 _PROBE_TIMEOUT = 15.0
 
 
+def system_sh(script: str, *args: str) -> list[str]:
+    """The argv that runs *script* (constant text root wrote) in the system shell with
+    ``SYSTEM_PATH`` and nothing else, *args* as ``$1`` …: no tool it names is looked up
+    in a directory an account can write."""
+    return [_SYSTEM_SH, "-c", f"PATH={SYSTEM_PATH}; export PATH; {script}", "sh", *args]
+
+
 @dataclass
 class AccountFakeExecutor(FakeExecutor):
     """The fake to put *inside* a ``DemotingExecutor`` in tests.
@@ -460,9 +467,8 @@ class DemotingExecutor:
         the script works in the account's own directories, where the account decides
         what a name is.
         """
-        text = f"PATH={SYSTEM_PATH}; export PATH; {script}"
         return self._inner.run(
-            [*self._sudo(), _SYSTEM_SH, "-c", text, "sh", *args], stdin=stdin, timeout=timeout
+            [*self._sudo(), *system_sh(script, *args)], stdin=stdin, timeout=timeout
         )
 
     def _carry(self, env: Mapping[str, str] | None) -> list[str]:

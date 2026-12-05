@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterable
 
+from devboost.accounts import isolated as iso
 from devboost.core import log
-from devboost.exec.executor import DemotingExecutor, account_name_problem, system_scoped
+from devboost.exec.executor import (
+    DemotingExecutor,
+    FakeExecutor,
+    account_name_problem,
+    system_scoped,
+    system_sh,
+)
 from devboost.model import Ctx
 
 
@@ -82,11 +92,12 @@ def _login_shell(ctx: Ctx, user: str) -> str | None:
     return fields[6] if len(fields) == 7 else None
 
 
-#: Runs as the account (``DemotingExecutor.run_script``); the keys arrive on stdin.
-#: ``$HOME`` is the passwd home (``sudo -H``), wherever that is. The keys go to a new
-#: file that is then renamed over ``authorized_keys``: a FIFO or a link the account put
-#: under that name is replaced, never opened or followed. A directory there is refused
-#: (``mv`` would move the file into it).
+#: Runs as the account (``DemotingExecutor.run_script``, or root's own child that has
+#: become the account); the keys arrive on stdin.
+#: ``$HOME`` is the passwd home (``sudo -H``, ``account_env``), wherever that is. The
+#: keys go to a new file that is then renamed over ``authorized_keys``: a FIFO or a link
+#: the account put under that name is replaced, never opened or followed. A directory
+#: there is refused (``mv`` would move the file into it).
 _WRITE_KEYS = (
     'umask 077; d="$HOME/.ssh"; mkdir -p "$d" && chmod 700 "$d" || exit 1; '
     'if [ -d "$d/authorized_keys" ]; then '
@@ -109,17 +120,71 @@ def set_authorized_keys(ctx: Ctx, user: str, keys: tuple[str, ...]) -> None:
     The file holds exactly *keys*: with none, it is emptied, so a key taken out of
     users.toml stops working.
 
+    A process that is root needs no ``sudo`` for it (a root login on a minimal host has
+    none): a child of its own becomes the account and runs the same script
+    (``_write_keys_dropped``). An admin's process goes through ``sudo --user``.
+
     Raises ``AccountsError`` when the write fails or does not finish in time. The
     account can make it fail, so callers run it after everything root enforces.
     """
-    res = DemotingExecutor(ctx.ex, user).run_script(
-        _WRITE_KEYS, stdin="".join(f"{key}\n" for key in keys), timeout=_KEYS_TIMEOUT
-    )
-    if not res.ok:
-        # stderr is the account's to write: cleaned and capped before it is shown.
-        said = log.printable(res.stderr.strip(), limit=300, one_line=True)
-        detail = said or f"exit {res.code}"
+    data = "".join(f"{key}\n" for key in keys)
+    if _drops_itself(ctx):
+        code, said = _write_keys_dropped(user, data)
+    else:
+        res = DemotingExecutor(ctx.ex, user).run_script(
+            _WRITE_KEYS, stdin=data, timeout=_KEYS_TIMEOUT
+        )
+        code, said = res.code, res.stderr
+    if code != 0:
+        # What was said is the account's to write: cleaned and capped before it is shown.
+        shown = log.printable(said.strip(), limit=300, one_line=True)
+        detail = shown or f"exit {code}"
         raise AccountsError(f"could not write ~/.ssh/authorized_keys as {user!r}: {detail}")
+
+
+def _drops_itself(ctx: Ctx) -> bool:
+    """Does this process write the keys through a child of its own that becomes the
+    account, instead of through ``sudo --user``?
+
+    Root does. A recording fake starts nothing, so it keeps the one recorded command.
+    The frozen binary outside ``STAGE_DIR`` (`sudo devboost accounts …` from an admin's
+    home) keeps sudo while the machine has one: the account cannot read that file, so a
+    child that became it could load no code it had not loaded already. `devboost
+    runner` always runs from the staged copy by then (``cli/runner._restage``).
+    """
+    if os.geteuid() != 0 or isinstance(ctx.ex, FakeExecutor):
+        return False
+    elsewhere = getattr(sys, "_MEIPASS", None) is not None and not iso.runs_staged()
+    return not (elsewhere and system_scoped(ctx.ex).which("sudo"))
+
+
+def _write_keys_dropped(user: str, data: str) -> tuple[int, str]:
+    """Run ``_WRITE_KEYS`` in a child that has become *user* for good
+    (``isolated.run_as_account``); (its exit status, what it printed).
+
+    The same drop as the account's bootstrap and its git key: the kernel holds the
+    write to the account's rights, and no program of another package stands between
+    root and the account. No scope: the script starts the system's own tools only, so
+    nothing of the account's runs in it, and the time limit kills its process group.
+    """
+    acct = iso.lookup(user)
+    argv = system_sh(_WRITE_KEYS)
+    payload = data.encode("utf-8")
+
+    def write() -> int:
+        # As the account. Only what was loaded before the fork: bytes in, nothing decoded.
+        try:
+            done = subprocess.run(argv, input=payload, timeout=_KEYS_TIMEOUT, check=False)  # noqa: S603
+        except subprocess.TimeoutExpired:
+            return 124
+        return done.returncode if 0 <= done.returncode < 256 else 1
+
+    said: list[str] = []
+    code = iso.run_as_account(
+        acct, write, env=iso.account_env(acct, os.environ),
+        timeout=_KEYS_TIMEOUT + 10, relay=said.append,
+    )
+    return code, " ".join(said) or ("timed out" if code == 124 else "")
 
 
 def set_password(ctx: Ctx, user: str, password: str) -> None:
@@ -431,9 +496,16 @@ def sudo_rights(ctx: Ctx, user: str) -> list[str] | None:
     if the user is allowed to run sudo". sudo-rs exits 1 for a user with no rule. So the
     exit status alone decides nothing here: the answer is the list under "may run the
     following commands", or the sentence "is not allowed to run sudo"; anything else is
-    None ("could not check"), never "no rights".
+    None ("could not check"), never "no rights". One exception: where the machine has no
+    ``sudo`` at all (the command is not found, and none is on the system PATH), nobody
+    has sudo rights, and that is said.
     """
     res = ctx.ex.run(["sudo", "-n", "-l", "-U", user], sudo=True)
+    if res.code == 127 and not system_scoped(ctx.ex).which("sudo"):
+        # A root login on a host without the sudo package: there is no sudo to give
+        # anybody a right, and no sudoers file that is read.
+        log.info(f"{user}: this machine has no sudo, so the account has no sudo rights")
+        return []
     lines = res.stdout.splitlines()
     start = next((i for i, ln in enumerate(lines) if _MAY_RUN in ln), None)
     if start is not None:

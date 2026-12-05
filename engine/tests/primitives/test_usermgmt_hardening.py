@@ -3,6 +3,10 @@ processes really ended, the account really gone. Fakes only."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
 import pytest
 
 from devboost.accounts.config import AccountsError
@@ -75,6 +79,134 @@ def test_no_sudo_rights_is_an_empty_list(res: Result) -> None:
 def test_an_answer_that_cannot_be_read_is_not_taken_for_no_rights() -> None:
     ex = FakeExecutor(scripts={"sudo": Result(1, stderr="sudo: a password is required")})
     assert um.sudo_rights(_ctx(ex), "dev") is None
+
+
+def test_a_machine_without_sudo_gives_no_account_sudo_rights(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A root login on a minimal host: no sudo binary, so nobody has sudo. Said, and
+    not "could not check"."""
+    said: list[str] = []
+    monkeypatch.setattr("devboost.core.log.info", said.append)
+    ex = FakeExecutor(scripts={"sudo": Result(127, stderr="sudo: No such file or directory")})
+    assert um.sudo_rights(_ctx(ex), "dev") == []
+    assert "no sudo" in said[0] and "dev" in said[0]
+
+
+def test_a_sudo_that_is_there_and_could_not_be_started_is_still_unread() -> None:
+    ex = FakeExecutor(scripts={"sudo": Result(127)}, present={"sudo"})
+    assert um.sudo_rights(_ctx(ex), "dev") is None
+
+
+# --- the key write of a root process (no sudo binary needed) -----------------------------
+
+
+class _NoSudo:
+    """A machine without sudo: every command that starts with it is "not found"."""
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+
+    def system_scoped(self) -> _NoSudo:
+        return self
+
+    def run(self, argv: Sequence[str], **_kw: Any) -> Result:
+        self.calls.append(list(argv))
+        return Result(127, stderr="sudo: No such file or directory")
+
+    def which(self, cmd: str) -> bool:
+        return False
+
+
+def _as_root(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
+    """This process counts as root, and "becoming the account" changes no privilege: the
+    child takes the account's environment and goes to its home, as the real drop does."""
+    import os
+
+    from devboost.accounts import isolated as iso
+
+    def drop(acct: iso.Account, env: dict[str, str]) -> None:
+        os.environ.clear()
+        os.environ.update(env)
+        os.chdir(acct.home)
+
+    real = iso.run_as_account
+    monkeypatch.setattr("os.geteuid", lambda: 0)
+    monkeypatch.setattr(
+        iso, "lookup", lambda name: iso.Account(name, 1001, 1001, str(home), "/bin/sh")
+    )
+    monkeypatch.setattr(
+        iso, "run_as_account", lambda acct, work, **kw: real(acct, work, drop=drop, **kw)
+    )
+
+
+def test_root_writes_the_keys_through_a_child_of_its_own_without_sudo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _as_root(monkeypatch, tmp_path)
+    ex = _NoSudo()
+    um.set_authorized_keys(Ctx(os=FEDORA, ex=ex), "dev", ("ssh-ed25519 AAAA one", "ssh-rsa B two"))
+    written = tmp_path / ".ssh" / "authorized_keys"
+    assert written.read_text() == "ssh-ed25519 AAAA one\nssh-rsa B two\n"
+    assert written.stat().st_mode & 0o777 == 0o600
+    assert (tmp_path / ".ssh").stat().st_mode & 0o777 == 0o700
+    assert ex.calls == []  # no sudo, and nothing else of root's
+
+
+def test_roots_key_write_replaces_a_link_and_never_follows_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _as_root(monkeypatch, tmp_path)
+    target = tmp_path / "elsewhere"
+    target.write_text("untouched\n")
+    (tmp_path / ".ssh").mkdir()
+    (tmp_path / ".ssh" / "authorized_keys").symlink_to(target)
+    um.set_authorized_keys(Ctx(os=FEDORA, ex=_NoSudo()), "dev", ())
+    assert target.read_text() == "untouched\n"
+    assert not (tmp_path / ".ssh" / "authorized_keys").is_symlink()
+    assert (tmp_path / ".ssh" / "authorized_keys").read_text() == ""
+
+
+def test_roots_key_write_that_the_account_blocks_is_an_error_with_what_was_said(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _as_root(monkeypatch, tmp_path)
+    (tmp_path / ".ssh" / "authorized_keys").mkdir(parents=True)
+    with pytest.raises(AccountsError, match="authorized_keys is a directory"):
+        um.set_authorized_keys(Ctx(os=FEDORA, ex=_NoSudo()), "dev", ("ssh-ed25519 AAAA one",))
+
+
+def test_a_recording_fake_starts_no_child_even_as_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("os.geteuid", lambda: 0)
+    ex = FakeExecutor()
+    um.set_authorized_keys(_ctx(ex), "dev", ())
+    assert ex.calls[0][:2] == ["sudo", "--user=dev"]
+
+
+def test_the_frozen_binary_in_an_admins_home_keeps_sudo_while_there_is_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The account cannot read that file, so a child that became it could load no code:
+    with a sudo on the machine the write goes through it, as before."""
+    import sys
+
+    class Sudo(_NoSudo):
+        def which(self, cmd: str) -> bool:
+            return cmd == "sudo"
+
+        def run(self, argv: Sequence[str], **_kw: Any) -> Result:
+            self.calls.append(list(argv))
+            return Result(0)
+
+    monkeypatch.setattr("os.geteuid", lambda: 0)
+    monkeypatch.setattr(sys, "_MEIPASS", "/tmp/_MEI", raising=False)
+    monkeypatch.setattr("devboost.accounts.isolated.runs_staged", lambda: False)
+    monkeypatch.setattr(
+        "devboost.accounts.isolated.lookup", lambda name: pytest.fail("no child here")
+    )
+    ex = Sudo()
+    um.set_authorized_keys(Ctx(os=FEDORA, ex=ex), "dev", ())
+    assert ex.calls[0][:2] == ["sudo", "--user=dev"]
 
 
 # --- processes (items 1, 3) --------------------------------------------------------------
