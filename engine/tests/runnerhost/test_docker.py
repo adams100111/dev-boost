@@ -182,6 +182,26 @@ def test_socket_activated_docker_is_ready(machine: Path) -> None:
     assert ex.calls == [IS_SERVICE, IS_SOCKET]
 
 
+def test_a_stopped_snap_docker_beside_a_state_directory_is_not_called_leftovers(
+    machine: Path,
+) -> None:
+    (machine / "snap" / "docker").mkdir(parents=True)
+    _put(machine, "/etc/docker")
+    step = docker.ensure(Ctx(os=UBUNTU, ex=Scripted(answers={ACTIVE: DOWN})))
+    assert (step.state, step.fix) == ("needed", "sudo snap start --enable docker")
+    assert "leftovers" not in step.detail
+
+
+def test_a_dead_socket_file_beside_a_state_directory_is_not_called_leftovers(
+    machine: Path,
+) -> None:
+    where = _put(machine, "/var/lib/docker")
+    _put(machine, "/run/docker.sock")
+    step = docker.ensure(Ctx(os=UBUNTU, ex=Scripted(answers={ACTIVE: DOWN})))
+    assert (step.state, step.fix) == ("needed", "")
+    assert "leftovers" not in step.detail and where in step.detail
+
+
 def test_snap_docker_is_judged_by_its_own_unit(machine: Path) -> None:
     (machine / "snap" / "docker").mkdir(parents=True)
     ex = Scripted(answers={ACTIVE: DOWN, (*ACTIVE, docker.SNAP_UNIT): Result(0)})
@@ -255,6 +275,23 @@ def test_arch_is_not_stopped_by_its_own_containerd_or_runc(machine: Path, signal
     _put(machine, signal)
     ex = Sequenced(seq=dict(ARCH_ABSENT))
     assert docker.ensure(Ctx(os=ARCH, ex=ex)).state == "installed"
+
+
+@pytest.mark.parametrize("signal", [
+    "/usr/bin/containerd", "/usr/lib/systemd/system/containerd.service",
+])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_arch_with_a_stopped_containerd_gets_no_docker(
+    machine: Path, signal: str, dry_run: bool
+) -> None:
+    """docker.service has Wants=containerd.service: enabling Docker would start it."""
+    where = _put(machine, signal)
+    ex = Scripted(answers={ACTIVE: DOWN})
+    step = docker.ensure(Ctx(os=ARCH, ex=ex, dry_run=dry_run))
+    assert (step.state, step.fix) == ("needed", "")
+    assert where in step.detail and "would start" in step.detail
+    assert "nothing was installed" in step.detail
+    assert ex.calls == [["systemctl", "is-active", "containerd.service"]]
 
 
 # ── a `docker` command without an engine ─────────────────────────────────────
@@ -414,8 +451,12 @@ def test_absent_on_debian_proper_uses_dockers_debian_repo() -> None:
     ],
 )
 def test_an_install_that_would_touch_an_installed_package_is_not_run(
-    sim: Result, why: str
+    monkeypatch: pytest.MonkeyPatch, sim: Result, why: str
 ) -> None:
+    added = ["/etc/apt/keyrings/download-docker-com.gpg",
+             "/etc/apt/sources.list.d/download-docker-com.list"]
+    # Whatever the machine running this test has: Docker's source is not on it yet.
+    monkeypatch.setattr(pkg.Apt, "repo_files_absent", lambda self, repo: list(added))
     ex = Sequenced(seq={APT_SIM: [sim]})
     step = docker.ensure(Ctx(os=UBUNTU, ex=ex))
     assert (step.state, step.fix) == ("needed", "")
@@ -423,9 +464,7 @@ def test_an_install_that_would_touch_an_installed_package_is_not_run(
     assert step.detail.endswith("nothing was installed")
     assert not any("--no-remove" in c for c in ex.calls)  # the install itself never ran
     assert ENABLE not in ex.calls
-    # The source this run added is taken back.
-    assert ex.calls[-1][:3] == ["sudo", "rm", "-f"]
-    assert "/etc/apt/sources.list.d/download-docker-com.list" in ex.calls[-1]
+    assert ex.calls[-1] == ["sudo", "rm", "-f", *added]  # the source it added is taken back
 
 
 def test_absent_on_arch_installs_from_extra() -> None:

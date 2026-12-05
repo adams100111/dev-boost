@@ -8,7 +8,8 @@ added to the docker group here (the runner account's own rights are the caller's
 (`/var/lib/docker`, `/etc/docker`) or the socket is enough, because any of them means an
 install here could touch something that exists. A containerd or a runc without Docker
 (a Kubernetes or nerdctl node) also stops the install where Docker's own packages would
-replace them (Debian, Ubuntu, Fedora; Arch's docker package depends on the distro's).
+replace them (Debian, Ubuntu, Fedora). Arch's docker package depends on the distro's, so
+there only a containerd that is stopped stops it: docker.service would start it.
 On Debian and Ubuntu apt is asked first what the install would do, and an install that
 would upgrade or remove any installed package is not run (``pkg.Apt``). dnf has no
 documented way to refuse that, so on Fedora the containerd and runc checks are the
@@ -91,17 +92,19 @@ def _found(ctx: Ctx, engine: str, snap: str) -> Step:
             return Step("docker", "ready", f"{unit} is active{on_demand}")
     if _socket() and Path(SOCKET).is_socket():  # an engine somebody started without systemd
         return Step("docker", "ready", f"{SOCKET} is live")
+    # Nothing of an engine but a state directory: what an uninstall leaves behind.
+    leftovers = engine in STATE_PATHS and not _socket()
     if engine and _unit_file(_UNIT):
         return Step(
             "docker", "needed", "Docker is installed but not running; left as it is",
             f"sudo systemctl enable --now {_UNIT}",
         )
-    if snap and not engine:
+    if snap and (not engine or leftovers):
         return Step(
             "docker", "needed", "Docker is installed but not running; left as it is",
             "sudo snap start --enable docker",
         )
-    if engine in STATE_PATHS:  # nothing but a state directory
+    if leftovers:
         left = [p for p in STATE_PATHS if Path(p).exists()]
         return Step(
             "docker", "needed",
@@ -157,11 +160,20 @@ def _ensure(ctx: Ctx) -> Step:
         )
     if _socket():
         return _found(ctx, SOCKET, "")
-    if ctx.os.family != "arch":  # Arch's docker depends on the distro's containerd and runc
-        containerd = (
-            _first(CONTAINERD_BINS) or _on_path(ctx, "containerd")
-            or _unit_file(_CONTAINERD_UNIT)
-        )
+    containerd = (
+        _first(CONTAINERD_BINS) or _on_path(ctx, "containerd") or _unit_file(_CONTAINERD_UNIT)
+    )
+    if ctx.os.family == "arch":
+        # Arch's docker depends on the distro's containerd and runc: nothing of theirs is
+        # replaced. Its unit has `Wants=containerd.service`, so starting Docker starts a
+        # containerd that is stopped.
+        if containerd and not systemd.is_active(ctx, _CONTAINERD_UNIT):
+            return Step(
+                "docker", "needed",
+                f"this machine has a containerd that is not running ({containerd}). "
+                "Starting Docker would start it, so nothing was installed",
+            )
+    else:
         if containerd:
             # Docker's repo: containerd.io Conflicts/Replaces containerd and runc.
             return Step(

@@ -508,6 +508,55 @@ def test_the_simulation_parser_reads_what_apts_source_prints() -> None:
     assert pkg.apt_simulated(newer_apt) == ([], [], 1)
 
 
+# apt's own expectations of `aptget install … -s`, verbatim from its test suite
+# (test/integration/test-bug-612099-multiarch-conflicts and test-multiarch-foreign).
+_APT_UPGRADES = """Reading package lists...
+Building dependency tree...
+Reading state information...
+Selected version '1.0' (stable [i386]) for 'foobar'
+The following NEW packages will be installed:
+  foobar
+The following packages will be upgraded:
+  libc6
+1 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.
+Inst libc6 [1.0] (2.0 testing [all])
+Inst foobar (1.0 stable [i386])
+Conf libc6 (2.0 testing [all])
+Conf foobar (1.0 stable [i386])
+"""
+_APT_REMOVES = """Reading package lists...
+Building dependency tree...
+Reading state information...
+The following additional packages will be installed:
+  libc6:amd64
+The following packages will be REMOVED:
+  libc6
+The following NEW packages will be installed:
+  foobar:amd64 libc6:amd64
+0 upgraded, 2 newly installed, 1 to remove and 0 not upgraded.
+Remv libc6 [1.0]
+Inst libc6:amd64 (1.0 stable [amd64])
+Inst foobar:amd64 (1.0 stable [amd64])
+Conf libc6:amd64 (1.0 stable [amd64])
+Conf foobar:amd64 (1.0 stable [amd64])
+"""
+_APT_ADDS = """Reading package lists...
+Building dependency tree...
+Reading state information...
+The following NEW packages will be installed:
+  foobar
+0 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.
+Inst foobar (1.0 stable [i386])
+Conf foobar (1.0 stable [i386])
+"""
+
+
+def test_the_simulation_parser_reads_apts_own_expected_output() -> None:
+    assert pkg.apt_simulated(_APT_UPGRADES) == (["libc6"], [], 1)
+    assert pkg.apt_simulated(_APT_REMOVES) == ([], ["libc6"], 2)
+    assert pkg.apt_simulated(_APT_ADDS) == ([], [], 1)
+
+
 def test_a_keep_mode_apt_install_with_nothing_to_install_runs_no_install(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
