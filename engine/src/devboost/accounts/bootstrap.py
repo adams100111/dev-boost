@@ -61,8 +61,9 @@ _WARN_LIMIT = 10
 
 class HostInstallRefused(AccountsError):
     """A profile's host step did not install a package, to leave what the machine has
-    alone (``pkg.WouldChangeInstalled``, keep mode): nothing was installed and nothing
-    ran as the account. ``packages`` were asked for, ``reason`` is why they were
+    alone (``pkg.WouldChangeInstalled``, keep mode): those packages were not installed
+    and nothing ran as the account. The other modules' host steps still ran, and may
+    have installed theirs. ``packages`` were asked for, ``reason`` is why they were
     refused, ``fix`` is the owner's own command."""
 
     def __init__(self, user: str, refusals: list[pkg.WouldChangeInstalled]) -> None:
@@ -71,7 +72,8 @@ class HostInstallRefused(AccountsError):
         self.fix = f"sudo apt-get install {' '.join(self.packages)}"
         super().__init__(
             f"{user}: its profile was not installed, because installing "
-            f"{', '.join(self.packages)} {self.reason}. Nothing was installed and nothing "
+            f"{', '.join(self.packages)} {self.reason}. {', '.join(self.packages)} "
+            f"{'was' if len(self.packages) == 1 else 'were'} not installed and nothing "
             f"ran as the account. Run `{self.fix}` yourself, then run this again"
         )
 

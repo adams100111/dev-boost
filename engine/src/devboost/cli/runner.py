@@ -387,7 +387,21 @@ def _through_links(path: str, owner: int) -> tuple[str, str]:
         if problem is not None:
             return "", f"it is a link, and {problem}"
         # From the real directory: only root can change where that leads.
-        here = os.path.normpath(os.path.join(os.path.realpath(folder), os.readlink(here)))
+        base, target = os.path.realpath(folder), os.readlink(here)
+        if ".." not in target.split("/"):
+            here = os.path.normpath(os.path.join(base, target))
+            continue
+        # `..` after a name that is a link is the parent of where that link leads,
+        # which the string does not say. The directory part is walked as the kernel
+        # does, and only through root's directories (``chain_problem`` does both).
+        name = os.path.basename(target)
+        if name in ("", ".", ".."):
+            return "", "it is a link to a directory"
+        up = os.path.dirname(os.path.join(base, target))
+        problem = iso.chain_problem(up)
+        if problem is not None:
+            return "", f"it is a link through `..`, and {problem}"
+        here = os.path.join(os.path.realpath(up), name)
     return "", "it goes through too many links"
 
 
@@ -486,10 +500,13 @@ def _account(
         # call, not a change of this run's that did not take (``Step.failed``).
         no = refused[0]
         log.warn(f"runner: {log.printable(str(no), one_line=True)}")
+        wanted = ", ".join(no.packages)
+        # Only these: the other modules' host steps ran, and may have installed theirs.
         step = Step(
             "account", "needed",
             f"{name} exists, with its caps and rights, but its profile was not installed: "
-            f"installing {', '.join(no.packages)} {no.reason}, so nothing was installed. "
+            f"installing {wanted} {no.reason}, so {wanted} "
+            f"{'was' if len(no.packages) == 1 else 'were'} not installed. "
             "Install it yourself, then run this command again",
             no.fix,
         )

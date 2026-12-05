@@ -37,7 +37,7 @@ you already use dev-boost.
 |---|---|
 | Nix | Installs Determinate Nix with its installer: multi-user, with its daemon, flakes on |
 | Docker | Installs the Docker engine, enables and starts it. Skipped when the account's containers mode is `none` |
-| Disk scheduler | Puts the disks under the account's home and Docker's data on BFQ, now and at every boot. Docker's data is where `data-root` in `/etc/docker/daemon.json` says, else `/var/lib/docker`; the daemon itself is never asked. A `daemon.json` that is a link is followed only when the link, its directory and the directory of what it names are root's alone; otherwise the row says why it was not used |
+| Disk scheduler | Puts the disks under the account's home and Docker's data on BFQ, now and at every boot. Docker's data is where `data-root` in `/etc/docker/daemon.json` says, else `/var/lib/docker`; the daemon itself is never asked. A `daemon.json` that is a link is followed only when the link, its directory and the directory of what it names are root's alone (a `..` in the link is walked as the kernel walks it, never shortened in the text); otherwise the row says why it was not used |
 | Tailscale | Installs Tailscale and signs in: unattended with `TAILSCALE_AUTHKEY` in the secrets bundle, otherwise it runs `tailscale up --ssh` and you open the link it prints. This step is last, because it can wait for you |
 | Account | Creates the capped account and installs its profile (see "What the account is") |
 | Git key | Makes an SSH key for the account, in the account's own home, and prints the public half |
@@ -102,6 +102,7 @@ Only where this command installed the thing itself:
 - A fresh Docker install adds Docker's package source. On Debian and Ubuntu: the key
   `/etc/apt/keyrings/download-docker-com.asc` (fetched as Docker serves it; no `gpg` is
   needed) and `/etc/apt/sources.list.d/download-docker-com.list`, then `apt-get update`.
+  `/etc/apt/keyrings` is made only where there is none; one that exists keeps its mode.
   A source that an earlier `devboost install` wrote is left as it is. On the Fedora
   family: `/etc/yum.repos.d/docker-ce.repo`, and the package `dnf-plugins-core` when it
   is missing. If the install is refused or fails, the files this run added are removed
@@ -148,7 +149,9 @@ The directory must be root-owned, writable by nobody else, able to run programs,
 other users must be able to enter it (mode `755`). Every directory above it must be
 root-owned and writable by nobody else too. Such a `TMPDIR` (or `TEMP`, `TMP`) is kept
 for every step. Any other value is dropped, as before: a directory somebody else can
-write is no place for what root downloads and runs.
+write is no place for what root downloads and runs. The command says so once, with the
+variable, its value and the reason (`TMPDIR=/home/you/tmp (/home/you does not belong to
+root)`).
 
 ### Telemetry
 
@@ -198,6 +201,21 @@ command on the next line when there is one:
   docker: still needed: Docker is installed but not running; left as it is
       sudo systemctl enable --now docker.service
 ```
+
+A Docker that is already on the machine is only looked at, and nothing is started to
+find out: the socket is never connected to, because that would start a socket-activated
+Docker.
+
+| What is found | The `docker` row |
+|---|---|
+| `docker.service` (or the snap's `snap.docker.dockerd.service`) is active | `ready` |
+| that service is in the `failed` state, whatever `docker.socket` says | `still needed: Docker is installed but its service failed to start`, with `journalctl -u docker.service -n 50` to see why, and `sudo systemctl start docker` (`sudo snap start docker` for the snap) |
+| the service is stopped and `docker.socket` is active | `ready`: Docker starts on first use |
+| no unit is active, `/run/docker.sock` is a real socket (not a link) and a `dockerd` of root's is running (a machine without systemd) | `ready` |
+| anything else | `still needed: Docker is installed but not running`, with `sudo systemctl enable --now docker.service` where that unit exists |
+
+A socket file alone is not a running Docker: a daemon that could not start leaves it
+behind. The account joins the `docker` group only when the row is `ready`.
 
 `login` is ready when the account has an authorized key or Tailscale SSH is on and
 running. Then come the account's public key and the two commands for your own machine.
@@ -303,7 +321,12 @@ kind) and its caps are set, and only then are its processes killed:
   rootless containers run as.
 
 Root then lists the processes itself and goes on only when none of these is left. The
-account is unlocked after that, and only if it is enabled. If a process survives for 30
+account is unlocked after that, and only if it is enabled. The unlock opens the lock
+this sequence took and no more: an enabled account that you had locked yourself
+(`usermod -L`, an expiry date) is left as locked as it was found. What was found is
+written in the marker below by the run that starts the sequence, so a later run that
+finishes it puts the same state back. `devboost accounts enable` opens the account
+whatever was found. If a process survives for 30
 seconds the command fails: the account stays locked, capped and without the rights, it
 stays in `users.toml`, and a marker next to `users.toml` (`kill-pending-<name>`, root's)
 makes the next `devboost runner` or `devboost accounts apply` kill again, even when that
@@ -361,14 +384,32 @@ needed. **A flag you leave out keeps what the account already has. A re-run neve
 a cap and never widens a right you did not type.** Changed values are printed
 (`ram 14G -> 8G`).
 
+"What the account has" is read from the machine, not from the stored row: its groups,
+and its sudoers drop-in (`/etc/sudoers.d/devboost-<name>`). The rule for sudo rights on
+an account that exists:
+
+| The machine, compared with the stored row | A run without `--privilege` / `--sudo-cmd` | A run with the flag typed |
+|---|---|---|
+| has more (a drop-in edited by hand or left by an interrupted run, an admin group added by hand, a row narrowed with `--no-apply`) | narrows it to the row, and says so first | sets what was typed |
+| has less (you took the account out of `wheel` or `sudo`, deleted its drop-in or a command in it) | keeps the narrower state and names the flag that puts it back | puts it back |
+| the same | changes nothing | sets what was typed |
+
+So `devboost runner --privilege full --no-apply` followed by a plain `devboost runner`
+does not give an account that exists `full`: the second run needs the flag too, and the
+first one says so. An account that does not exist yet gets the whole stored row.
+`devboost accounts apply` is not bound by this: it sets what `users.toml` says.
+
 A re-run can take a right away without a flag: an account whose stored mode is
 `containers = "none"` and that somebody added to the `docker` group by hand is taken
 out of it again, and so is an account without a sudo tier that was added to `wheel` or
 `sudo` by hand. That ends the account's sessions and jobs (see "When a right is taken
 away"). The dry run's `account` row lists each such change with "this ends its sessions
-and jobs", and also a replaced key list, changed `--sudo-cmd` commands and a kill that
-an earlier run could not finish. The real run prints the same line before it applies
-the account.
+and jobs" (`leaves the wheel group`, `sudo rules change: loses sudo without a password
+for ...`), and also `joins the wheel group`, `sudo rules change: gains ...`, a replaced
+key list (always on a take-over with `--adopt`) and a kill that an earlier run could
+not finish. A disabled account's row lists them too: it is still tightened. A dry run
+without root cannot read the drop-in and says `sudo rules could not be read without
+root`. The real run prints the same lines before it applies the account.
 
 - **Caps** (`--ram`, `--cpu`, `--tasks`, `--disk`): caps you lowered with
   `devboost accounts edit` are not raised back to the defaults.

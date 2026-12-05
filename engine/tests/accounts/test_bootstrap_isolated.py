@@ -394,6 +394,9 @@ def test_an_install_refused_to_keep_what_is_installed_is_its_own_error(
     assert err.value.fix == "sudo apt-get install libatomic1"
     assert "-s" not in err.value.fix  # the owner's command, never the simulation
     assert "sudo apt-get install libatomic1" in str(err.value)
+    # Another module's host step may have installed its package before or after.
+    assert "libatomic1 was not installed" in str(err.value)
+    assert "Nothing was installed" not in str(err.value)
     assert not (home / ".config").exists()
 
 

@@ -569,6 +569,9 @@ def test_a_refused_package_install_leaves_the_account_needed_with_the_owners_com
     row = _table(result.output)["account"]
     assert row.startswith("still needed: runner exists")
     assert "libatomic1" in row and "would upgrade: libc6, libgcc-s1" in row
+    # Only that package: another module's host step may have installed its own.
+    assert "so libatomic1 was not installed" in row
+    assert "othing was installed" not in result.output
     assert "      sudo apt-get install libatomic1\n" in result.output
     assert "run this command again" in row
     # The account is there and enabled: its key, its group, the checks on it.
@@ -1843,6 +1846,30 @@ def test_a_linked_settings_file_is_followed_only_through_roots_own_directories(
     loop = tmp_path / "loop.json"
     loop.symlink_to("loop.json")
     assert "too many links" in rn.docker_root(str(loop), owner=me)[1]
+
+
+def test_a_link_through_dot_dot_is_resolved_as_the_kernel_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`alias/../x` is not `x` when alias is a link: `..` is the parent of where the
+    link leads. Collapsing it in the string would read another file."""
+    (tmp_path / "other" / "sub").mkdir(parents=True)
+    (tmp_path / "alias").symlink_to("other/sub")
+    (tmp_path / "managed.json").write_text('{"data-root": "/srv/wrong"}')
+    (tmp_path / "other" / "managed.json").write_text('{"data-root": "/srv/right"}')
+    link = tmp_path / "daemon.json"
+    link.symlink_to("alias/../managed.json")
+    asked: list[str] = []
+    monkeypatch.setattr("devboost.accounts.isolated.chain_problem", lambda path: asked.append(path))
+    assert rn.docker_root(str(link), owner=os.getuid()) == ("/srv/right", "")
+    # Every directory the walk goes through is checked, the linked one included.
+    assert f"{os.path.realpath(tmp_path)}/alias/.." in asked
+    monkeypatch.setattr(
+        "devboost.accounts.isolated.chain_problem",
+        lambda path: "alias does not belong to root" if path.endswith("/..") else None,
+    )
+    where, note = rn.docker_root(str(link), owner=os.getuid())
+    assert where == rn.DOCKER_ROOT and "alias does not belong to root" in note
 
 
 def test_a_machine_without_a_docker_group_says_so_and_adds_nobody(spies: Spies) -> None:

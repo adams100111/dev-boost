@@ -688,7 +688,21 @@ _ASC_REPO = AptRepo(
 )
 
 
-def test_a_source_that_names_an_armored_key_fetches_it_as_it_is_without_gpg() -> None:
+def test_a_keyrings_directory_that_is_there_is_not_given_a_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`install -m 0755 -d` sets the mode of a directory that exists: its owner's."""
+    monkeypatch.setattr(pkg, "_keyrings_there", lambda: True)
+    ex = FakeExecutor()
+    pkg.manager_for(UBUNTU).add_repo(Ctx(os=UBUNTU, ex=ex), _ASC_REPO)
+    assert not [c for c in ex.calls if "install" in c]
+    assert ex.calls[0][:2] == ["sudo", "curl"]
+
+
+def test_a_source_that_names_an_armored_key_fetches_it_as_it_is_without_gpg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pkg, "_keyrings_there", lambda: False)  # whatever this machine has
     ex = FakeExecutor()
     pkg.manager_for(UBUNTU).add_repo(Ctx(os=UBUNTU, ex=ex), _ASC_REPO)
     assert ex.calls == [

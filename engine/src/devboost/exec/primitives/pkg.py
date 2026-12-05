@@ -208,6 +208,13 @@ def apt_simulated(stdout: str) -> tuple[list[str], list[str], int, list[str]] | 
     return replaced, removed, new, [name for name in configured if name not in unpacked]
 
 
+_KEYRINGS = "/etc/apt/keyrings"
+
+
+def _keyrings_there() -> bool:
+    return Path(_KEYRINGS).is_dir()
+
+
 class Apt:
     def _touches_nothing(self, ctx: Ctx, pkgs: tuple[str, ...]) -> bool:
         """Ask apt what installing *pkgs* would do, without doing it. True when it would
@@ -296,11 +303,10 @@ class Apt:
             # install page does (`curl -fsSL …/gpg -o /etc/apt/keyrings/docker.asc`,
             # `chmod a+r`). No gpg, which a minimal machine does not have. The chmod is
             # for apt's own user (`_apt`) under a root umask of 077.
-            steps = [
-                ["install", "-m", "0755", "-d", "/etc/apt/keyrings"],
-                [*DOWNLOAD, key_path, url],
-                ["chmod", "a+r", key_path],
-            ]
+            # The directory is made only where there is none: `install -d -m` on one
+            # that exists would set its mode, which is its owner's.
+            make = [] if _keyrings_there() else [["install", "-m", "0755", "-d", _KEYRINGS]]
+            steps = [*make, [*DOWNLOAD, key_path, url], ["chmod", "a+r", key_path]]
         else:
             # Normalize to a BINARY keyring. Vendors serve either ASCII-armored keys
             # (ddev, Microsoft, Docker) or binary keyrings; `gpg --dearmor` accepts both

@@ -59,6 +59,7 @@ def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.delenv(pkg.KEEP_SERVICES_VAR, raising=False)  # the caller did not set it
     monkeypatch.setattr(os, "geteuid", lambda: 0)  # `devboost runner` runs as root
     monkeypatch.setattr(pkg, "_NEEDRESTART_CONF", f"{tmp_path}/99-devboost.conf")
+    monkeypatch.setattr(pkg, "_keyrings_there", lambda: False)
     for name in (
         "ENGINE_BINS", "CLI_BINS", "UNIT_DIRS", "SNAP_DIRS", "STATE_PATHS", "CONTAINERD_BINS",
         "RUNC_BINS",
