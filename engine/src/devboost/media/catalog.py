@@ -172,7 +172,7 @@ class _VoxtypeRow(BaseModel):
 
 #: Agent workers need Claude Code this new or newer; an older pin is refused at load.
 CLAUDE_CODE_FLOOR: tuple[int, int, int] = (2, 1, 259)
-_RELEASE = r"^\d+\.\d+\.\d+$"
+_RELEASE = r"^[0-9]+\.[0-9]+\.[0-9]+$"  # ASCII digits: it goes into a URL and argv
 
 
 class _RunnerAgentsRow(BaseModel):
