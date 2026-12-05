@@ -69,6 +69,21 @@ _DOCKER_CE_FEDORA = (
 )
 
 
+def install_linux_engine(ctx: Ctx) -> None:
+    """Install the Docker engine packages for this Linux family, and nothing else: no
+    unit is enabled and nobody joins the docker group (`devboost runner` reuses this)."""
+    if ctx.os.family == "debian":
+        pkg.install(ctx, *_CE_PKGS, source=_docker_apt_source(ctx))
+    elif ctx.os.family == "arch":
+        # Arch packages the upstream engine directly in [extra] — no vendor repo,
+        # no podman-docker shim to displace. Omarchy preinstalls these, so on a
+        # provisioned box this is a no-op and only the service/group steps run.
+        pkg.install(ctx, "docker", "docker-buildx", "docker-compose")
+    else:
+        # Fedora: docker-ce from Docker's official repo (removes the conflicting shim).
+        ctx.ex.run(["sh", "-c", _DOCKER_CE_FEDORA], sudo=True)
+
+
 @dataclass(frozen=True)
 class _MacDocker:
     """macOS: bring up the selected runtime — Colima unless configured otherwise (§4).
@@ -180,16 +195,7 @@ class Docker(Module):
         # distinguishes a real engine already installed from a podman-docker shim, so the
         # repo setup + install runs only when there's no daemon yet.
         if not ctx.ex.which("dockerd"):
-            if ctx.os.family == "debian":
-                pkg.install(ctx, *_CE_PKGS, source=_docker_apt_source(ctx))
-            elif ctx.os.family == "arch":
-                # Arch packages the upstream engine directly in [extra] — no vendor repo,
-                # no podman-docker shim to displace. Omarchy preinstalls these, so on a
-                # provisioned box this is a no-op and only the service/group steps run.
-                pkg.install(ctx, "docker", "docker-buildx", "docker-compose")
-            else:
-                # Fedora: docker-ce from Docker's official repo (removes the conflicting shim).
-                ctx.ex.run(["sh", "-c", _DOCKER_CE_FEDORA], sudo=True)
+            install_linux_engine(ctx)
         systemd.enable_system_unit(ctx, "docker.service", now=True)
         user = invoker.run_user_name()
         if user:

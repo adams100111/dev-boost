@@ -24,6 +24,7 @@ from devboost.core.errors import NeedsUser, PresentUnmanaged, SecretsError, Unsu
 from devboost.core.osinfo import LINUX_FAMILIES, OsMap
 from devboost.core.registry import register
 from devboost.exec import invoker
+from devboost.exec.executor import Result
 from devboost.exec.primitives import age, pkg, systemd, usermgmt
 from devboost.model import Ctx, Module
 from devboost.modules._brew import BrewCask
@@ -86,6 +87,16 @@ def _auth_key_file(key: str) -> Iterator[str]:
         yield f"--auth-key=file:{path}"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+#: Tailscale's official cross-distro installer (Linux).
+TS_INSTALL_URL = "https://tailscale.com/install.sh"
+
+
+def up_with_key(ctx: Ctx, key: str) -> Result:
+    """Linux: join the tailnet with Tailscale SSH on, the auth key kept off argv."""
+    with _auth_key_file(key) as auth_arg:
+        return ctx.ex.run(["tailscale", "up", "--ssh", auth_arg], sudo=True)
 
 
 def _ts_app_running(ctx: Ctx) -> bool:
@@ -221,13 +232,12 @@ class Tailscale(Module):
             return
         # Official cross-distro installer (same curl|sh escape hatch as chezmoi/starship).
         if not ctx.ex.which("tailscale"):
-            ctx.ex.run(["sh", "-c", "curl -fsSL https://tailscale.com/install.sh | sh"])
+            ctx.ex.run(["sh", "-c", f"curl -fsSL {TS_INSTALL_URL} | sh"])
         # Bring the node up with Tailscale SSH when we have an auth key; otherwise leave
         # the one-time interactive `tailscale up` to the operator — never block install.
         key = _secret(ctx, "TAILSCALE_AUTHKEY")
         if key:
-            with _auth_key_file(key) as auth_arg:
-                ctx.ex.run(["tailscale", "up", "--ssh", auth_arg], sudo=True)
+            up_with_key(ctx, key)
         else:
             log.warn(
                 "tailscale: no TAILSCALE_AUTHKEY in secrets — "
