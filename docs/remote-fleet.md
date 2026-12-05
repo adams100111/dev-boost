@@ -153,10 +153,19 @@ Take that reminder seriously — the defaults are conservative but arbitrary; se
 
 ### A runner account — any machine that runs jobs
 
-`devboost runner` makes a second kind of managed account: a capped, sudo-less account for
-jobs that `runners` sends to the machine. A brain hosts your own long-lived sessions; a
-runner account hosts jobs, so it gets pinned agent CLIs, a "never merge" finish rule, no
-host-level tools, and it refuses to take over an account that already exists. See
+`devboost runner` sets a Linux machine up for the jobs that `runners` sends to it, in one
+command. It installs what the machine lacks (Nix, Docker, the disk scheduler rule,
+Tailscale) and never changes what is already there. It then makes a second kind of
+managed account: capped, without sudo, with an SSH key of its own for git. A brain hosts
+your own long-lived sessions; a runner account hosts jobs, so it gets pinned agent CLIs
+and a "never merge" finish rule, and it refuses to take over an account that already
+exists. On a fresh machine:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/adams100111/dev-boost/main/scripts/get.sh | bash -s -- runner [flags]
+```
+
+The logins, the deploy key and `runners add` on your own machine stay by hand. See
 [runner.md](runner.md).
 
 ### Secrets each role needs

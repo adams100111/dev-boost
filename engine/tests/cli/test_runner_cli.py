@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -12,14 +13,22 @@ from typer.testing import CliRunner
 
 from devboost.accounts import reconcile
 from devboost.accounts.config import ManagedUser, dump_users_toml, load_users
+from devboost.cli import runner as rn
 from devboost.cli.app import app
 from devboost.cli.runner import runner_user
 from devboost.core import osinfo
+from devboost.core.errors import InstallError
 from devboost.exec.executor import FakeExecutor, Result
+from devboost.exec.primitives import pkg
 from devboost.model import Ctx
+from devboost.runnerhost import Step
 
 cli = CliRunner()
 REAL_APPLY = reconcile.apply_user  # the spies fixture swaps it out
+REAL_PATHS = rn.scheduler_paths  # and this
+HOST = "runner-host.example"
+GIT_KEY = "ssh-ed25519 " + "A" * 68 + " runner@runner"
+HOST_STEPS = ["nix", "docker", "bfq", "gitkey", "trusted", "tailscale"]
 KEY = "ssh-ed25519 AAAAC3Nz owner"
 GROUP_TOOLS = {"usermod", "gpasswd", "id"}
 
@@ -34,8 +43,19 @@ class Spies:
     #: the keyword arguments of each apply, index-aligned with ``apply``
     apply_kw: list[dict[str, Any]] = field(default_factory=list)
     bootstrap: list[tuple[str, Path, dict[str, Any]]] = field(default_factory=list)
-    #: every step in the order it happened: "save", "apply", or a command's argv
+    #: every step in the order it happened: "save", "apply", a host step's name
+    #: (``HOST_STEPS``), or a command's argv
     order: list[Any] = field(default_factory=list)
+    #: what each host step answers; an exception is raised instead
+    host: dict[str, Any] = field(default_factory=dict)
+    #: (dry_run, DEVBOOST_KEEP_SERVICES) at each host step, index-aligned with ``steps()``
+    seen: list[tuple[bool, str]] = field(default_factory=list)
+    bfq_paths: list[list[str]] = field(default_factory=list)
+    trusted_groups: list[set[str]] = field(default_factory=list)
+    ssh: str = "off"  # Tailscale SSH: "ready" (running and on), "on", "off", "unknown"
+
+    def steps(self) -> list[str]:
+        return [step for step in self.order if isinstance(step, str)]
 
     def group_calls(self) -> list[list[str]]:
         return [c for c in self.ex.calls if GROUP_TOOLS & set(c[:2])]
@@ -87,6 +107,53 @@ def spies(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Spies:
     def bootstrap_user(ctx: Ctx, user: ManagedUser, *, root: Path, **kw: Any) -> None:
         s.bootstrap.append((user.name, root, kw))
 
+    # The machine-level steps: recording fakes, so no test looks at this machine.
+    monkeypatch.setenv(pkg.KEEP_SERVICES_VAR, "")  # put back after the test
+    s.host.update(
+        nix=Step("nix", "ready", "multi-user (daemon socket present)"),
+        docker=Step("docker", "ready", "docker.service is active"),
+        bfq=Step("io-scheduler", "ready", "bfq on sda"),
+        gitkey=(Step("git-key", "ready", "runner already has a key"), GIT_KEY),
+        trusted=None,
+        tailscale=Step("tailscale", "ready", "running; Tailscale SSH is off"),
+    )
+
+    def host_step(name: str) -> Any:
+        def call(ctx: Ctx, *a: Any, **kw: Any) -> Any:
+            s.order.append(name)
+            s.seen.append((ctx.dry_run, os.environ.get(pkg.KEEP_SERVICES_VAR, "")))
+            if name == "bfq":
+                s.bfq_paths.append(list(a[0]))
+            if name == "trusted":
+                s.trusted_groups.append(set(a[1]))
+            answer = s.host[name]
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        return call
+
+    monkeypatch.setattr("devboost.runnerhost.nix.ensure", host_step("nix"))
+    monkeypatch.setattr("devboost.runnerhost.docker.ensure", host_step("docker"))
+    monkeypatch.setattr("devboost.runnerhost.bfq.ensure", host_step("bfq"))
+    monkeypatch.setattr("devboost.runnerhost.gitkey.ensure", host_step("gitkey"))
+    monkeypatch.setattr("devboost.runnerhost.nix.trusted_problem", host_step("trusted"))
+    monkeypatch.setattr("devboost.runnerhost.tailscale.ensure", host_step("tailscale"))
+    monkeypatch.setattr(
+        "devboost.runnerhost.tailscale.ssh_ready", lambda ctx: s.ssh == "ready"
+    )
+    monkeypatch.setattr(
+        "devboost.runnerhost.tailscale.ssh_state",
+        lambda ctx: "on" if s.ssh == "ready" else s.ssh,
+    )
+    monkeypatch.setattr("devboost.runnerhost.tailscale.CLI_BINS", ())
+    monkeypatch.setattr("socket.gethostname", lambda: HOST)
+    monkeypatch.setattr(
+        "devboost.cli.runner.scheduler_paths",
+        lambda user, *, home, docker: (
+            [*(["/home"] if home else []), *(["/var/lib/docker"] if docker else [])], []
+        ),
+    )
     monkeypatch.setattr("devboost.accounts.reconcile.save", save)
     monkeypatch.setattr("devboost.accounts.reconcile.apply_user", apply_user)
     monkeypatch.setattr("devboost.accounts.bootstrap.bootstrap_user", bootstrap_user)
@@ -115,16 +182,18 @@ def test_existing_unmanaged_account_refused_and_untouched(spies: Spies) -> None:
     assert result.exit_code == 2
     assert (
         "runner: alice already exists on this machine and is not managed by dev-boost. "
-        "Nothing was changed. Use another --name, or pass --adopt to take it over (its "
-        "sudo and docker rights will be set to what you ask for here)."
+        "It was left untouched. Pick another --name."
     ) in result.output
+    assert "--adopt" not in result.output  # never suggested: it ends a daily user's sessions
     assert spies.save == [] and spies.apply == [] and spies.bootstrap == []
     assert spies.ex.calls == []  # no group call, and no other command either
 
 
 def test_adopt_takes_over_an_existing_account(spies: Spies) -> None:
     spies.existing.add("alice")
-    result = cli.invoke(app, ["runner", "--name", "alice", "--adopt", "--ssh-key", KEY])
+    result = cli.invoke(
+        app, ["runner", "--name", "alice", "--adopt", "--ssh-key", KEY, "--containers", "none"]
+    )
     assert result.exit_code == 0, result.output
     saved = spies.save[0]["alice"]
     assert saved.privilege == "none" and saved.bootstrap_profiles == ("runner",)
@@ -174,23 +243,25 @@ def test_default_saves_applies_and_prints_next_steps(spies: Spies, tmp_path: Pat
     saved = spies.save[0]["runner"]
     assert saved == _runner()  # caps from the machine: 24 GB, 4 CPUs
     assert spies.apply == [saved]
-    assert [step for step in spies.order if isinstance(step, str)] == ["save", "apply"]
+    assert spies.steps() == [
+        "nix", "docker", "save", "apply", "bfq", "gitkey", "trusted", "tailscale"
+    ]
     # The profile is bootstrapped as that user, through the one call the merge flips.
     assert spies.bootstrap == [("runner", tmp_path, {"isolated": True})]
     assert (
-        "next, as the owner: 1) sign in to each agent CLI as runner (claude auth login; "
-        "codex login --device-auth)  2) give runner git access to your projects  3) on "
-        "your own machine: runners add <runner-name> runner@<this-host>"
+        "sign in to each agent CLI as runner yourself (claude auth login; "
+        "codex login --device-auth)"
     ) in result.output
     assert "review runner's caps for this machine: devboost accounts edit runner" in result.output
-    # A new account is in no group to leave, and `none` adds it to none.
-    assert not [c for c in spies.ex.calls if {"usermod", "gpasswd"} & set(c)]
+    # The default is the root daemon: the account joins the docker group, after the apply.
+    assert ["sudo", "usermod", "-aG", "docker", "runner"] in spies.ex.calls
+    assert not [c for c in spies.ex.calls if "gpasswd" in c]
     assert "has sudo" not in result.output
 
 
 def test_it_installs_no_host_profile(spies: Spies, monkeypatch: pytest.MonkeyPatch) -> None:
     def no_run(*a: Any, **k: Any) -> list[Any]:
-        raise AssertionError("devboost runner installs nothing at host level")
+        raise AssertionError("devboost runner installs no profile on the host")
 
     monkeypatch.setattr("devboost.cli.app._run", no_run)
     assert cli.invoke(app, ["runner", "--ssh-key", KEY]).exit_code == 0
@@ -205,11 +276,11 @@ def test_no_apply_saves_only(spies: Spies) -> None:
     assert len(spies.save) == 1 and spies.save[0]["runner"].ram == "8G"
     assert spies.apply == [] and spies.bootstrap == []
     assert spies.group_calls() == []
-    assert "next, as the owner" not in result.output
+    assert "runners add" not in result.output
+    assert spies.steps() == ["save"]  # nothing at host level either
 
 
 def test_dry_run_prints_recipe_and_writes_nothing(spies: Spies) -> None:
-    spies.ex.present.add("dockerd")
     result = cli.invoke(
         app,
         ["runner", "--dry-run", "--ssh-key", KEY, "--ssh-key", KEY + "2",
@@ -218,6 +289,7 @@ def test_dry_run_prints_recipe_and_writes_nothing(spies: Spies) -> None:
     assert result.exit_code == 0, result.output
     for part in ("runner", "14G", "300%", "4096", "nopasswd", "root-daemon", "ssh keys: 2"):
         assert part in result.output
+    assert "  login: ready (2 authorized keys)" in result.output
     # The profile's module order, each module on its own line.
     lines = [line.strip() for line in result.output.splitlines()]
     for module in ("claude-code", "codex-code", "agent-config", "runner-account-config"):
@@ -227,7 +299,10 @@ def test_dry_run_prints_recipe_and_writes_nothing(spies: Spies) -> None:
     assert spies.save == [] and spies.apply == [] and spies.bootstrap == []
     assert spies.ex.calls == []  # no command at all: nothing changed, no group call
     assert not spies.users_path.exists()
-    assert "next, as the owner" not in result.output
+    assert "runners add" not in result.output
+    # Each host step was asked for its state, with the dry-run ctx, and nothing else ran.
+    assert spies.steps() == ["nix", "docker", "bfq", "gitkey", "tailscale"]
+    assert all(dry for dry, _keep in spies.seen)
 
 
 def test_dry_run_still_refuses_an_unmanaged_account(spies: Spies) -> None:
@@ -240,18 +315,29 @@ def test_dry_run_still_refuses_an_unmanaged_account(spies: Spies) -> None:
 # --- containers -------------------------------------------------------------------------
 
 
-def test_root_daemon_without_docker_exits_2(spies: Spies) -> None:
-    result = cli.invoke(app, ["runner", "--containers", "root-daemon", "--ssh-key", KEY])
-    assert result.exit_code == 2
+@pytest.mark.parametrize("state", ["ready", "installed"])
+def test_docker_group_only_after_a_docker_step_that_ended_well(spies: Spies, state: Any) -> None:
+    spies.host["docker"] = Step("docker", state, "docker.service is active")
+    assert cli.invoke(app, ["runner", "--ssh-key", KEY]).exit_code == 0
+    assert ["sudo", "usermod", "-aG", "docker", "runner"] in spies.ex.calls
+
+
+def test_docker_still_needed_adds_no_group_and_shows_in_readiness(spies: Spies) -> None:
+    spies.host["docker"] = Step(
+        "docker", "needed", "Docker is installed but not running; left as it is",
+        "sudo systemctl enable --now docker.service",
+    )
+    result = cli.invoke(app, ["runner", "--ssh-key", KEY])
+    assert result.exit_code == 0, result.output  # still needed is not a failure
+    assert not [c for c in spies.ex.calls if "usermod" in c]
+    assert spies.apply and "was not added to the docker group" in result.output
     assert (
-        "runner: --containers root-daemon needs Docker installed on this machine first "
-        "(devboost install docker)"
+        "  docker: still needed: Docker is installed but not running; left as it is\n"
+        "      sudo systemctl enable --now docker.service\n"
     ) in result.output
-    assert spies.save == [] and spies.apply == [] and spies.ex.calls == []
 
 
 def test_root_daemon_adds_group_and_warns(spies: Spies) -> None:
-    spies.ex.present.add("dockerd")
     result = cli.invoke(app, ["runner", "--containers", "root-daemon", "--ssh-key", KEY])
     assert result.exit_code == 0, result.output
     add = ["sudo", "usermod", "-aG", "docker", "runner"]
@@ -264,17 +350,22 @@ def test_root_daemon_adds_group_and_warns(spies: Spies) -> None:
 
 
 def test_root_daemon_group_add_failure_exits_1(spies: Spies) -> None:
-    spies.ex.present.add("dockerd")
     spies.ex.scripts["usermod"] = Result(6, stderr="group 'docker' does not exist")
     result = cli.invoke(app, ["runner", "--containers", "root-daemon", "--ssh-key", KEY])
     assert result.exit_code == 1
     assert "is in the docker group" not in result.output
+    assert "  account: still needed: failed: could not add runner to the docker group" in (
+        result.output
+    )
 
 
 def test_none_has_apply_drop_the_docker_group(spies: Spies) -> None:
     _seed(spies, _runner())
-    result = cli.invoke(app, ["runner", "--ssh-key", KEY])
+    result = cli.invoke(app, ["runner", "--ssh-key", KEY, "--containers", "none"])
     assert result.exit_code == 0, result.output
+    assert "docker" not in spies.steps()  # the Docker step is skipped, not run
+    assert "  docker: skipped (--containers none)" in result.output
+    assert spies.bfq_paths == [["/home"]]  # and Docker's data is not the account's to fill
     assert spies.apply_kw == [{"drop_groups": ("docker",), "check_sudo": True}]
     # Nothing is announced here for a step that may not happen: apply_user reports
     # what it really removed.
@@ -326,8 +417,13 @@ def test_rerun_keeps_a_disabled_account_disabled(spies: Spies) -> None:
     result = cli.invoke(app, ["runner"])
     assert result.exit_code == 0, result.output
     assert spies.stored().enabled is False
-    assert "runner is disabled and stays disabled" in result.output
-    assert "next, as the owner" not in result.output
+    assert "  account: still needed: runner is disabled and stays disabled\n" in result.output
+    assert "      sudo devboost accounts enable runner\n" in result.output
+    assert "runners add" not in result.output
+    assert "gitkey" not in spies.steps() and not [c for c in spies.ex.calls if "usermod" in c]
+    # It is there, so what only looks at it still runs.
+    assert spies.bfq_paths == [["/home", "/var/lib/docker"]] and "trusted" in spies.steps()
+    assert "  git-key: still needed: no key was made: the account is disabled" in result.output
 
 
 def test_failed_apply_exits_1_without_next_steps(
@@ -338,12 +434,17 @@ def test_failed_apply_exits_1_without_next_steps(
     def boom(ctx: Ctx, user: ManagedUser, **k: Any) -> None:
         raise AccountsError("could not write ~/.ssh/authorized_keys")
 
-    spies.ex.present.add("dockerd")
     monkeypatch.setattr("devboost.accounts.reconcile.apply_user", boom)
     result = cli.invoke(app, ["runner", "--containers", "root-daemon", "--ssh-key", KEY])
     assert result.exit_code == 1
     assert not [c for c in spies.ex.calls if "usermod" in c]  # no docker rights either
-    assert "next, as the owner" not in result.output
+    assert "runners add" not in result.output
+    # What needs the account is not tried; the rest still runs and the table is printed.
+    assert spies.steps() == ["nix", "docker", "save", "bfq", "tailscale"]
+    assert spies.bfq_paths == [["/var/lib/docker"]]  # never a path under a home not made
+    for row in ("account", "login", "git-key", "nix-trusted"):
+        assert f"  {row}: still needed: " in result.output
+    assert "  nix: ready" in result.output and "  tailscale: ready" in result.output
 
 
 # --- keys, privilege, input checks ----------------------------------------------------
@@ -353,9 +454,8 @@ def test_no_keys_still_creates_and_warns(spies: Spies) -> None:
     result = cli.invoke(app, ["runner"])  # HOME is an empty tmp dir: no ~/.ssh/*.pub
     assert result.exit_code == 0, result.output
     assert (
-        "runner: no --ssh-key given and no ~/.ssh/*.pub found: nobody can log in to "
-        "runner until a key is added (sudo devboost runner --name runner "
-        '--ssh-key "$(cat ~/.ssh/id_ed25519.pub)")'
+        "  login: still needed: runner has no authorized key and Tailscale SSH is off\n"
+        '      sudo devboost runner --name runner --ssh-key "$(cat ~/.ssh/id_ed25519.pub)"\n'
     ) in result.output
     assert spies.save[0]["runner"].ssh_authorized_keys == ()
     assert len(spies.apply) == 1
@@ -370,7 +470,7 @@ def test_rerun_of_a_keyless_account_looks_for_the_owners_keys(
     result = cli.invoke(app, ["runner"])
     assert result.exit_code == 0, result.output
     assert spies.stored().ssh_authorized_keys == (KEY,)
-    assert "nobody can log in" not in result.output
+    assert "  login: ready (1 authorized key)" in result.output
 
 
 def test_privilege_other_than_none_warns(spies: Spies) -> None:
@@ -593,3 +693,402 @@ def test_no_default_key_is_read_from_a_managed_home_whose_row_is_unreadable(
     )
     assert cli.invoke(app, ["runner"]).exit_code == 0
     assert spies.stored().ssh_authorized_keys == ()
+
+
+# --- the whole machine in one command (Q1 to Q8) -------------------------------------------
+
+
+def _table(output: str) -> dict[str, str]:
+    """The readiness rows of *output*: item -> the rest of its line."""
+    rows = re.findall(r"^  ([a-z-]+): (.*)$", output, flags=re.MULTILINE)
+    return {name: rest for name, rest in rows if name in rn.ITEMS}
+
+
+def test_macos_is_refused_before_anything_else(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from devboost.core.osinfo import OsInfo
+
+    monkeypatch.setattr(osinfo, "detect", lambda: OsInfo("macos", "macos", "arm64"))
+    monkeypatch.setattr("os.geteuid", lambda: 501)  # root on macOS is refused app-wide
+    result = cli.invoke(app, ["runner", "--name", "a b"])  # not even the values are read
+    assert result.exit_code == 2
+    # The app's own gate for its Linux-only commands (cli/host.LINUX_ONLY), before the
+    # command's code: one line.
+    assert result.output == "error `devboost runner` is Linux-only\n"
+    assert spies.order == [] and spies.ex.calls == []
+
+
+def test_the_name_of_the_admin_who_runs_it_is_refused(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("USER", "faisal")  # who the run is for (conftest reads $USER)
+    spies.existing.add("faisal")
+    result = cli.invoke(app, ["runner", "--name", "faisal", "--adopt", "--ssh-key", KEY])
+    assert result.exit_code == 2
+    assert (
+        "runner: faisal is the account you are running this as. A runner account must "
+        "never be the one that owns your files and the installed devboost. Pick another "
+        "--name. Nothing was changed."
+    ) in result.output
+    assert spies.order == [] and spies.ex.calls == [] and not spies.users_path.exists()
+
+
+def test_a_stale_sudo_uid_is_nobodys_name(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from devboost.exec.invoker import UnknownInvoker
+
+    def nobody() -> str:
+        raise UnknownInvoker(4242)
+
+    monkeypatch.setattr("devboost.exec.invoker.run_user_name", nobody)
+    assert cli.invoke(app, ["runner", "--ssh-key", KEY]).exit_code == 0
+
+
+def test_no_service_is_restarted_from_the_first_host_step_on(spies: Spies) -> None:
+    assert cli.invoke(app, ["runner", "--ssh-key", KEY]).exit_code == 0
+    assert spies.steps()[0] == "nix"
+    assert [keep for _dry, keep in spies.seen] == ["1"] * len(HOST_STEPS)
+    assert os.environ[pkg.KEEP_SERVICES_VAR] == "1"  # the bootstrap's process inherits it
+
+
+def test_a_dry_run_and_no_apply_leave_the_environment_alone(spies: Spies) -> None:
+    for flag in ("--dry-run", "--no-apply"):
+        assert cli.invoke(app, ["runner", "--ssh-key", KEY, flag]).exit_code == 0
+        assert os.environ[pkg.KEEP_SERVICES_VAR] == ""
+
+
+def test_tailscale_is_the_last_step_and_the_account_comes_after_docker(spies: Spies) -> None:
+    assert cli.invoke(app, ["runner", "--ssh-key", KEY]).exit_code == 0
+    assert spies.steps() == [
+        "nix", "docker", "save", "apply", "bfq", "gitkey", "trusted", "tailscale"
+    ]
+    add = ["sudo", "usermod", "-aG", "docker", "runner"]
+    assert spies.order.index("apply") < spies.order.index(add) < spies.order.index("bfq")
+    assert spies.bfq_paths == [["/home", "/var/lib/docker"]]
+    assert spies.trusted_groups == [{"runner", "docker"}]  # with the group it just joined
+
+
+def test_everything_ready_prints_the_table_and_the_two_lines(spies: Spies) -> None:
+    result = cli.invoke(app, ["runner", "--ssh-key", KEY])
+    assert result.exit_code == 0, result.output
+    assert _table(result.output) == {
+        "nix": "ready (multi-user (daemon socket present))",
+        "docker": "ready (docker.service is active)",
+        "io-scheduler": "ready (bfq on sda)",
+        "tailscale": "ready (running; Tailscale SSH is off)",
+        "account": "ready (runner)",
+        "login": "ready (1 authorized key)",
+        "git-key": "ready (runner already has a key)",
+        "nix-trusted": "ready (runner is not a Nix trusted user)",
+    }
+    assert list(_table(result.output)) == list(rn.ITEMS)  # always in this order
+    lines = result.output.splitlines()
+    at = lines.index(f"  runners add <name> runner@{HOST}")
+    assert lines[at + 1] == "  runners doctor <name>"
+    assert sum("runners " in line for line in lines) == 2  # exactly these two
+    # The account's public key, and where it may go.
+    assert f"  {GIT_KEY}" in lines
+    assert "read-only deploy key, one per project" in result.output
+    assert "Never add it to your own account" in result.output
+    assert "runs code you did not write" in result.output
+
+
+def test_a_row_still_needed_with_and_without_a_command(spies: Spies) -> None:
+    spies.host["nix"] = Step(
+        "nix", "needed", "an earlier Nix install did not finish",
+        "sudo /nix/nix-installer uninstall",
+    )
+    spies.host["tailscale"] = Step("tailscale", "needed", "waiting for an admin to approve")
+    spies.host["gitkey"] = (Step("git-key", "needed", "ssh-keygen is not on this machine"), "")
+    spies.host["trusted"] = "/etc/nix/nix.conf lists runner in trusted-users"
+    result = cli.invoke(app, ["runner", "--ssh-key", KEY])
+    assert result.exit_code == 0, result.output  # nothing failed: the owner has steps left
+    lines = result.output.splitlines()
+    at = lines.index("  nix: still needed: an earlier Nix install did not finish")
+    assert lines[at + 1] == "      sudo /nix/nix-installer uninstall"
+    at = lines.index("  tailscale: still needed: waiting for an admin to approve")
+    assert lines[at + 1].startswith("  account: ")  # no empty command line
+    assert "  git-key: still needed: ssh-keygen is not on this machine" in lines
+    assert "  nix-trusted: still needed: /etc/nix/nix.conf lists runner in trusted-users" in lines
+    assert "deploy key" not in result.output  # no key, so no place to add one
+    assert f"  runners add <name> runner@{HOST}" in lines  # the account itself is ready
+
+
+def test_installed_and_would_install_rows(spies: Spies) -> None:
+    spies.host["docker"] = Step("docker", "installed", "docker.service enabled and started")
+    result = cli.invoke(app, ["runner", "--ssh-key", KEY])
+    assert _table(result.output)["docker"] == (
+        "ready (set up now: docker.service enabled and started)"
+    )
+    spies.host["nix"] = Step("nix", "would-install", "Determinate Nix, multi-user")
+    result = cli.invoke(app, ["runner", "--ssh-key", KEY, "--dry-run"])
+    assert _table(result.output)["nix"] == "would install (Determinate Nix, multi-user)"
+
+
+@pytest.mark.parametrize("step", ["nix", "docker", "bfq", "gitkey", "trusted", "tailscale"])
+def test_a_step_that_raises_does_not_stop_the_others(spies: Spies, step: str) -> None:
+    spies.host[step] = InstallError(step, "curl --fail https://example.invalid", 22)
+    result = cli.invoke(app, ["runner", "--ssh-key", KEY])
+    assert result.exit_code == 1
+    assert spies.steps() == [
+        "nix", "docker", "save", "apply", "bfq", "gitkey", "trusted", "tailscale"
+    ]
+    table = _table(result.output)
+    assert list(table) == list(rn.ITEMS)
+    failed = [name for name, rest in table.items() if rest.startswith("still needed: failed: ")]
+    row = {"bfq": "io-scheduler", "gitkey": "git-key", "trusted": "nix-trusted"}.get(step, step)
+    assert failed == [row] and "exit 22" in table[row]
+    # A Docker step that failed gives nobody the docker group.
+    assert (step == "docker") == (not [c for c in spies.ex.calls if "usermod" in c])
+
+
+def test_a_dry_run_step_that_raises_is_a_row_and_exit_1(spies: Spies) -> None:
+    from devboost.core.errors import UnsupportedOS
+
+    spies.host["nix"] = UnsupportedOS("no pinned Nix installer binary for 'riscv64'")
+    result = cli.invoke(app, ["runner", "--ssh-key", KEY, "--dry-run"])
+    assert result.exit_code == 1
+    assert "  nix: still needed: failed: " in result.output and "riscv64" in result.output
+    assert spies.steps() == ["nix", "docker", "bfq", "gitkey", "tailscale"]
+
+
+def test_a_second_run_with_everything_ready_issues_no_changing_command(spies: Spies) -> None:
+    assert cli.invoke(app, ["runner", "--ssh-key", KEY]).exit_code == 0
+    spies.ex.scripts["id"] = Result(0, stdout="runner docker\n")  # what the first run left
+    spies.ex.calls.clear()
+    result = cli.invoke(app, ["runner"])
+    assert result.exit_code == 0, result.output
+    # The stale-sudoers prune and the group read; the account's own convergence is
+    # apply_user's (faked here, and pinned by its own tests).
+    assert [c[:2] if c[0] == "sudo" else c[:1] for c in spies.ex.calls] == [
+        ["sudo", "find"], ["id"]
+    ]
+    assert "still needed" not in result.output
+
+
+# --- who can log in -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("keys", "ssh", "row"),
+    [
+        (True, "off", "ready (1 authorized key)"),
+        (False, "ready", "ready (Tailscale SSH)"),
+        (False, "off", "still needed: runner has no authorized key and Tailscale SSH is off"),
+        (
+            False, "on",
+            "still needed: runner has no authorized key and Tailscale is not running "
+            "(its SSH is turned on)",
+        ),
+        (
+            False, "unknown",
+            "still needed: runner has no authorized key and whether Tailscale SSH is on is "
+            "unknown",
+        ),
+    ],
+)
+def test_login_readiness(spies: Spies, keys: bool, ssh: str, row: str) -> None:
+    spies.ssh = ssh
+    result = cli.invoke(app, ["runner", *(["--ssh-key", KEY] if keys else [])])
+    assert result.exit_code == 0, result.output
+    assert _table(result.output)["login"] == row
+    assert "nobody can log in" not in result.output
+
+
+# --- the staged copy --------------------------------------------------------------------
+
+STAGED = Path("/opt/devboost/devboost-0.0.0")
+
+
+def _frozen(monkeypatch: pytest.MonkeyPatch, *, staged: bool) -> list[Any]:
+    import sys
+
+    made: list[Any] = []
+
+    def stage_binary(ex: Any) -> Path:
+        made.append(ex)
+        return STAGED
+
+    monkeypatch.setattr(sys, "_MEIPASS", "/tmp/_MEI0", raising=False)
+    monkeypatch.setattr(sys, "argv", ["/usr/local/bin/devboost", "runner", "--ssh-key", KEY])
+    monkeypatch.setattr("devboost.accounts.isolated.runs_staged", lambda: staged)
+    monkeypatch.setattr("devboost.accounts.isolated.stage_binary", stage_binary)
+    return made
+
+
+def test_a_frozen_binary_outside_the_stage_dir_runs_itself_again_from_it(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = _frozen(monkeypatch, staged=False)
+    spies.ex.scripts[str(STAGED)] = Result(3)
+    result = cli.invoke(app, ["runner", "--ssh-key", KEY])
+    assert result.exit_code == 3  # the staged run's own status
+    assert len(made) == 1
+    assert spies.ex.calls == [[str(STAGED), "runner", "--ssh-key", KEY]]
+    assert spies.ex.cwds == [Path.cwd()]  # the same arguments in the same directory
+    assert spies.steps() == []  # every step is the staged process's
+    assert os.environ[pkg.KEEP_SERVICES_VAR] == "1"  # which inherits this
+
+
+@pytest.mark.parametrize("flag", ["--dry-run", "--no-apply"])
+def test_a_run_that_applies_nothing_stages_nothing(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch, flag: str
+) -> None:
+    made = _frozen(monkeypatch, staged=False)
+    assert cli.invoke(app, ["runner", "--ssh-key", KEY, flag]).exit_code == 0
+    assert made == [] and spies.ex.calls == []
+
+
+def test_a_refused_run_stages_nothing(spies: Spies, monkeypatch: pytest.MonkeyPatch) -> None:
+    made = _frozen(monkeypatch, staged=False)
+    spies.existing.add("alice")
+    assert cli.invoke(app, ["runner", "--name", "alice"]).exit_code == 2
+    assert made == [] and spies.ex.calls == []
+
+
+def test_the_staged_copy_and_a_source_checkout_run_the_steps_themselves(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = _frozen(monkeypatch, staged=True)
+    assert cli.invoke(app, ["runner", "--ssh-key", KEY]).exit_code == 0
+    assert made == [] and spies.steps()[0] == "nix"
+    spies.order.clear()
+    monkeypatch.delattr("sys._MEIPASS")  # from source: nothing to stage
+    monkeypatch.setattr("devboost.accounts.isolated.runs_staged", lambda: False)
+    assert cli.invoke(app, ["runner", "--ssh-key", KEY]).exit_code == 0
+    assert made == [] and spies.steps()[0] == "nix"
+
+
+def test_a_copy_that_cannot_be_staged_is_one_line(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from devboost.accounts.config import AccountsError
+
+    _frozen(monkeypatch, staged=False)
+
+    def refuse(ex: Any) -> Path:
+        raise AccountsError("/opt does not belong to root")
+
+    monkeypatch.setattr("devboost.accounts.isolated.stage_binary", refuse)
+    result = cli.invoke(app, ["runner", "--ssh-key", KEY])
+    assert result.exit_code == 1 and "/opt does not belong to root" in result.output
+    assert spies.steps() == [] and "Traceback" not in result.output
+
+
+# --- this machine's name, and the disks ---------------------------------------------------
+
+
+def _tailscale(spies: Spies, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, status: Any) -> None:
+    import json
+
+    cli_bin = tmp_path / "tailscale"
+    cli_bin.touch()
+    monkeypatch.setattr("devboost.runnerhost.tailscale.CLI_BINS", (str(cli_bin),))
+    spies.ex.scripts[str(cli_bin)] = Result(0, stdout=json.dumps(status))
+
+
+@pytest.mark.parametrize(
+    ("status", "host"),
+    [
+        ({"BackendState": "Running", "Self": {"DNSName": "builder.tailnet.example."}},
+         "builder.tailnet.example"),
+        ({"BackendState": "NeedsLogin", "Self": {"DNSName": "builder.tailnet.example."}}, HOST),
+        ({"BackendState": "Running", "Self": {"DNSName": ""}}, HOST),
+        ({"BackendState": "Running", "Self": {"DNSName": "a b; reboot."}}, HOST),
+        ({"BackendState": "Running"}, HOST),
+        (["not", "an", "object"], HOST),
+    ],
+)
+def test_the_host_in_the_runners_line(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, status: Any, host: str
+) -> None:
+    _tailscale(spies, monkeypatch, tmp_path, status)
+    result = cli.invoke(app, ["runner", "--ssh-key", KEY])
+    assert f"  runners add <name> runner@{host}" in result.output.splitlines()
+
+
+def test_a_hostname_that_is_not_a_plain_name_is_not_printed(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("socket.gethostname", lambda: "bad\x1b[2Jname")
+    result = cli.invoke(app, ["runner", "--ssh-key", KEY])
+    assert "  runners add <name> runner@<this-host>" in result.output.splitlines()
+
+
+def test_scheduler_paths_are_roots_own_and_never_inside_the_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import pwd
+    from types import SimpleNamespace
+
+    real = tmp_path / "var" / "home"
+    real.mkdir(parents=True)
+    (tmp_path / "home").symlink_to(real)  # as on an image-based Fedora
+    docker_root = tmp_path / "docker"
+    docker_root.mkdir()
+    monkeypatch.setattr(
+        pwd, "getpwnam", lambda name: SimpleNamespace(pw_dir=f"{tmp_path}/home/{name}")
+    )
+    monkeypatch.setattr("devboost.cli.runner.DOCKER_ROOT", str(docker_root))
+    checked: list[str] = []
+
+    def chain_problem(path: str) -> str | None:
+        checked.append(path)
+        return None
+
+    monkeypatch.setattr("devboost.accounts.isolated.chain_problem", chain_problem)
+    paths, notes = REAL_PATHS(_runner(), home=True, docker=True)
+    # The real path of the home's parent (no link in it), then Docker's data.
+    assert paths == [os.path.realpath(real), str(docker_root)] and notes == []
+    assert checked == [f"{tmp_path}/home"]  # judged as the kernel resolves it
+    assert REAL_PATHS(_runner(), home=False, docker=True)[0] == [str(docker_root)]
+    monkeypatch.setattr("devboost.cli.runner.DOCKER_ROOT", str(tmp_path / "absent"))
+    assert REAL_PATHS(_runner(), home=False, docker=True) == ([], [])
+
+    # A parent somebody else controls is not given to the step, and that is said.
+    monkeypatch.setattr(
+        "devboost.accounts.isolated.chain_problem", lambda path: f"{path} does not belong to root"
+    )
+    paths, notes = REAL_PATHS(_runner(), home=True, docker=False)
+    assert paths == [] and len(notes) == 1 and "does not belong to root" in notes[0]
+
+
+def test_scheduler_paths_of_an_account_not_made_yet(monkeypatch: pytest.MonkeyPatch) -> None:
+    import pwd
+
+    def absent(name: str) -> Any:
+        raise KeyError(name)
+
+    monkeypatch.setattr(pwd, "getpwnam", absent)
+    monkeypatch.setattr("devboost.accounts.isolated.chain_problem", lambda path: None)
+    monkeypatch.setattr("os.path.realpath", lambda path: path)
+    assert REAL_PATHS(_runner(), home=True, docker=False) == (["/home"], [])
+
+
+def test_a_path_that_was_withheld_shows_in_the_scheduler_row(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "devboost.cli.runner.scheduler_paths",
+        lambda user, *, home, docker: (
+            ["/var/lib/docker"], ["the disk under runner's home was not looked at: /home is odd"]
+        ),
+    )
+    result = cli.invoke(app, ["runner", "--ssh-key", KEY])
+    assert result.exit_code == 0, result.output
+    assert _table(result.output)["io-scheduler"] == (
+        "still needed: the disk under runner's home was not looked at: /home is odd; bfq on sda"
+    )
+
+
+def test_help_says_what_it_installs_and_what_adopt_ends() -> None:
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", cli.invoke(app, ["runner", "--help"]).output)
+    text = " ".join(plain.split())
+    for word in ("Nix", "Docker", "Tailscale", "disk scheduler"):
+        assert word in text
+    assert "never installs anything at host level" not in text
+    flat = re.sub(r"[│\s]+", " ", plain)
+    assert "ends that account's sessions and jobs" in flat
+    assert "never for a daily user" in flat
