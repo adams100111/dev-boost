@@ -200,3 +200,18 @@ def test_root_without_sudo_keeps_its_own_environment(monkeypatch: pytest.MonkeyP
     seen = _capture(monkeypatch, 0)
     RealExecutor().run(["true"])
     assert seen[0][0] == ["true"] and seen[0][1]["PATH"] != SYSTEM_PATH
+
+
+@pytest.mark.parametrize("var", ["TMPDIR", "TEMP", "TMP"])
+def test_a_system_scoped_command_never_gets_the_callers_temp_directory(
+    monkeypatch: pytest.MonkeyPatch, var: str
+) -> None:
+    """Under `sudo -E` the caller's TMPDIR can be a directory that caller owns: root's
+    `mktemp -d` there would hand them what root downloads before root runs it."""
+    from devboost.exec.executor import RealExecutor
+
+    monkeypatch.setenv(var, "/home/somebody/tmp")
+    seen = _capture(monkeypatch, 0)
+    RealExecutor().system_scoped().run(["mktemp", "-d"])
+    RealExecutor().run(["mktemp", "-d"], sudo=True)  # root's own command
+    assert [var in env for _cmd, env in seen] == [False, False]
