@@ -2016,3 +2016,23 @@ def test_no_apply_says_that_sudo_flags_must_be_typed_again_for_an_account_that_e
     assert result.exit_code == 0 and spies.stored().privilege == "full"
     assert "type the sudo flags again on that run" in result.output
     assert "type the sudo flags" not in cli.invoke(app, ["runner", "--no-apply"]).output
+
+
+def test_no_apply_still_says_what_the_saved_row_changes(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing of the machine is read for it: the key list and the commands of the row."""
+    from devboost.core import log
+
+    said: list[str] = []
+    monkeypatch.setattr(log, "info", said.append)
+    _seed(spies, _runner(privilege="allowlist", sudo_commands=("/usr/bin/a",)))
+    result = cli.invoke(
+        app, ["runner", "--no-apply", "--ssh-key", KEY2, "--sudo-cmd", "/usr/bin/b"]
+    )
+    assert result.exit_code == 0, result.output
+    assert (
+        "runner: runner changes: ssh keys: the list is replaced (1 -> 1), "
+        "sudo commands /usr/bin/a -> /usr/bin/b"
+    ) in said
+    assert spies.ex.calls == []

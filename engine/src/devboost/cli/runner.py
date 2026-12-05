@@ -630,6 +630,7 @@ def _would_change(
     dropin: str | None,
     admin: str,
     widen: bool,
+    looked: bool,
 ) -> tuple[list[str], list[str]]:
     """(what applying *user* changes for an account that exists, besides its caps;
     what it leaves narrower than stored, or could not read).
@@ -638,6 +639,8 @@ def _would_change(
     sudo rules and the groups from the machine, as ``apply_user`` decides them: *held*
     are the account's groups now, *dropin* the text of its sudoers drop-in (None when
     it was not read). Every right the apply takes away is said with what that ends.
+    Without *looked* (`--no-apply`: the machine is not read, and nothing is applied)
+    only what the saved row changes is said: the key list and the sudo commands.
     Reads nothing: one answer for the dry run's row and for the lines a real run
     prints before it applies.
     """
@@ -654,6 +657,11 @@ def _would_change(
     elif stored.ssh_authorized_keys != new:
         old = stored.ssh_authorized_keys
         out.append(f"ssh keys: the list is replaced ({len(old)} -> {len(new)})")
+    if not looked:
+        if stored is not None and stored.sudo_commands != user.sudo_commands:
+            old, cmds = stored.sudo_commands, user.sudo_commands
+            out.append(f"sudo commands {', '.join(old) or 'none'} -> {', '.join(cmds) or 'none'}")
+        return out, []
     rights, notes = reconcile.rights_preview(user, held, dropin, admin=admin, widen=widen)
     out += rights
     if user.containers == "none" and "docker" in held:
@@ -849,10 +857,10 @@ def provision(
     # away by hand is not put back because the stored row still names it.
     widen = not present or asked_tier is not None or bool(sudo_commands)
     notes: list[str] = []
-    if present and (dry_run or apply):
+    if present:
         more, notes = _would_change(
             stored, user, held, pending=reconcile.kill_marker(name).exists(),
-            dropin=dropin, admin=admin, widen=widen,
+            dropin=dropin, admin=admin, widen=widen, looked=looked,
         )
         changed += more
     if applying:

@@ -84,14 +84,14 @@ def _socket() -> str:
 
 
 def _state(ctx: Ctx, unit: str) -> str:
-    """"active", "failed" or "stopped", from `systemctl is-active` alone: it reads the
-    unit's state and starts nothing. systemctl(1), is-active: "Returns an exit code 0 if
-    at least one is active, or non-zero otherwise. Unless --quiet is specified, this
-    will also print the current unit state to standard output." """
+    """The unit's state from `systemctl is-active` alone, which reads it and starts
+    nothing: "active", or the word systemd prints for a unit that is not ("inactive",
+    "failed", "activating", ...). systemctl(1), is-active: "Returns an exit code 0 if at
+    least one is active, or non-zero otherwise. Unless --quiet is specified, this will
+    also print the current unit state to standard output." No answer at all (no
+    systemd) reads as "inactive"."""
     res = ctx.ex.run(["systemctl", "is-active", unit])
-    if res.ok:
-        return "active"
-    return "failed" if res.stdout.strip() == "failed" else "stopped"
+    return "active" if res.ok else (res.stdout.strip() or "inactive")
 
 
 def _daemon_runs(ctx: Ctx) -> bool:
@@ -109,17 +109,21 @@ def _found(ctx: Ctx, engine: str, snap: str) -> Step:
 
     - a service unit is active: ready;
     - else a service unit failed: needed, with where to read why and the start command;
-    - else docker.socket is active: ready, Docker starts on first use;
+    - else docker.service is at rest (``inactive``) and docker.socket is active: ready,
+      Docker starts on first use. A service in any other state (being started again
+      after a crash) is not at rest, whatever its socket says;
     - else a real socket and a `dockerd` of root's running (no systemd): ready;
     - else: needed, not running, with the enable command where there is a unit.
     """
-    failed = ""
+    failed, odd = "", ""
     for unit in ([_UNIT] if engine else []) + ([SNAP_UNIT] if snap else []):
         state = _state(ctx, unit)
         if state == "active":
             return Step("docker", "ready", f"{unit} is active")
         if state == "failed":
             failed = failed or unit
+        elif state != "inactive":
+            odd = odd or f" ({unit} is {state})"
     if failed:
         start = "sudo snap start docker" if failed == SNAP_UNIT else "sudo systemctl start docker"
         return Step(
@@ -128,7 +132,7 @@ def _found(ctx: Ctx, engine: str, snap: str) -> Step:
             f"left as it is. `journalctl -u {failed} -n 50` shows why",
             start,
         )
-    if engine and _state(ctx, _SOCKET_UNIT) == "active":
+    if engine and not odd and _state(ctx, _SOCKET_UNIT) == "active":
         return Step("docker", "ready", f"{_SOCKET_UNIT} is active (starts on first use)")
     # An engine somebody started without systemd.
     if _socket() and Path(SOCKET).is_socket() and _daemon_runs(ctx):
@@ -137,12 +141,12 @@ def _found(ctx: Ctx, engine: str, snap: str) -> Step:
     leftovers = engine in STATE_PATHS and not _socket()
     if engine and _unit_file(_UNIT):
         return Step(
-            "docker", "needed", "Docker is installed but not running; left as it is",
+            "docker", "needed", f"Docker is installed but not running{odd}; left as it is",
             f"sudo systemctl enable --now {_UNIT}",
         )
     if snap and (not engine or leftovers):
         return Step(
-            "docker", "needed", "Docker is installed but not running; left as it is",
+            "docker", "needed", f"Docker is installed but not running{odd}; left as it is",
             "sudo snap start --enable docker",
         )
     if leftovers:

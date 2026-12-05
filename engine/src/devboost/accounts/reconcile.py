@@ -54,15 +54,17 @@ def dropin_change(user: ManagedUser, dropin: str, *, widen: bool) -> DropinChang
     With *widen* the stored tier is written, whatever is there. Without it the account
     never gets more than the drop-in on disk grants: a command that is stored but not
     there is left out, and a file that grants less than a stored ``nopasswd`` stays as
-    it is. What is written is always built from the stored commands, never from the
-    text on disk. One function for the apply and for what is announced before it.
+    it is. So does a file with no command in dev-boost's own format (its owner wrote
+    something else there) under a tier that has a drop-in: what it grants is not known
+    to be more. What is written is always built from the stored commands, never from
+    the text on disk. One function for the apply and for what is announced before it.
     """
     wanted = {"nopasswd": ("ALL",), "allowlist": user.sudo_commands}.get(user.privilege, ())
     had = _sudo_commands(dropin)
     grant: tuple[str, ...] | None = wanted
     if not widen and "ALL" not in had:
-        if "ALL" in wanted:
-            grant = None if had else ()
+        if "ALL" in wanted or (wanted and not had):
+            grant = None if dropin.strip() else ()  # as it is; one that is gone stays gone
         else:
             grant = tuple(c for c in wanted if c in had)
     after = had if grant is None else set(grant)
@@ -116,7 +118,11 @@ def rights_preview(
             + ("replaced" if change.grant else "removed")
         )
     if "ALL" in change.withheld:
-        state = "grants less" if _sudo_commands(dropin) else "is gone"
+        state = (
+            "grants less" if _sudo_commands(dropin)
+            else "is gone" if not dropin.strip()
+            else "grants nothing dev-boost can read"
+        )
         notes.append(
             f"privilege {tier} is stored for it, but its sudoers drop-in {state}: left as "
             f"it is (pass --privilege {tier} to put it back)"

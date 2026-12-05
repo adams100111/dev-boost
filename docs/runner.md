@@ -210,7 +210,7 @@ Docker.
 |---|---|
 | `docker.service` (or the snap's `snap.docker.dockerd.service`) is active | `ready` |
 | that service is in the `failed` state, whatever `docker.socket` says | `still needed: Docker is installed but its service failed to start`, with `journalctl -u docker.service -n 50` to see why, and `sudo systemctl start docker` (`sudo snap start docker` for the snap) |
-| the service is stopped and `docker.socket` is active | `ready`: Docker starts on first use |
+| the service is at rest (`inactive`) and `docker.socket` is active | `ready`: Docker starts on first use. A service in any other state (`activating` after a crash) is not at rest, and the row names the state |
 | no unit is active, `/run/docker.sock` is a real socket (not a link) and a `dockerd` of root's is running (a machine without systemd) | `ready` |
 | anything else | `still needed: Docker is installed but not running`, with `sudo systemctl enable --now docker.service` where that unit exists |
 
@@ -396,7 +396,9 @@ an account that exists:
 
 So `devboost runner --privilege full --no-apply` followed by a plain `devboost runner`
 does not give an account that exists `full`: the second run needs the flag too, and the
-first one says so. An account that does not exist yet gets the whole stored row.
+first one says so. The same holds for a run with the flag that was interrupted before
+the right was given: type the flag again. A drop-in you rewrote into something
+dev-boost cannot read is left as it is by a run without the flag. An account that does not exist yet gets the whole stored row.
 `devboost accounts apply` is not bound by this: it sets what `users.toml` says.
 
 A re-run can take a right away without a flag: an account whose stored mode is

@@ -808,3 +808,33 @@ def test_a_marker_that_holds_a_lock_state_is_no_uid_of_a_delete() -> None:
     ex.seq[("cat", str(marker))] = [Result(0, stdout=MARKER_TEXT)]
     reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())  # the name is gone already
     assert _has(ex, "sudo", "rm", "-f", str(marker))
+
+
+@pytest.mark.parametrize(
+    ("tier", "stored"), [("nopasswd", ()), ("allowlist", ("/usr/bin/a",))]
+)
+def test_a_drop_in_edited_into_something_else_is_left_by_a_run_that_may_not_widen(
+    tier: str, stored: tuple[str, ...]
+) -> None:
+    """The owner rewrote the file (a rule that asks for the password): no command of
+    dev-boost's own format is in it. It is narrower than the stored tier as far as
+    dev-boost can tell, so it stays, and the note does not call it gone."""
+    text = "#1005 ALL=(ALL) /usr/bin/systemctl\n"
+    user = _user(privilege=tier, sudo_commands=stored)
+    change = reconcile.dropin_change(user, text, widen=False)
+    assert change.grant is None and change.withheld
+    groups = "dev wheel" if tier == "nopasswd" else "dev"
+    changes, notes = reconcile.rights_preview(
+        user, set(groups.split()), text, admin="wheel", widen=False
+    )
+    assert changes == [] and len(notes) == 1 and "gone" not in notes[0]
+    assert "left" in notes[0]
+    ex = _ex([groups], **{DROPIN: [Result(0, stdout=text)]})
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), user, widen=False)
+    assert not _has(ex, "sudo", "rm", "-f", "/etc/sudoers.d/devboost-dev")
+    assert not _has(ex, "sudo", "tee", STAGE_FILE)
+    # A tier without a drop-in still removes it, and says so.
+    changes, _ = reconcile.rights_preview(_user(), {"dev"}, text, admin="", widen=False)
+    assert changes == [
+        "sudo rules change: its drop-in, which grants nothing dev-boost can read, is removed"
+    ]

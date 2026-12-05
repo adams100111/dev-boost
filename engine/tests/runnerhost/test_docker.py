@@ -238,6 +238,22 @@ def test_socket_activated_docker_is_ready(machine: Path) -> None:
     assert ex.calls == [IS_SERVICE, IS_SOCKET]
 
 
+@pytest.mark.parametrize("state", ["activating", "deactivating", "maintenance"])
+def test_a_service_between_two_states_is_not_idle_behind_its_socket(
+    machine: Path, state: str
+) -> None:
+    """Starts on first use only where the service is at rest (`inactive`). One that is
+    being restarted after a crash, with its socket still listening, is not ready."""
+    _put(machine, "/usr/bin/dockerd")
+    _put(machine, "/usr/lib/systemd/system/docker.service")
+    ex = Scripted(answers={
+        ACTIVE: Result(3, stdout=f"{state}\n"), (*ACTIVE, "docker.socket"): Result(0),
+    })
+    step = docker.ensure(Ctx(os=FEDORA, ex=ex))
+    assert (step.state, step.fix) == ("needed", "sudo systemctl enable --now docker.service")
+    assert state in step.detail
+
+
 def test_a_stopped_snap_docker_beside_a_state_directory_is_not_called_leftovers(
     machine: Path,
 ) -> None:
