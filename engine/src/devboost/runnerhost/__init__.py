@@ -22,3 +22,7 @@ class Step:
     state: State
     detail: str = ""
     fix: str = ""  # the owner's exact command, when state is "needed"
+    #: This run tried to change something and it did not take. Not for what was found
+    #: and left alone, refused before it was tried, or is waiting for the owner: the
+    #: command ends with status 1 when any step says this.
+    failed: bool = False

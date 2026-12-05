@@ -398,6 +398,7 @@ def ensure(ctx: Ctx, paths: Sequence[str], roots: Roots | None = None) -> Step:
     name = "io-scheduler"
     notes: list[str] = []
     fixes: list[str] = []
+    failed = False  # this run tried a change (modprobe, a file, the scheduler) and it did not take
     found: set[str] = set()
     for p in paths:
         disks, why = _disks_of(ctx, roots, p)
@@ -469,6 +470,7 @@ def ensure(ctx: Ctx, paths: Sequence[str], roots: Roots | None = None) -> Step:
             if loaded.ok and kind == "absent":
                 wrote = _tee(ctx, modules, "bfq\n")
                 if not wrote.ok:
+                    failed = True
                     notes.append(
                         f"bfq is loaded now but not at the next boot: writing {modules} "
                         f"failed ({_why(wrote)})"
@@ -479,6 +481,7 @@ def ensure(ctx: Ctx, paths: Sequence[str], roots: Roots | None = None) -> Step:
             kept = "" if kind == "absent" else f" ({modules} exists and is left as it is)"
             notes += [f"{d} is not on bfq and the kernel does not offer it{kept}" for d in still]
             if still:
+                failed = True  # modprobe ran and the kernel still does not offer bfq
                 tee = f" && echo bfq | sudo tee {modules}" if kind == "absent" else ""
                 fixes.append(f"sudo modprobe bfq{tee}")
             missing = still
@@ -491,6 +494,7 @@ def ensure(ctx: Ctx, paths: Sequence[str], roots: Roots | None = None) -> Step:
             wrote = _tee(ctx, rules, body)
             if not wrote.ok or _read(ctx, rules) != body:
                 reason = _why(wrote) if not wrote.ok else "it does not hold what was written"
+                failed = True
                 notes.append(f"{', '.join(todo)} not set: writing {rules} failed ({reason})")
                 fixes.append(f"add the rule for {', '.join(todo)} to {rules} by hand")
                 todo = []
@@ -499,6 +503,7 @@ def ensure(ctx: Ctx, paths: Sequence[str], roots: Roots | None = None) -> Step:
             if sched(d)[0] == "bfq":  # the kernel's answer, not tee's exit code
                 done.append(d)
             else:
+                failed = True
                 notes.append(f"{d} did not take bfq")
                 fixes.append(f"echo bfq | sudo tee {sysfs(d)}")
 
@@ -507,7 +512,9 @@ def ensure(ctx: Ctx, paths: Sequence[str], roots: Roots | None = None) -> Step:
             notes.insert(0, f"bfq set on {', '.join(done)}")
         elif todo and ctx.dry_run:
             notes.insert(0, f"would set bfq on {', '.join(todo)}{trial}")
-        return Step(name, "needed", "; ".join(notes), " && ".join(dict.fromkeys(fixes)))
+        return Step(
+            name, "needed", "; ".join(notes), " && ".join(dict.fromkeys(fixes)), failed=failed
+        )
     if todo and ctx.dry_run:
         return Step(name, "would-install", f"bfq on {', '.join(todo)}{trial}")
     if done:

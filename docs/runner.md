@@ -31,8 +31,8 @@ you already use dev-boost.
 | Step | What it does when the machine has none |
 |---|---|
 | Nix | Installs Determinate Nix with its installer: multi-user, with its daemon, flakes on |
-| Docker | Installs the Docker engine, enables and starts it. Skipped with `--containers none` |
-| Disk scheduler | Puts the disks under the account's home and Docker's data on BFQ, now and at every boot |
+| Docker | Installs the Docker engine, enables and starts it. Skipped when the account's containers mode is `none` |
+| Disk scheduler | Puts the disks under the account's home and Docker's data on BFQ, now and at every boot. Docker's data is where `data-root` in `/etc/docker/daemon.json` says, else `/var/lib/docker`; the daemon itself is never asked |
 | Tailscale | Installs Tailscale and signs in: unattended with `TAILSCALE_AUTHKEY` in the secrets bundle, otherwise it runs `tailscale up --ssh` and you open the link it prints. This step is last, because it can wait for you |
 | Account | Creates the capped account and installs its profile (see "What the account is") |
 | Git key | Makes an SSH key for the account, in the account's own home, and prints the public half |
@@ -60,11 +60,33 @@ Only where this command installed the thing itself:
 
 - Docker turns on IP forwarding at its first start, and drops forwarded packets it does
   not own. This applies only where forwarding was off before.
+- A fresh Docker install on Debian and Ubuntu is simulated first (`apt-get -s`) and is
+  not run if it would upgrade or remove any package the machine has. On the Fedora
+  family dnf has no way to refuse that, so an upgrade of a dependency during a fresh
+  Docker install cannot be ruled out there; the checks for an existing containerd and
+  runc (which stop the install) are the protection.
 - A fresh Tailscale sign-in accepts the tailnet's DNS settings by default.
 - The Nix installer installs Determinate Nix with its daemon.
-- The disk scheduler rule names disks by their kernel name (`sda`, `nvme0n1`). A kernel
-  name can change across reboots.
+- The disk scheduler: the udev rule file `/etc/udev/rules.d/60-runners-ioscheduler.rules`
+  is written, and the scheduler of those disks is set now. Where the kernel does not
+  offer BFQ yet, `modprobe bfq` is run and `/etc/modules-load.d/runners-bfq.conf` is
+  written so the module loads at every boot. The rule names disks by their kernel name
+  (`sda`, `nvme0n1`). A kernel name can change across reboots.
+- The OpenSSH client package is installed when the machine has no `ssh-keygen` (the
+  account's git key needs it).
+- When `devboost` is the single-file binary, a copy of it is put at
+  `/opt/devboost/devboost-<version>` (see "What the account is").
+- On Debian and Ubuntu, `/etc/apt/apt.conf.d/99-devboost-lock-timeout` is written: apt
+  waits for another apt run to finish instead of failing.
 - A rootless Docker that one user runs for themself is not detected, and not touched.
+
+### Telemetry
+
+The Nix installer's own report is turned off for the install. The Determinate Nix
+daemon it installs has its own telemetry, which this command does not change: that is
+your choice. Determinate documents the off switch, the environment variable
+`DETSYS_IDS_TELEMETRY=disabled` for the daemon:
+<https://docs.determinate.systems/guides/telemetry>.
 
 ### A step that fails
 
@@ -72,6 +94,17 @@ A step that fails does not stop the others. The steps that do not need it still 
 table at the end says which step failed and why, and the command exits with status 1.
 When the account step fails, the steps that need the account (the git key, the trusted
 check, the disk under its home) are not tried.
+
+"Failed" means this run tried to change something and it did not take: an install that
+errored, a file that could not be written, a disk that did not take the scheduler, a
+key that could not be made. The command then exits with status 1 even though the row
+reads `still needed`. Something that was found and left alone, an install that was
+refused before it was tried, and a sign-in that waits for you are not failures: the row
+says what is still yours to do and the status is 0.
+
+If the account was created but could not be added to the `docker` group, the `account`
+row says it is ready and that the add failed. The steps that need the account still
+run, and the command exits with status 1. Run it again to finish the add.
 
 ### What it prints at the end
 
@@ -155,12 +188,19 @@ separate process that has become the account and cannot go back to root. That pr
   profile declares none;
 - has 30 minutes. Set `DEVBOOST_BOOTSTRAP_TIMEOUT` (seconds) for a slow machine.
 
-The home directory must sit under directories that only root controls; otherwise the
-command stops and names the directory. If `devboost` is the single-file binary in your
-home (where `get.sh` puts it), root first copies it to `/opt/devboost/devboost-<version>`
-(root-owned, readable by all) and the whole command runs again from that copy, with the
-same arguments. Every step, the account's part included, then runs from a file only
-root can replace. A dry run and `--no-apply` copy nothing. Copies of other
+The home directory must sit under directories that only root controls. Otherwise the
+profile is not installed: the account step fails and names the directory. The account
+exists by then, with its caps and without its profile. The steps that do not need the
+account still run, the disk under that home is not looked at, and the command exits
+with status 1.
+
+If `devboost` is the single-file binary in your home (where `get.sh` puts it), root
+first copies it to `/opt/devboost/devboost-<version>` (root-owned, readable by all).
+The command then replaces itself with that copy, with the same arguments: the same
+process and terminal, so Ctrl-C and the exit status are the copy's own. The copy starts
+in `/`, not in the directory you were in; a relative `--root` is made absolute first.
+Every step, the account's part included, then runs from a file only root can replace.
+Every refusal comes before the copy is written. A dry run and `--no-apply` copy nothing. Copies of other
 versions are removed. The copy is checked before it is run or reused: only root may be
 able to write it or any directory above it, otherwise it is written again or refused.
 
@@ -219,7 +259,8 @@ Pick another name. That is the answer for any account somebody uses.
 that account's sessions and jobs (see "When a right is taken away") and sets its sudo
 and docker rights to what this command line asks for. With `--privilege none` it is
 removed from the admin group (`wheel` or `sudo`) and dev-boost's sudoers file for it is
-removed; with `--containers none` it is removed from the `docker` group. Any sudo it
+removed; with `--containers none` it is removed from the `docker` group. With
+`--containers` left out it keeps the Docker access it has, and gains none. Any sudo it
 still has from elsewhere is reported. It is never for a daily user.
 
 Three more refusals, all before anything is changed:
@@ -234,19 +275,38 @@ Three more refusals, all before anything is changed:
 ## Running it again
 
 Running the command again on an account it created updates that account; `--adopt` is not
-needed. A flag you leave out keeps the value the account already has, so caps you lowered
-with `devboost accounts edit` are not raised back to the defaults. Changed values are
-printed (`ram 14G -> 8G`).
+needed. **A flag you leave out keeps what the account already has. A re-run never raises
+a cap and never widens a right you did not type.** Changed values are printed
+(`ram 14G -> 8G`).
 
-Two things are always set to what the current command line says, flag or no flag:
-`--privilege` (default `none`) and `--containers` (default `root-daemon`). If the account
-was set up with `--containers none`, pass it again on every re-run, or the account joins
-the `docker` group.
+- **Caps** (`--ram`, `--cpu`, `--tasks`, `--disk`): caps you lowered with
+  `devboost accounts edit` are not raised back to the defaults.
+- **Sudo** (`--privilege`): the stored tier stays. `--privilege allowlist` typed with no
+  `--sudo-cmd` is refused unless the account's tier is already `allowlist`.
+- **Docker** (`--containers`): the mode is stored with the account (`containers` in
+  `users.toml`). The table below says which mode a run uses.
+- **SSH keys**: `--ssh-key` replaces the list. Without it the list stays as it is, also
+  when it is empty: your own `~/.ssh/*.pub` are looked for only when the account is
+  created. An account you left without keys on purpose (Tailscale SSH only) stays
+  without keys.
+- **Shell, shell lock, linger, enabled**: what you set with `devboost accounts` stays. A
+  disabled account stays disabled.
 
-SSH keys: `--ssh-key` replaces the list. Without it the keys the account already has
-stay; your own `~/.ssh/*.pub` are looked for only when it has none.
+| The account | `--containers` typed | `--containers` left out |
+|---|---|---|
+| New | the typed mode | `root-daemon` |
+| Managed, mode stored | the typed mode | the stored mode |
+| Managed, from before the mode was stored | the typed mode | `root-daemon` if it is in the `docker` group now, else `none` |
+| Existing, taken over with `--adopt` | the typed mode | `root-daemon` if it is in the `docker` group now, else `none` |
 
-A disabled account stays disabled.
+So only a typed `--containers root-daemon` gives Docker to an account that has none,
+and only then is Docker installed. A typed `--containers none` takes the account out of
+the `docker` group. The mode a run uses is printed with where it comes from, in the dry
+run too.
+
+When the mode is `root-daemon` and Docker was not ready, the account is not added to
+the `docker` group and the `account` row says so. Run the command again once Docker is
+ready, with no flag: the mode is stored, so that run finishes the add.
 
 ## Flags
 
@@ -257,12 +317,12 @@ A disabled account stays disabled.
 | `--cpu` | all cores but one (`300%` on four cores), at least `100%` | CPU cap; `100%` is one core |
 | `--tasks` | `4096` | Most processes and threads at once |
 | `--disk` | none | Disk quota, for example `50G`. Best effort: see [accounts.md](accounts.md) |
-| `--ssh-key` | your `~/.ssh/*.pub` | A public key that may log in; repeat for more |
-| `--containers` | `root-daemon` | `root-daemon` or `none`, see below |
-| `--privilege` | `none` | `none`, `full`, `nopasswd` or `allowlist`. Anything but `none` gives the account sudo, and the command says so |
+| `--ssh-key` | new account: your `~/.ssh/*.pub`; existing: its keys | A public key that may log in; repeat for more |
+| `--containers` | new account: `root-daemon`; existing: the mode it has | `root-daemon` or `none`, see below and "Running it again" |
+| `--privilege` | new account: `none`; existing: its tier | `none`, `full`, `nopasswd` or `allowlist`. Anything but `none` gives the account sudo, and the command says so |
 | `--sudo-cmd` | none | With `--privilege allowlist`: an absolute path (and its arguments) the account may run with sudo, without a password; repeat for more. Checked and written like `accounts create --sudo-cmd`: `,`, `\`, `!`, `=`, `:`, a line break, a `..` part and the word `ALL` are refused |
 | `--adopt` | off | Take over an existing account dev-boost does not manage. It ends that account's sessions and jobs. Never for a daily user |
-| `--dry-run` | off | Print the account, the modules the profile installs on this OS, in order, and what each machine step finds; save, install and change nothing |
+| `--dry-run` | off | Print the account, the modules the profile installs on this OS, in order, and all eight rows of the table: what each machine step finds and what would be created or changed for the account; save, install and change nothing. Where the real run asks first (apt, for Docker), the row says the install happens "unless that would upgrade or remove an installed package" |
 | `--no-apply` | off | Save the account to the registry only. Nothing is installed on the machine either. Run the command again without it to set the machine up |
 | `--force` | off | Reinstall the profile's modules even where they are already in place |
 
@@ -277,12 +337,12 @@ something that matters, lower them.
 
 ## Containers
 
-- **`root-daemon`** (default). The account joins the `docker` group and uses the
+- **`root-daemon`** (the default for a new account). The account joins the `docker` group and uses the
   machine's Docker daemon. Anyone who can talk to that daemon can become root on the
   machine, so this gives up most of what "no sudo" protects. Use it only for jobs you
   trust. Docker is installed when the machine has none. The account joins the group only
   when Docker is ready; if Docker is there but not running, the `docker` line says so
-  with your command, and you run `devboost runner` again afterwards.
+  with your command, and you run `devboost runner` again afterwards (no flag needed).
 - **`none`**. The account cannot use Docker, and the Docker step is skipped. If the
   account is in the `docker` group, it is removed from it, before anything runs as the
   account.
@@ -343,7 +403,7 @@ you set yourself with `systemctl set-property user-<uid>.slice …` stays.
 | Agent CLI versions | update themselves | pinned, updating off |
 | Finish rule | yours | commit, push, report, never merge |
 | Default caps | fixed (`8G`, `200%`, `50G` disk) | from the machine's size, no disk quota |
-| Existing account of that name | converged | refused unless `--adopt` |
+| Existing account of that name | converged | refused: pick another name |
 | Who runs the command | you (`devboost brain`); it asks for sudo | root (`sudo devboost runner`) |
 
 Both have no sudo by default, are capped, and keep running without an open login. Both

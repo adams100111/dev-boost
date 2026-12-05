@@ -447,7 +447,9 @@ def runner(
     ssh_key: Annotated[
         list[str],
         typer.Option(
-            "--ssh-key", help="authorized key (repeatable; default: your ~/.ssh/*.pub)"
+            "--ssh-key",
+            help="authorized key (repeatable; default for a new account: your "
+            "~/.ssh/*.pub; an existing account keeps its keys)",
         ),
     ] = [],  # noqa: B006
     containers: Annotated[
@@ -456,12 +458,19 @@ def runner(
             "--containers",
             help="root-daemon: Docker is installed when the machine has none and the "
             "account joins the docker group (root on this machine in practice); "
-            "none: no Docker access",
+            "none: no Docker access. Default: root-daemon for a new account; an "
+            "existing account keeps the mode it has, so only typing root-daemon gives "
+            "Docker to an account that has none",
         ),
-    ] = "root-daemon",
+    ] = "",
     privilege: Annotated[
-        str, typer.Option("--privilege", help="sudo tier: none, full, nopasswd or allowlist")
-    ] = "none",
+        str,
+        typer.Option(
+            "--privilege",
+            help="sudo tier: none, full, nopasswd or allowlist (default: none for a new "
+            "account; an existing account keeps its tier)",
+        ),
+    ] = "",
     sudo_cmd: Annotated[
         list[str],
         typer.Option("--sudo-cmd", help="with --privilege allowlist: a command (repeatable)"),
@@ -487,8 +496,10 @@ def runner(
     never restarted, reconfigured or upgraded. It ends with what is ready, what is still
     yours to do, and the commands to run on your own machine.
 
-    Run again to change the account: a flag you leave out keeps the value it already
-    has. It never signs in for you, to an agent CLI or anywhere else.
+    Run again to change the account: a flag you leave out keeps what the account
+    already has (its caps, keys, sudo tier and containers mode), so a re-run never
+    raises a cap or widens a right you did not type. It never signs in for you, to an
+    agent CLI or anywhere else.
     """
     from devboost.accounts import bootstrap as bs
     from devboost.cli import runner as rn

@@ -204,11 +204,18 @@ def _ensure(ctx: Ctx) -> Step:
             "was started without root)",
         )
     if ctx.dry_run:
-        return Step("docker", "would-install", "Docker engine, enabled and started")
+        # What the real run may still refuse is said: on Debian and Ubuntu it asks apt
+        # first (``pkg.Apt``, keep mode) and installs nothing that would touch a package.
+        unless = (
+            ", unless that would upgrade or remove an installed package"
+            if ctx.os.family == "debian" else ""
+        )
+        return Step("docker", "would-install", f"Docker engine, enabled and started{unless}")
     try:
         with pkg.keeping_services():  # whoever called: nothing that exists is touched
             install_linux_engine(ctx)
     except pkg.WouldChangeInstalled as exc:
+        # Refused before anything was tried: not a failure of the run (``Step.failed``).
         return Step("docker", "needed", f"installing Docker {exc.reason}; nothing was installed")
     systemd.enable_system_unit(ctx, _UNIT, now=True)  # this run installed it
     if not systemd.is_active(ctx, _UNIT):

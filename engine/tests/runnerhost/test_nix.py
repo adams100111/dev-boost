@@ -187,6 +187,7 @@ def test_one_presence_signal_alone_blocks_the_install(
 
     assert ex.calls == []
     assert (step.name, step.state) == ("nix", "needed")  # present, but no daemon socket
+    assert step.failed is False  # found and left alone: nothing was tried
     assert _ensure(ex, tmp_path, dry_run=True) == step  # a dry run finds the same
     assert ex.calls == []
 

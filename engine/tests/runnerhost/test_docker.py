@@ -462,6 +462,7 @@ def test_an_install_that_would_touch_an_installed_package_is_not_run(
     assert (step.state, step.fix) == ("needed", "")
     assert step.detail.startswith("installing Docker ") and why in step.detail
     assert step.detail.endswith("nothing was installed")
+    assert step.failed is False  # refused before it was tried: not a failure of the run
     assert not any("--no-remove" in c for c in ex.calls)  # the install itself never ran
     assert ENABLE not in ex.calls
     assert ex.calls[-1] == ["sudo", "rm", "-f", *added]  # the source it added is taken back
@@ -508,6 +509,12 @@ def test_dry_run_installs_nothing(os_info: OsInfo) -> None:
     step = docker.ensure(Ctx(os=os_info, ex=ex, dry_run=True))
     assert step.state == "would-install"
     assert ex.calls == []
+    # Where the real run asks apt first, the dry run does not promise an install the
+    # real run may refuse.
+    asks_first = os_info.family == "debian"
+    assert step.detail.endswith(
+        "unless that would upgrade or remove an installed package"
+    ) == asks_first
 
 
 # ── who runs it, and where ───────────────────────────────────────────────────

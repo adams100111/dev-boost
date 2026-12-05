@@ -189,3 +189,38 @@ def test_a_plain_sudo_command_with_arguments_is_accepted(cmd: str) -> None:
 
     assert sudo_command_problem(cmd) is None
     assert UserRow(sudo_commands=[cmd]).sudo_commands == [cmd]
+
+
+# --- the containers mode of a runner account ------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["none", "root-daemon"])
+def test_the_containers_mode_is_stored_with_the_account(tmp_path: Path, mode: str) -> None:
+    p = tmp_path / "u.toml"
+    p.write_text(f'[users.runner]\ncontainers = "{mode}"\n', encoding="utf-8")
+    users = load_users(p)
+    assert users["runner"].containers == mode
+    p.write_text(dump_users_toml(users), encoding="utf-8")  # another command's save
+    assert load_users(p)["runner"].containers == mode
+
+
+def test_a_row_from_before_the_containers_mode_has_none_and_gains_no_key(
+    tmp_path: Path,
+) -> None:
+    p = tmp_path / "u.toml"
+    p.write_text('[users.runner]\nram = "4G"\n', encoding="utf-8")
+    users = load_users(p)
+    assert users["runner"].containers is None
+    assert "containers" not in dump_users_toml(users)
+
+
+@pytest.mark.parametrize("mode", ["rootless", "", "ROOT-DAEMON"])
+def test_a_containers_mode_that_is_not_known_is_reported_for_its_own_entry(
+    tmp_path: Path, mode: str
+) -> None:
+    p = tmp_path / "u.toml"
+    p.write_text(
+        f'[users.runner]\ncontainers = "{mode}"\n\n[users.dev]\n', encoding="utf-8"
+    )
+    users = load_users(p)
+    assert set(users) == {"dev"} and "containers" in users.invalid["runner"][1]

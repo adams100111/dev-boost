@@ -90,6 +90,10 @@ SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 #: Variables that say where per-user tools and config live. A system-scoped command does
 #: not inherit them: during an accounts bootstrap they describe the target account.
 _PER_USER_ENV = ("MISE_", "XDG_")
+#: Where temporary files go (mktemp(1) and Python read TMPDIR; Python also TEMP and TMP).
+#: Not inherited either: under `sudo -E` it can name a directory the caller owns, where
+#: what root downloads could be swapped before root runs it. Root's are the system default.
+_TEMP_ENV = frozenset({"TMPDIR", "TEMP", "TMP"})
 
 
 def _own_home() -> str:
@@ -103,9 +107,13 @@ def _own_home() -> str:
 
 def _system_env(env: Mapping[str, str] | None) -> dict[str, str]:
     """The environment of a system-scoped command: the process's own, without the
-    per-user variables, plus the caller's — with PATH and HOME fixed last, so neither the
-    process nor a caller can point them into an account's directories."""
-    inherited = {k: v for k, v in os.environ.items() if not k.startswith(_PER_USER_ENV)}
+    per-user variables and the temp-directory ones, plus the caller's — with PATH and HOME
+    fixed last, so neither the process nor a caller can point them into an account's
+    directories."""
+    inherited = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(_PER_USER_ENV) and k not in _TEMP_ENV
+    }
     return {**inherited, **dict(env or {}), "PATH": SYSTEM_PATH, "HOME": _own_home()}
 
 

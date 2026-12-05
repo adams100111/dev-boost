@@ -1029,3 +1029,40 @@ def test_dry_run_with_a_modules_file_that_is_there_still_says_it_would_try(
     step = ensure(Ctx(os=FEDORA, ex=ex, dry_run=True), [str(tmp_path)], roots)
     assert step.state == "would-install" and "modprobe bfq" in step.detail
     assert not root_calls(ex)
+
+
+# --- a change this run tried that did not take is a failure of the run ------------------
+
+
+@pytest.mark.parametrize(
+    ("sched", "kw", "said"),
+    [
+        (OFFERED, {"fail": ("60-runners-ioscheduler.rules",)}, "writing"),
+        (OFFERED, {"drop": ("60-runners-ioscheduler.rules",)}, "does not hold what was written"),
+        (OFFERED, {"drop": ("scheduler",)}, "sda did not take bfq"),
+        (NO_BFQ, {"fail": ("runners-bfq.conf",)}, "not at the next boot"),
+        (NO_BFQ, {"modprobe_ok": False}, "the kernel does not offer it"),
+        (NO_BFQ, {"gains_bfq": False}, "the kernel does not offer it"),
+    ],
+)
+def test_a_write_or_a_scheduler_that_did_not_take_is_failed(
+    tmp_path: Path, sched: str, kw: dict[str, object], said: str
+) -> None:
+    ex, ctx, roots = build(tmp_path, {"sda": sched}, **kw)  # type: ignore[arg-type]
+    partition(tmp_path, "sda1", "sda")
+    step = ensure(ctx, [str(tmp_path)], roots)
+    assert (step.state, step.failed) == ("needed", True) and said in step.detail
+
+
+def test_what_was_found_and_left_alone_is_not_failed(tmp_path: Path) -> None:
+    ex, ctx, roots = build(tmp_path, {"sda": OFFERED})
+    partition(tmp_path, "sda1", "sda")
+    (tmp_path / "etc/udev/rules.d/60-other.rules").write_text(FOREIGN)  # somebody else's
+    step = ensure(ctx, [str(tmp_path)], roots)
+    assert (step.state, step.failed) == ("needed", False)
+    assert not any(c[:2] == ["sudo", "tee"] for c in ex.calls)  # nothing was tried
+    ex, ctx, roots = build(tmp_path / "second", {"sda": NO_BFQ})
+    partition(tmp_path / "second", "sda1", "sda")
+    dry = ensure(Ctx(os=FEDORA, ex=ex, dry_run=True), [str(tmp_path / "second")], roots)
+    assert dry.failed is False
+    assert ensure(ctx, [str(tmp_path / "second")], roots).failed is False  # it took

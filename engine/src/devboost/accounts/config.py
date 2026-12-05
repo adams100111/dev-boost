@@ -19,6 +19,8 @@ from devboost.exec.executor import account_name_problem
 _SIZE_RE = re.compile(r"^\d+(\.\d+)?[KMGT]i?B?$|^\d+$")
 _CPU_RE = re.compile(r"^\d+%$")
 Privilege = Literal["none", "full", "nopasswd", "allowlist"]
+#: What a runner account was asked to have of Docker (`devboost runner --containers`).
+Containers = Literal["none", "root-daemon"]
 
 
 class AccountsError(DevbootError):
@@ -65,6 +67,8 @@ class UserRow(BaseModel):
     disk: str | None = None
     ssh_authorized_keys: list[str] = []
     bootstrap_profiles: list[str] = []
+    #: Absent in a row no `devboost runner` has saved since the mode was stored.
+    containers: Containers | None = None
 
     @field_validator("ram", "disk")
     @classmethod
@@ -112,6 +116,7 @@ class ManagedUser:
     disk: str | None
     ssh_authorized_keys: tuple[str, ...]
     bootstrap_profiles: tuple[str, ...]
+    containers: Containers | None = None
 
     def __post_init__(self) -> None:
         # Checked here, once: users.toml, the flags and the form all build a ManagedUser,
@@ -131,7 +136,7 @@ def _to_managed(name: str, row: UserRow) -> ManagedUser:
         linger=row.linger, privilege=row.privilege, sudo_commands=tuple(row.sudo_commands),
         ram=row.ram, cpu=row.cpu, tasks=row.tasks, disk=row.disk,
         ssh_authorized_keys=tuple(row.ssh_authorized_keys),
-        bootstrap_profiles=tuple(row.bootstrap_profiles),
+        bootstrap_profiles=tuple(row.bootstrap_profiles), containers=row.containers,
     )
 
 
@@ -204,7 +209,10 @@ def dump_users_toml(users: Mapping[str, ManagedUser]) -> str:
             "ssh_authorized_keys": list(u.ssh_authorized_keys),
             "bootstrap_profiles": list(u.bootstrap_profiles),
         }
-        for k, v in (("ram", u.ram), ("cpu", u.cpu), ("tasks", u.tasks), ("disk", u.disk)):
+        for k, v in (
+            ("ram", u.ram), ("cpu", u.cpu), ("tasks", u.tasks), ("disk", u.disk),
+            ("containers", u.containers),
+        ):
             if v is not None:
                 row[k] = v
         table[name] = row

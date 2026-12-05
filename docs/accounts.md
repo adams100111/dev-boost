@@ -63,6 +63,7 @@ bootstrap_profiles = ["terminal"]    # dev-boost profiles to install for this us
 | `disk` | string \| null | `null` | Disk quota, e.g. `"20G"`. Best-effort by filesystem — see Disk quota below |
 | `ssh_authorized_keys` | list | `[]` | Public keys written to `~/.ssh/authorized_keys` (`0600`) |
 | `bootstrap_profiles` | list | `[]` | dev-boost profile names installed for the user via `--with-profile` |
+| `containers` | string | absent | Written only by `devboost runner`, for a runner account: the Docker mode it was asked to have, `none` or `root-daemon` (see [runner.md](runner.md), "Running it again"). The other `accounts` commands keep it as it is and act on nothing in it. Any other value makes the entry unusable until it is fixed |
 
 **Size format:** `ram` and `disk` accept a numeric value with a unit suffix — `K`, `M`, `G`, `T`
 (with optional `i`/`B`), e.g. `"4G"`, `"512M"`, `"1.5T"`. Plain integers (bytes) are also
