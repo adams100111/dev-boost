@@ -325,8 +325,19 @@ account is unlocked after that, and only if it is enabled. The unlock opens the 
 this sequence took and no more: an enabled account that you had locked yourself
 (`usermod -L`, an expiry date) is left as locked as it was found. What was found is
 written in the marker below by the run that starts the sequence, so a later run that
-finishes it puts the same state back. `devboost accounts enable` opens the account
-whatever was found. If a process survives for 30
+finishes it puts the same state back, except for what you changed by hand in the
+meantime: a password you unlocked stays open, and an expiry date other than the one
+this sequence sets is kept as it is. Whenever a lock or an expiry date is kept, the
+command says so. A marker that does not say what was found (cut short by a full disk,
+or written by an older build) is never read as "the account was open": the account
+stays locked and the command names `devboost accounts enable <name>`, which opens the
+account whatever was found. The lock of `devboost accounts disable` is dev-boost's own:
+what the account had before it is kept next to `users.toml` (`disabled-<name>`), so
+that lock is never taken for yours. When you enable the row again by hand in
+`users.toml`, the next apply or re-run opens that lock (and only that one) and says so
+first: `it was disabled by dev-boost and its row says enabled: it is unlocked again`.
+If the account's lock state cannot be read when a sequence starts, the run stops with
+nothing changed. If a process survives for 30
 seconds the command fails: the account stays locked, capped and without the rights, it
 stays in `users.toml`, and a marker next to `users.toml` (`kill-pending-<name>`, root's)
 makes the next `devboost runner` or `devboost accounts apply` kill again, even when that
@@ -390,16 +401,38 @@ an account that exists:
 
 | The machine, compared with the stored row | A run without `--privilege` / `--sudo-cmd` | A run with the flag typed |
 |---|---|---|
-| has more (a drop-in edited by hand or left by an interrupted run, an admin group added by hand, a row narrowed with `--no-apply`) | narrows it to the row, and says so first | sets what was typed |
+| has more (a command added to the drop-in's line or left by an interrupted run, an admin group added by hand, a row narrowed with `--no-apply`) | narrows it to the row, and says so first | sets what was typed |
 | has less (you took the account out of `wheel` or `sudo`, deleted its drop-in or a command in it) | keeps the narrower state and names the flag that puts it back | puts it back |
 | the same | changes nothing | sets what was typed |
+| has a drop-in that is not dev-boost's own line (see below) | leaves the file exactly as it is, says so and names the flag | replaces it (removes it for `none` and `full`), and ends the account's sessions and jobs |
+| has the account out of the `docker` group, stored mode `root-daemon`, and the account has been in the group since that mode was stored (you took it out) | keeps it out and names `--containers root-daemon` | `--containers root-daemon` puts it back |
+| has the account out of the `docker` group, stored mode `root-daemon`, and it was never added (Docker was not ready on the earlier run) | adds it once Docker is ready, and says so first | `--containers root-daemon` adds it |
+
+What the drop-in grants is read only from the one line dev-boost itself writes, and
+only when that line is the whole file: `#<uid> ALL=(ALL) NOPASSWD: <commands>` for this
+account's uid (or the same line with the account's name, which 1.4.0 wrote), the
+commands being `ALL` or stored-style commands separated by `, `. A file with a comment,
+a second line, another user, host or run-as user, or anything else is never read as
+"what the account already has": a line you commented out is not written back as a live
+rule. A run without the flag leaves such a file untouched. For an account without a
+sudo tier, the run still reports what sudo itself says the account may run.
+
+Whether the account "has been in the group" is kept in its row (`docker_group_added`),
+written when a run adds it to the `docker` group or finds it there. A row from before
+this was stored and an account that is not in the group counts as "never added".
 
 So `devboost runner --privilege full --no-apply` followed by a plain `devboost runner`
 does not give an account that exists `full`: the second run needs the flag too, and the
 first one says so. The same holds for a run with the flag that was interrupted before
-the right was given: type the flag again. A drop-in you rewrote into something
-dev-boost cannot read is left as it is by a run without the flag. An account that does not exist yet gets the whole stored row.
-`devboost accounts apply` is not bound by this: it sets what `users.toml` says.
+the right was given: type the flag again. An account that does not exist yet gets the
+whole stored row.
+`devboost accounts apply` is not bound by this: it sets what `users.toml` says. When it
+replaces or removes a drop-in that is not dev-boost's own line, it treats that as a right
+that may have gone and ends the account's sessions and jobs.
+
+A sudoers file `devboost-<name>` that names a uid its account no longer has is removed
+before the account is applied (the uid may be given to another account). The dry run
+and the real run say so with a line of its own; nothing is ended for it.
 
 A re-run can take a right away without a flag: an account whose stored mode is
 `containers = "none"` and that somebody added to the `docker` group by hand is taken
@@ -407,7 +440,8 @@ out of it again, and so is an account without a sudo tier that was added to `whe
 `sudo` by hand. That ends the account's sessions and jobs (see "When a right is taken
 away"). The dry run's `account` row lists each such change with "this ends its sessions
 and jobs" (`leaves the wheel group`, `sudo rules change: loses sudo without a password
-for ...`), and also `joins the wheel group`, `sudo rules change: gains ...`, a replaced
+for ...`), and also `joins the wheel group`, `joins the docker group once Docker is
+ready`, `sudo rules change: gains ...`, a replaced
 key list (always on a take-over with `--adopt`) and a kill that an earlier run could
 not finish. A disabled account's row lists them too: it is still tightened. A dry run
 without root cannot read the drop-in and says `sudo rules could not be read without
@@ -454,7 +488,7 @@ ready, with no flag: the mode is stored, so that run finishes the add.
 | `--ssh-key` | new account: your `~/.ssh/*.pub`; existing: its keys | A public key that may log in; repeat for more |
 | `--containers` | new account: `root-daemon`; existing: the mode it has | `root-daemon` or `none`, see below and "Running it again" |
 | `--privilege` | new account: `none`; existing: its tier | `none`, `full`, `nopasswd` or `allowlist`. Anything but `none` gives the account sudo, and the command says so |
-| `--sudo-cmd` | none | With `--privilege allowlist`: an absolute path (and its arguments) the account may run with sudo, without a password; repeat for more. Checked and written like `accounts create --sudo-cmd`: `,`, `\`, `!`, `=`, `:`, a line break, a `..` part and the word `ALL` are refused |
+| `--sudo-cmd` | none | With `--privilege allowlist`: an absolute path (and its arguments) the account may run with sudo, without a password; repeat for more. Checked and written like `accounts create --sudo-cmd`: `,`, `\`, `!`, `=`, `:`, `#`, a line break, a `..` part and the word `ALL` are refused |
 | `--adopt` | off | Take over an existing account dev-boost does not manage. It ends that account's sessions and jobs. Never for a daily user |
 | `--dry-run` | off | Print the account, the modules the profile installs on this OS, in order, and all eight rows of the table: what each machine step finds and what would be created or changed for the account; save, install and change nothing. Where the real run asks first (apt, for Docker), the row says the install happens "unless that would upgrade or remove an installed package" |
 | `--no-apply` | off | Save the account to the registry only. Nothing is installed on the machine either. Run the command again without it to set the machine up |

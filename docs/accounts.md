@@ -56,7 +56,7 @@ bootstrap_profiles = ["terminal"]    # dev-boost profiles to install for this us
 | `lock_shell` | bool | `false` | When `true` the shell is forced to `/usr/sbin/nologin` |
 | `linger` | bool | `false` | `loginctl enable-linger` keeps the user slice alive without an active session |
 | `privilege` | string | `"none"` | One of `none / full / nopasswd / allowlist` — see Privilege tiers below |
-| `sudo_commands` | list | `[]` | Commands for the `allowlist` privilege. Each is an absolute path with no `..` part, then its arguments separated by single spaces. `,`, `\`, `!`, `=`, `:`, a line break and the word `ALL` are refused, because sudoers reads them as more than one command. A stored entry that breaks the rule is reported as unusable until it is fixed |
+| `sudo_commands` | list | `[]` | Commands for the `allowlist` privilege. Each is an absolute path with no `..` part, then its arguments separated by single spaces. `,`, `\`, `!`, `=`, `:`, `#`, a line break and the word `ALL` are refused, because sudoers reads them as more, or less, than this one command. A stored entry that breaks the rule is reported as unusable until it is fixed, and so is an `allowlist` entry with no command: nothing is applied from it |
 | `ram` | string \| null | `null` | RAM cap, e.g. `"4G"`, `"512M"`. `MemoryHigh` is auto-derived at ≈90%; `null` = unbounded |
 | `cpu` | string \| null | `null` | CPU quota, e.g. `"50%"`, `"200%"` (multi-core). `null` = unbounded |
 | `tasks` | int \| null | `null` | Max concurrent processes (`TasksMax`). Must be a positive integer; `null` = unbounded |
@@ -64,6 +64,7 @@ bootstrap_profiles = ["terminal"]    # dev-boost profiles to install for this us
 | `ssh_authorized_keys` | list | `[]` | Public keys written to `~/.ssh/authorized_keys` (`0600`) |
 | `bootstrap_profiles` | list | `[]` | dev-boost profile names installed for the user via `--with-profile` |
 | `containers` | string | absent | Written only by `devboost runner`, for a runner account: the Docker mode it was asked to have, `none` or `root-daemon` (see [runner.md](runner.md), "Running it again"). The other `accounts` commands keep it as it is and act on nothing in it. Any other value makes the entry unusable until it is fixed |
+| `docker_group_added` | bool | absent | Written only by `devboost runner`, as `true`, once it has added the account to the `docker` group or found it there under `containers = "root-daemon"`. From then on an account that is out of the group was taken out by its owner, and a run without `--containers root-daemon` keeps it out. Absent means the add was never done, and a run finishes it (see [runner.md](runner.md), "Running it again"). The other `accounts` commands keep it as it is |
 
 **Size format:** `ram` and `disk` accept a numeric value with a unit suffix — `K`, `M`, `G`, `T`
 (with optional `i`/`B`), e.g. `"4G"`, `"512M"`, `"1.5T"`. Plain integers (bytes) are also
@@ -202,7 +203,10 @@ devboost accounts disable dev
 
 Unlock and re-apply a previously disabled account. If an earlier `disable` or `apply`
 could not end the account's processes (the file `kill-pending-<name>` next to `users.toml`
-says so), the account stays locked until they are ended, and is unlocked only then:
+says so), the account stays locked until they are ended, and is unlocked only then.
+`enable` opens the account whatever lock it had before dev-boost locked it. Setting
+`enabled = true` in `users.toml` and running `accounts apply` opens only the lock that
+`disable` took: a password lock or an expiry date the account had before stays:
 
 ```
 devboost accounts enable dev
