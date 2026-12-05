@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from devboost.accounts.config import ManagedUser, Privilege
+from devboost.accounts.config import Containers, ManagedUser, Privilege
 
 #: Toolchains offered (unchecked) in the interactive create form and named by the
 #: post-create hint. Kept a subset of profiles.toml (guarded by a test).
@@ -37,11 +37,13 @@ def merge_flags(
     ssh_keys: tuple[str, ...],
     bootstrap_profiles: tuple[str, ...],
     enabled: bool = True,
+    containers: Containers | None = None,
 ) -> ManagedUser:
     return ManagedUser(
         name=name, enabled=enabled, shell=shell, lock_shell=lock_shell, linger=linger,
         privilege=privilege, sudo_commands=sudo_commands, ram=ram, cpu=cpu, tasks=tasks,
         disk=disk, ssh_authorized_keys=ssh_keys, bootstrap_profiles=bootstrap_profiles,
+        containers=containers,
     )
 
 
@@ -97,4 +99,5 @@ def run_form(default: ManagedUser | None = None) -> ManagedUser:  # pragma: no c
         ssh_keys=d.ssh_authorized_keys if d else (),
         bootstrap_profiles=tuple(bootstrap or ()),
         enabled=d.enabled if d else True,
+        containers=d.containers if d else None,  # `accounts edit` keeps a runner's mode
     )
