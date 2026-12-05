@@ -1617,7 +1617,8 @@ def test_a_settings_file_that_is_not_roots_or_not_a_file_is_ignored(tmp_path: Pa
     assert inspect.signature(rn.docker_root).parameters["owner"].default == 0
     link = tmp_path / "link.json"
     link.symlink_to(conf)
-    assert "it cannot be read" in rn.docker_root(str(link), owner=os.getuid())[1]
+    # A link in a directory that is not root's alone (a test's tmp dir) is not followed.
+    assert "it is a link" in rn.docker_root(str(link), owner=os.getuid())[1]
     fifo = tmp_path / "fifo.json"
     os.mkfifo(fifo)  # never waited on
     assert "it is not a regular file" in rn.docker_root(str(fifo), owner=os.getuid())[1]
@@ -1797,3 +1798,47 @@ def test_groups_that_cannot_be_read_stop_the_run_before_anything_is_changed(
     result = cli.invoke(app, ["runner"])
     assert result.exit_code == 1 and "Nothing was changed" in result.output
     assert spies.save == [] and spies.apply == []
+
+
+def test_a_linked_settings_file_is_followed_only_through_roots_own_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Config management links /etc/docker/daemon.json to its own copy: read when the
+    link, its directory and the target's directory are root's alone, as the data root."""
+    me = os.getuid()
+    real = tmp_path / "managed" / "daemon.json"
+    real.parent.mkdir()
+    real.write_text('{"data-root": "/srv/docker"}')
+    link = tmp_path / "daemon.json"
+    link.symlink_to("managed/daemon.json")  # relative, as such tools write them
+    asked: list[str] = []
+    monkeypatch.setattr("devboost.accounts.isolated.chain_problem", lambda path: asked.append(path))
+    assert rn.docker_root(str(link), owner=me) == ("/srv/docker", "")
+    assert asked == [str(tmp_path), str(real.parent)]
+    # The target's directory is somebody else's to change: not followed, and said.
+    monkeypatch.setattr(
+        "devboost.accounts.isolated.chain_problem",
+        lambda path: f"{path} is writable by others than root" if "managed" in path else None,
+    )
+    where, note = rn.docker_root(str(link), owner=me)
+    assert where == rn.DOCKER_ROOT
+    assert "it is a link" in note and "is writable by others than root" in note
+    # A link that is not root's own.
+    monkeypatch.setattr("devboost.accounts.isolated.chain_problem", lambda path: None)
+    assert "it is a link that does not belong to root" in rn.docker_root(
+        str(link), owner=me + 1
+    )[1]
+    loop = tmp_path / "loop.json"
+    loop.symlink_to("loop.json")
+    assert "too many links" in rn.docker_root(str(loop), owner=me)[1]
+
+
+def test_a_machine_without_a_docker_group_says_so_and_adds_nobody(spies: Spies) -> None:
+    """Docker from a snap has no docker group: `usermod -aG docker` would only fail."""
+    spies.ex.scripts["getent"] = Result(2)
+    result = cli.invoke(app, ["runner", "--ssh-key", KEY])
+    assert result.exit_code == 0, result.output
+    row = _table(result.output)["account"]
+    assert "this machine has no docker group" in row and "cannot use Docker" in row
+    assert "Run this command again" not in row
+    assert not [c for c in spies.ex.calls if "usermod" in c or "groupadd" in c]

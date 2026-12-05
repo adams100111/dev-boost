@@ -592,10 +592,11 @@ def test_a_caller_that_is_not_root_downloads_nothing(
     ex = _machine(tmp_path, monkeypatch)
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
 
-    for dry_run in (False, True):
-        step = _ensure(ex, tmp_path, dry_run=dry_run)
-        assert (step.state, step.fix) == ("needed", "")
-        assert "root" in step.detail
+    step = _ensure(ex, tmp_path)
+    assert (step.state, step.fix) == ("needed", "")
+    assert "root" in step.detail
+    # A dry run needs no root: it says what the real run would do.
+    assert _ensure(ex, tmp_path, dry_run=True).state == "would-install"
     assert ex.calls == []
 
 

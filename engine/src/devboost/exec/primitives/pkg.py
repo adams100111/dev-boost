@@ -143,6 +143,10 @@ class WouldChangeInstalled(InstallError):
 # packages, apt-get(8): "Square brackets indicate broken packages").
 _SIM_INST = re.compile(r"Inst (\S+)( \[[^\]]*\])? \(")
 _SIM_REMV = re.compile(r"(?:Remv|Purg) (\S+)(?: |$)")
+# A configure step is `cout << "Conf "; Describe(Pkg,cout,false,true);` (same file). One
+# with no `Inst` line of its own is a package that is installed and was left
+# unconfigured: `apt-get install` configures it too (and its postinst can start a service).
+_SIM_CONF = re.compile(r"Conf (\S+)(?: |$)")
 # The totals of the same run (apt-private/private-output.cc, Stats):
 #     "%lu upgraded, %lu newly installed, " ["%lu reinstalled, "] ["%lu downgraded, "]
 #     "%lu to remove and %lu not upgraded.\n"
@@ -162,12 +166,15 @@ _SIM_TOTALS = (
 )
 
 
-def apt_simulated(stdout: str) -> tuple[list[str], list[str], int] | None:
+def apt_simulated(stdout: str) -> tuple[list[str], list[str], int, list[str]] | None:
     """What an `apt-get install -s` run (C locale) says it would do: the installed
-    packages it would replace (upgrade, downgrade, reinstall), those it would remove, and
-    how many new ones it would install. None when the output is not in the form above."""
+    packages it would replace (upgrade, downgrade, reinstall), those it would remove, how
+    many new ones it would install, and the installed ones it would only configure (left
+    half-configured before). None when the output is not in the form above."""
     replaced: list[str] = []
     removed: list[str] = []
+    unpacked: set[str] = set()
+    configured: list[str] = []
     new = 0
     totals: tuple[int, int, int] | None = None
     for line in stdout.splitlines():
@@ -175,10 +182,16 @@ def apt_simulated(stdout: str) -> tuple[list[str], list[str], int] | None:
             inst = _SIM_INST.match(line)
             if inst is None:
                 return None
+            unpacked.add(inst.group(1))
             if inst.group(2):
                 replaced.append(inst.group(1))
             else:
                 new += 1
+        elif line.startswith("Conf "):
+            conf = _SIM_CONF.match(line)
+            if conf is None:
+                return None
+            configured.append(conf.group(1))
         elif line.startswith(("Remv ", "Purg ")):
             remv = _SIM_REMV.match(line)
             if remv is None:
@@ -192,14 +205,14 @@ def apt_simulated(stdout: str) -> tuple[list[str], list[str], int] | None:
                     totals = (up + re_ + down, gone, fresh)
     if totals != (len(replaced), len(removed), new):
         return None
-    return replaced, removed, new
+    return replaced, removed, new, [name for name in configured if name not in unpacked]
 
 
 class Apt:
     def _touches_nothing(self, ctx: Ctx, pkgs: tuple[str, ...]) -> bool:
         """Ask apt what installing *pkgs* would do, without doing it. True when it would
         only add packages; False when there is nothing to install; anything that would
-        upgrade or remove an installed package (or cannot be told) raises.
+        upgrade, remove or configure an installed package (or cannot be told) raises.
 
         apt-get(8): "-s ... perform a simulation of events that would occur based on the
         current system state but do not actually change the system"."""
@@ -215,12 +228,17 @@ class Apt:
                 "apt's simulation printed something this command cannot read",
                 packages=pkgs,
             )
-        replaced, removed, new = told
-        if replaced or removed:
-            parts = [
-                f"would {verb}: {', '.join(names)}"
-                for verb, names in (("upgrade", replaced), ("remove", removed)) if names
-            ]
+        replaced, removed, new, configured = told
+        parts = [
+            f"would {verb}: {', '.join(names)}"
+            for verb, names in (("upgrade", replaced), ("remove", removed)) if names
+        ]
+        if configured and new:  # with nothing new, no real run follows: nothing is configured
+            parts.append(
+                f"would configure: {', '.join(configured)} (installed, but left "
+                "unconfigured by an earlier install)"
+            )
+        if parts:
             raise WouldChangeInstalled("apt", cmd, " and ".join(parts), packages=pkgs)
         return new > 0
 
@@ -257,40 +275,64 @@ class Apt:
     def installed(self, ctx: Ctx, pkg: str) -> bool:
         return ctx.ex.run(["dpkg", "-s", pkg]).ok
 
+    def _repo_files(self, repo: AptRepo) -> tuple[str, str]:
+        """(the key file, the list file) of *repo*. The key is ``<slug>.gpg``, or the
+        ``<slug>.asc`` the list line names in ``signed-by`` when it names that one."""
+        slug = _apt_slug(repo.list_line)
+        armored = f"/etc/apt/keyrings/{slug}.asc"
+        key = armored if f"signed-by={armored}]" in repo.list_line else armored[:-3] + "gpg"
+        return key, f"/etc/apt/sources.list.d/{slug}.list"
+
     def repo_files_absent(self, repo: AptRepo) -> list[str]:
         """What ``add_repo`` would create (and so may be removed again): not a file that
         is there."""
-        slug = _apt_slug(repo.list_line)
-        files = ((f"/etc/apt/keyrings/{slug}.gpg", bool(repo.key_url)),
-                 (f"/etc/apt/sources.list.d/{slug}.list", True))
+        key_path, list_path = self._repo_files(repo)
+        files = ((key_path, bool(repo.key_url)), (list_path, True))
         return [path for path, written in files if written and not Path(path).exists()]
+
+    def _fetch_key(self, ctx: Ctx, url: str, key_path: str) -> None:
+        if key_path.endswith(".asc"):
+            # The armored key as the vendor serves it, named in signed-by: what Docker's
+            # install page does (`curl -fsSL …/gpg -o /etc/apt/keyrings/docker.asc`,
+            # `chmod a+r`). No gpg, which a minimal machine does not have. The chmod is
+            # for apt's own user (`_apt`) under a root umask of 077.
+            steps = [
+                ["install", "-m", "0755", "-d", "/etc/apt/keyrings"],
+                [*DOWNLOAD, key_path, url],
+                ["chmod", "a+r", key_path],
+            ]
+        else:
+            # Normalize to a BINARY keyring. Vendors serve either ASCII-armored keys
+            # (ddev, Microsoft, Docker) or binary keyrings; `gpg --dearmor` accepts both
+            # and always emits binary, matching the `.gpg` name used in signed-by.
+            # Writing an armored key straight to `.gpg` (the old behavior) trips
+            # NO_PUBKEY. Pipe curl→gpg in one shell run so a binary key is never
+            # corrupted by round-tripping through captured stdout.
+            script = (
+                "mkdir -p /etc/apt/keyrings && "
+                f"curl -fsSL {shlex.quote(url)} "
+                f"| gpg --dearmor --yes -o {shlex.quote(key_path)}"
+            )
+            steps = [["sh", "-c", script]]
+        for argv in steps:
+            put = ctx.ex.run(argv, sudo=True)
+            if not put.ok:
+                raise InstallError("apt", f"import key {url}", put.code)
 
     def add_repo(self, ctx: Ctx, repo: Repo) -> None:
         if not isinstance(repo, AptRepo):
             raise TypeError(f"Apt.add_repo expects AptRepo, got {type(repo).__name__}")
-        slug = _apt_slug(repo.list_line)
-        key_path = f"/etc/apt/keyrings/{slug}.gpg"
-        list_path = f"/etc/apt/sources.list.d/{slug}.list"
+        key_path, list_path = self._repo_files(repo)
         created = self.repo_files_absent(repo)
-        # Fetch the signing key and normalize it to a BINARY keyring. Vendors serve
-        # either ASCII-armored keys (ddev, Microsoft, Docker) or binary keyrings;
-        # `gpg --dearmor` accepts both and always emits binary, matching the `.gpg`
-        # name used in signed-by. Writing an armored key straight to `.gpg` (the old
-        # behavior) trips NO_PUBKEY. Pipe curl→gpg in one shell run so a binary key is
-        # never corrupted by round-tripping through captured stdout.
-        if repo.key_url:
-            script = (
-                "mkdir -p /etc/apt/keyrings && "
-                f"curl -fsSL {shlex.quote(repo.key_url)} "
-                f"| gpg --dearmor --yes -o {shlex.quote(key_path)}"
-            )
-            put = ctx.ex.run(["sh", "-c", script], sudo=True)
+        # Keep mode: a source that is there (an earlier `devboost install` wrote it, with
+        # its own key file) is left as it is; only the index is read again.
+        if not (keep_services() and Path(list_path).exists()):
+            if repo.key_url:
+                self._fetch_key(ctx, repo.key_url, key_path)
+            # Write the sources list entry.
+            put = ctx.ex.run(["tee", list_path], sudo=True, stdin=repo.list_line + "\n")
             if not put.ok:
-                raise InstallError("apt", f"import key {repo.key_url}", put.code)
-        # Write the sources list entry.
-        put = ctx.ex.run(["tee", list_path], sudo=True, stdin=repo.list_line + "\n")
-        if not put.ok:
-            raise InstallError("apt", f"tee {list_path}", put.code)
+                raise InstallError("apt", f"tee {list_path}", put.code)
         # Refresh the package index.
         upd = ctx.ex.run(
             ["apt-get", "update"],
@@ -343,6 +385,17 @@ class Pacman:
                 ["pacman", "-S", "--needed", "--noconfirm", *pkgs], sudo=True
             )
             cmd = f"pacman -S --needed --noconfirm {' '.join(pkgs)}"
+            if not result.ok:
+                err = InstallError("pacman", cmd, result.code)
+                # The database is never synced here (see the class): say what a stale
+                # one looks like, and whose step the sync is.
+                err.args = (
+                    f"{err.args[0]}. If pacman reported a 404, this machine's package "
+                    "database is older than the mirrors: `sudo pacman -Syu` brings it up "
+                    "to date. That upgrades the whole system, so this command never runs "
+                    "it; run it yourself when the machine can take it, then run this again",
+                )
+                raise err
         if not result.ok:
             raise InstallError("pacman", cmd, result.code)
 

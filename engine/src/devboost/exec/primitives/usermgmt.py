@@ -652,7 +652,7 @@ def set_slice(ctx: Ctx, uid: int, *, ram: str | None, cpu: str | None, tasks: in
     """Cap the slice with what is given, and take off every cap of dev-boost's that is
     not: a cap removed from users.toml has to leave the account that already has it.
 
-    Only a cap dev-boost's own drop-in names is taken off (``_own_caps``, read before
+    Only a cap dev-boost's own drop-in names is taken off (``_named_caps``, read before
     the drop-in is rewritten or removed). A file under system.control proves nothing:
     an admin's own `systemctl set-property` writes the same one. So an account, or a
     cap, that dev-boost never set is not touched, and neither is the distribution's own
@@ -661,15 +661,17 @@ def set_slice(ctx: Ctx, uid: int, *, ram: str | None, cpu: str | None, tasks: in
     """
     text = slice_dropin_text(ram, cpu, tasks)
     d = _slice_dir(uid)
-    had = _own_caps(ctx, uid)
+    now = _own_dropin(ctx, uid)
+    had = _named_caps(now)
     if text is None:
         if had is not None:
             ctx.ex.run(["rm", "-f", f"{d}/50-devboost.conf"], sudo=True)
             _take_off(ctx, uid, had)
         return
-    ctx.ex.run(["install", "-d", "-m", "755", d], sudo=True)
-    ctx.ex.run(["tee", f"{d}/50-devboost.conf"], sudo=True, stdin=text)
-    ctx.ex.run(["systemctl", "daemon-reload"], sudo=True)
+    if now != text:  # a re-run with the same caps rewrites nothing and reloads nothing
+        ctx.ex.run(["install", "-d", "-m", "755", d], sudo=True)
+        ctx.ex.run(["tee", f"{d}/50-devboost.conf"], sudo=True, stdin=text)
+        ctx.ex.run(["systemctl", "daemon-reload"], sudo=True)
     props = _slice_props(ram, cpu, tasks)
     res = ctx.ex.run(["systemctl", "set-property", f"user-{uid}.slice", *props], sudo=True)
     dropped = tuple(c for c in had or () if not any(p.startswith(f"{c}=") for p in props))
@@ -679,13 +681,18 @@ def set_slice(ctx: Ctx, uid: int, *, ram: str | None, cpu: str | None, tasks: in
         raise AccountsError(f"failed applying resource caps to user-{uid}.slice (exit {res.code})")
 
 
-def _own_caps(ctx: Ctx, uid: int) -> tuple[str, ...] | None:
-    """The caps dev-boost's drop-in for the slice names: the ones an earlier
-    ``set_slice`` set. None when there is no such drop-in. Read through root."""
+def _own_dropin(ctx: Ctx, uid: int) -> str | None:
+    """The text of dev-boost's drop-in for the slice, None when there is none. Read
+    through root."""
     res = ctx.ex.run(["cat", f"{_slice_dir(uid)}/50-devboost.conf"], sudo=True)
-    if not res.ok:
+    return res.stdout if res.ok else None
+
+
+def _named_caps(dropin: str | None) -> tuple[str, ...] | None:
+    """The caps *dropin* names: the ones an earlier ``set_slice`` set. None for None."""
+    if dropin is None:
         return None
-    named = {line.split("=", 1)[0].strip() for line in res.stdout.splitlines() if "=" in line}
+    named = {line.split("=", 1)[0].strip() for line in dropin.splitlines() if "=" in line}
     return tuple(c for c in _CAPS if c in named)
 
 

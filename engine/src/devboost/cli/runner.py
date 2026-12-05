@@ -317,16 +317,22 @@ def docker_root(conf: str | None = None, *, owner: int = 0) -> tuple[str, str]:
     """(Docker's data root, why its settings file was left out or "").
 
     ``data-root`` of ``daemon.json`` when that is a regular file of *owner* (root) and a
-    small JSON object; else the default. A file that is anything else is not followed,
-    waited on or believed: the default is used and the reason comes back.
+    small JSON object; else the default. A link (config management keeps the file
+    elsewhere) is followed only when it is *owner*'s and nobody but root could have put
+    it, or a directory on the way to what it names, there (``_through_links``, as for
+    the data root). A file that is anything else is not followed, waited on or
+    believed: the default is used and the reason comes back.
     """
     conf = conf or DOCKER_CONF
 
     def odd(why: str) -> tuple[str, str]:
         return DOCKER_ROOT, f"{conf} was not used ({why}); {DOCKER_ROOT} was assumed"
 
+    target, why = _through_links(conf, owner)
+    if why:
+        return odd(why)
     try:
-        fd = os.open(conf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
     except FileNotFoundError:
         return DOCKER_ROOT, ""
     except OSError as exc:
@@ -356,6 +362,33 @@ def docker_root(conf: str | None = None, *, owner: int = 0) -> tuple[str, str]:
     if not isinstance(root, str) or not root.startswith("/") or ".." in root.split("/"):
         return odd("its data-root is not a plain absolute path")
     return os.path.normpath(root), ""
+
+
+def _through_links(path: str, owner: int) -> tuple[str, str]:
+    """(what *path* names once its links are followed, why it was not followed or "").
+
+    Each link on the way must be *owner*'s and sit in a directory reached through
+    root's directories only, and so must the file at the end: then nobody but root
+    chose where the name leads. A path that is no link comes back as it is.
+    """
+    here = path
+    for hop in range(41):
+        try:
+            st = os.lstat(here)
+        except OSError:
+            return here, ""  # not there, or not readable: the open says which
+        if not stat.S_ISLNK(st.st_mode):
+            problem = iso.chain_problem(os.path.dirname(here)) if hop else None
+            return here, f"it is a link to {here}: {problem}" if problem else ""
+        if st.st_uid != owner:
+            return "", "it is a link that does not belong to root"
+        folder = os.path.dirname(here)
+        problem = iso.chain_problem(folder)
+        if problem is not None:
+            return "", f"it is a link, and {problem}"
+        # From the real directory: only root can change where that leads.
+        here = os.path.normpath(os.path.join(os.path.realpath(folder), os.readlink(here)))
+    return "", "it goes through too many links"
 
 
 def _scheduler(
@@ -470,6 +503,16 @@ def _account(
                 step,
                 detail=f"{step.detail}; not in the docker group yet: Docker is not ready. "
                 "Run this command again once it is (no flag needed)",
+            )
+        elif ctx.ex.run(["getent", "group", "docker"]).code == 2:  # getent(1): key not found
+            # A Docker installed as a snap creates no docker group. Not made here: who
+            # may reach an existing Docker's socket is its owner's decision.
+            step = replace(
+                step,
+                detail=f"{step.detail}; this machine has no docker group (a Docker "
+                f"installed as a snap creates none), so {name} cannot use Docker: only "
+                "root can reach its socket. Giving a group that access is your decision; "
+                "this command does not create the group",
             )
         else:
             added = ctx.ex.run(["usermod", "-aG", "docker", name], sudo=True)

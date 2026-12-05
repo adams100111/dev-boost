@@ -197,13 +197,7 @@ def _ensure(ctx: Ctx) -> Step:
     unsupported = engine_unsupported(ctx.os)
     if unsupported:  # what the install itself would say, also on a dry run
         return Step("docker", "needed", f"Docker is not installed, and there is {unsupported}")
-    if os.geteuid() != 0:  # never through a nested sudo
-        return Step(
-            "docker", "needed",
-            "Docker is not installed, and installing it must run as root (this command "
-            "was started without root)",
-        )
-    if ctx.dry_run:
+    if ctx.dry_run:  # before the root check: a dry run says what the real run would do
         # What the real run may still refuse is said: on Debian and Ubuntu it asks apt
         # first (``pkg.Apt``, keep mode) and installs nothing that would touch a package.
         unless = (
@@ -211,6 +205,12 @@ def _ensure(ctx: Ctx) -> Step:
             if ctx.os.family == "debian" else ""
         )
         return Step("docker", "would-install", f"Docker engine, enabled and started{unless}")
+    if os.geteuid() != 0:  # never through a nested sudo
+        return Step(
+            "docker", "needed",
+            "Docker is not installed, and installing it must run as root (this command "
+            "was started without root)",
+        )
     try:
         with pkg.keeping_services():  # whoever called: nothing that exists is touched
             install_linux_engine(ctx)
