@@ -194,8 +194,12 @@ class RealExecutor:
         interactive: bool = False,
         timeout: float | None = None,
     ) -> Result:
-        cmd = (["sudo", *argv]) if sudo else list(argv)
-        effective = self._env(env)
+        # A process that is root runs a root command itself: it needs no `sudo`, and a
+        # root login on a minimal host has none (every such call was a 127). The command
+        # gets what sudo's reset would have given it: the system PATH, root's own home.
+        as_root = sudo and os.geteuid() == 0
+        cmd = (["sudo", *argv]) if sudo and not as_root else list(argv)
+        effective = _system_env(env) if as_root else self._env(env)
         if self._system_only and cwd is None:
             cwd = Path("/")
         try:

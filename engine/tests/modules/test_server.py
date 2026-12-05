@@ -42,7 +42,7 @@ def test_tailscale_verify_detects_binary() -> None:
 
 def test_tailscale_installs_without_key(monkeypatch: pytest.MonkeyPatch) -> None:
     """No auth key in secrets → install the client but leave `up` to the operator."""
-    monkeypatch.setattr(server, "_secret", _no_secret)
+    monkeypatch.setattr(server, "secret", _no_secret)
     ctx = _ubuntu()
     Tailscale().install(ctx)
     calls = ctx.ex.calls  # type: ignore[attr-defined]
@@ -51,7 +51,7 @@ def test_tailscale_installs_without_key(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def test_tailscale_up_with_ssh_when_key_present(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(server, "_secret", _has_key)
+    monkeypatch.setattr(server, "secret", _has_key)
     ctx = _ubuntu(present={"tailscale"})
     Tailscale().install(ctx)
     calls = ctx.ex.calls  # type: ignore[attr-defined]
@@ -136,7 +136,7 @@ def test_restic_b2_skips_timer_without_secrets(
     """No destination → install restic, wire no timer (never point a timer at nowhere),
     and report `blocked` with the fix instead of a later verify failure (final review I2)."""
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setattr(server, "_secret", _no_secret)
+    monkeypatch.setattr(server, "secret", _no_secret)
     ctx = _ubuntu()
     with pytest.raises(NeedsUser, match="B2_ACCOUNT_ID"):
         ResticB2().install(ctx)
@@ -149,7 +149,7 @@ def test_restic_b2_wires_timer_with_secrets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setattr(server, "_secret", _b2_secrets)
+    monkeypatch.setattr(server, "secret", _b2_secrets)
     ctx = _ubuntu(present={"restic"})
     ResticB2().install(ctx)
     calls = ctx.ex.calls  # type: ignore[attr-defined]

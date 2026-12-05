@@ -229,7 +229,7 @@ def _record_key_files(
 def test_tailscale_joins_with_the_bundle_key_as_a_plain_client(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(server, "_secret", lambda ctx, field: "tskey-abc")
+    monkeypatch.setattr(server, "secret", lambda ctx, field: "tskey-abc")
     ex = _tailscale(tmp_path, "NeedsLogin")
     seen = _record_key_files(ex, monkeypatch)
     Tailscale().install(Ctx(os=MAC, ex=ex))
@@ -249,7 +249,7 @@ def test_tailscale_joins_with_the_bundle_key_as_a_plain_client(
 def test_tailscale_removes_the_key_file_when_up_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(server, "_secret", lambda ctx, field: "tskey-old")
+    monkeypatch.setattr(server, "secret", lambda ctx, field: "tskey-old")
     ex = _tailscale(tmp_path, "NeedsLogin")
     seen = _record_key_files(ex, monkeypatch)
     ex.answers[(str(tmp_path / ".local" / "bin" / "tailscale"), "up")] = Result(1)
@@ -293,7 +293,7 @@ def test_tailscale_awaiting_approval_needs_the_user(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(server, "is_interactive", lambda: True)
-    monkeypatch.setattr(server, "_secret", lambda ctx, field: None)
+    monkeypatch.setattr(server, "secret", lambda ctx, field: None)
     ex = _tailscale(tmp_path, None)
     with pytest.raises(NeedsUser, match="Network Extensions"):
         Tailscale().install(Ctx(os=MAC, ex=ex))
@@ -313,7 +313,7 @@ def test_tailscale_unattended_never_opens_the_app(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("DEVBOOST_NONINTERACTIVE", "1")  # nobody at the terminal
-    monkeypatch.setattr(server, "_secret", lambda ctx, field: None)
+    monkeypatch.setattr(server, "secret", lambda ctx, field: None)
     ex = _tailscale(tmp_path, None)
     with pytest.raises(NeedsUser, match="open Tailscale and approve"):
         Tailscale().install(Ctx(os=MAC, ex=ex))
@@ -323,7 +323,7 @@ def test_tailscale_unattended_never_opens_the_app(
 def test_tailscale_a_rejected_auth_key_is_named(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(server, "_secret", lambda ctx, field: "tskey-old")
+    monkeypatch.setattr(server, "secret", lambda ctx, field: "tskey-old")
     ex = _tailscale(tmp_path, "NeedsLogin")
     cli = str(tmp_path / ".local" / "bin" / "tailscale")
     ex.answers[(cli, "up")] = Result(1, stderr="invalid key: unable to validate API key")

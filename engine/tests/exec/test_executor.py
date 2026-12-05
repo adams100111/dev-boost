@@ -4,6 +4,8 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 from devboost.exec.executor import FakeExecutor, RealExecutor, Result, _prepend_mise_dirs
 
 
@@ -144,3 +146,57 @@ def test_output_that_is_not_utf8_is_decoded_with_replacement_not_raised() -> Non
     assert result.ok
     assert result.stdout.startswith("ok ") and result.stdout.endswith(" end")
     assert "\ufffd" in result.stdout and result.stderr.startswith("err ")
+
+
+# ── sudo=True in a process that is already root ──────────────────────────────
+class _Ran:
+    returncode = 0
+    stdout = ""
+    stderr = ""
+
+
+def _capture(monkeypatch: pytest.MonkeyPatch, euid: int) -> list[tuple[list[str], dict[str, str]]]:
+    import subprocess
+
+    seen: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_run(cmd: list[str], **kw: object) -> _Ran:
+        seen.append((cmd, kw["env"]))  # type: ignore[arg-type]
+        return _Ran()
+
+    monkeypatch.setattr(os, "geteuid", lambda: euid)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return seen
+
+
+def test_root_runs_a_sudo_command_itself_on_the_system_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A root login on a minimal host has no `sudo`: every such call was a 127. Root gets
+    what sudo would have given the command: the system PATH and root's own home."""
+    from devboost.exec.executor import SYSTEM_PATH, RealExecutor
+
+    monkeypatch.setenv("HOME", "/home/somebody")
+    seen = _capture(monkeypatch, 0)
+    RealExecutor().run(["apt-get", "update"], sudo=True, env={"DEBIAN_FRONTEND": "noninteractive"})
+    [(cmd, env)] = seen
+    assert cmd == ["apt-get", "update"]
+    assert env["PATH"] == SYSTEM_PATH and env["HOME"] != "/home/somebody"
+    assert env["DEBIAN_FRONTEND"] == "noninteractive"  # which sudo's env_reset dropped
+
+
+def test_a_user_still_goes_through_sudo(monkeypatch: pytest.MonkeyPatch) -> None:
+    from devboost.exec.executor import RealExecutor
+
+    seen = _capture(monkeypatch, 1000)
+    RealExecutor().run(["apt-get", "update"], sudo=True)
+    assert seen[0][0] == ["sudo", "apt-get", "update"]
+
+
+def test_root_without_sudo_keeps_its_own_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the sudo=True call changes: a plain command as root is run as before."""
+    from devboost.exec.executor import SYSTEM_PATH, RealExecutor
+
+    seen = _capture(monkeypatch, 0)
+    RealExecutor().run(["true"])
+    assert seen[0][0] == ["true"] and seen[0][1]["PATH"] != SYSTEM_PATH

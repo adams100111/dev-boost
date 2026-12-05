@@ -36,6 +36,22 @@ def test_detect_reads_version_id_and_codename(tmp_path: Path) -> None:
     )
     assert info.version_id == "24.04"
     assert info.codename == "noble"
+    assert info.ubuntu_codename == ""
+
+
+def test_detect_reads_the_ubuntu_codename_of_a_derivative(tmp_path: Path) -> None:
+    """Linux Mint: VERSION_CODENAME is Mint's own; third-party Ubuntu repos key on this."""
+    p = tmp_path / "os-release"
+    p.write_text(
+        'ID=linuxmint\nID_LIKE="ubuntu debian"\nVERSION_CODENAME=wilma\n'
+        'UBUNTU_CODENAME=noble\n',
+        encoding="utf-8",
+    )
+    info = detect(
+        os_release_path=str(p), machine="x86_64", env={},
+        default_target_link=str(tmp_path / "no-such-target"), system="Linux",
+    )
+    assert (info.family, info.codename, info.ubuntu_codename) == ("debian", "wilma", "noble")
 
 
 def test_is_headless_false_when_display_set(tmp_path: Path) -> None:

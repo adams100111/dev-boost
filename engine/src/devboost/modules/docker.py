@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from devboost.core import log
-from devboost.core.errors import PresentUnmanaged
+from devboost.core.errors import InstallError, PresentUnmanaged, UnsupportedOS
 from devboost.core.osinfo import OsMap
 from devboost.core.registry import register
 from devboost.exec import invoker
@@ -38,15 +38,26 @@ _CE_PKGS = (
 
 
 def _docker_apt_source(ctx: Ctx) -> pkg.Source:
-    """Docker's official apt repo for the running Ubuntu release (suite = codename)."""
+    """Docker's official apt repo for this release (suite = codename).
+
+    Docker publishes Debian's suites under ``linux/debian`` and Ubuntu's under
+    ``linux/ubuntu`` (docs.docker.com/engine/install/debian and /ubuntu). An Ubuntu
+    derivative is served by the Ubuntu release it is built on: the docs take the suite
+    from ``${UBUNTU_CODENAME:-$VERSION_CODENAME}``.
+    """
+    if ctx.os.distro == "debian":
+        base, suite = "https://download.docker.com/linux/debian", ctx.os.codename
+    else:
+        base = "https://download.docker.com/linux/ubuntu"
+        suite = ctx.os.ubuntu_codename or ctx.os.codename
     return OsMap(
         debian=AptRepo(
             list_line=(
                 "deb [arch=amd64,arm64"
                 " signed-by=/etc/apt/keyrings/download-docker-com.gpg]"
-                f" https://download.docker.com/linux/ubuntu {ctx.os.codename} stable"
+                f" {base} {suite} stable"
             ),
-            key_url="https://download.docker.com/linux/ubuntu/gpg",
+            key_url=f"{base}/gpg",
         )
     )
 
@@ -79,9 +90,13 @@ def install_linux_engine(ctx: Ctx) -> None:
         # no podman-docker shim to displace. Omarchy preinstalls these, so on a
         # provisioned box this is a no-op and only the service/group steps run.
         pkg.install(ctx, "docker", "docker-buildx", "docker-compose")
-    else:
+    elif ctx.os.family == "fedora":
         # Fedora: docker-ce from Docker's official repo (removes the conflicting shim).
-        ctx.ex.run(["sh", "-c", _DOCKER_CE_FEDORA], sudo=True)
+        res = ctx.ex.run(["sh", "-c", _DOCKER_CE_FEDORA], sudo=True)
+        if not res.ok:
+            raise InstallError("docker", "dnf install docker-ce (Docker's Fedora repo)", res.code)
+    else:
+        raise UnsupportedOS(f"no Docker engine install for {ctx.os.distro!r}")
 
 
 @dataclass(frozen=True)

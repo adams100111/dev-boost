@@ -41,7 +41,7 @@ def _mode(path: Path) -> int:
 def test_restic_b2_on_macos_schedules_a_nightly_agent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(server, "_secret", lambda ctx, f: SECRETS.get(f))
+    monkeypatch.setattr(server, "secret", lambda ctx, f: SECRETS.get(f))
     ctx = Ctx(os=MAC, ex=RuleExecutor())
     ResticB2().install(ctx)
     data = _plist(tmp_path, "restic-b2")
@@ -59,7 +59,7 @@ def test_restic_b2_secrets_never_reach_argv_or_the_plist(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     distinct = {k: f"SeCrEt-{k}-v4lue" for k in SECRETS}
-    monkeypatch.setattr(server, "_secret", lambda ctx, f: distinct.get(f))
+    monkeypatch.setattr(server, "secret", lambda ctx, f: distinct.get(f))
     ctx = Ctx(os=MAC, ex=RuleExecutor())
     ResticB2().install(ctx)
     argv = " ".join(" ".join(c) for c in ctx.ex.calls)  # type: ignore[attr-defined]
@@ -84,7 +84,7 @@ def test_b2_mac_script_matches_the_linux_unit_semantics() -> None:
 def test_restic_b2_on_macos_without_secrets_wires_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(server, "_secret", lambda ctx, f: None)
+    monkeypatch.setattr(server, "secret", lambda ctx, f: None)
     ctx = Ctx(os=MAC, ex=RuleExecutor(rules=[(("--versions", "restic"), Result(1))]))
     with pytest.raises(NeedsUser, match="secrets") as exc:
         ResticB2().install(ctx)
@@ -103,7 +103,7 @@ def test_restic_b2_requires_homebrew_on_macos() -> None:
 def test_linux_env_file_format_is_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(server, "_secret", lambda ctx, f: SECRETS.get(f))
+    monkeypatch.setattr(server, "secret", lambda ctx, f: SECRETS.get(f))
     envfile = server._b2_prepare(Ctx(os=FEDORA, ex=FakeExecutor()))
     assert envfile is not None
     assert envfile.read_text(encoding="utf-8") == (
@@ -118,7 +118,7 @@ def test_env_file_replaces_a_loose_or_linked_file_atomically(
 ) -> None:
     """A world-readable leftover becomes 0600, and a symlink planted at the env path is
     replaced, never written through (the secrets must not land in its target)."""
-    monkeypatch.setattr(server, "_secret", lambda ctx, f: SECRETS.get(f))
+    monkeypatch.setattr(server, "secret", lambda ctx, f: SECRETS.get(f))
     d = tmp_path / ".config" / "devboost"
     d.mkdir(parents=True)
     target = tmp_path / "elsewhere"
@@ -151,7 +151,7 @@ def test_secret_decrypts_with_the_keychain_key(
 
     monkeypatch.setattr(server, "age_key", fake_age_key)
     monkeypatch.setattr(age, "decrypt", fake_decrypt)
-    assert server._secret(Ctx(os=MAC, ex=FakeExecutor()), "B2_ACCOUNT_ID") == "id"
+    assert server.secret(Ctx(os=MAC, ex=FakeExecutor()), "B2_ACCOUNT_ID") == "id"
     assert seen == [key]
 
 
@@ -161,7 +161,7 @@ def test_secret_is_none_without_any_key(monkeypatch: pytest.MonkeyPatch) -> None
         yield None
 
     monkeypatch.setattr(server, "age_key", no_key)
-    assert server._secret(Ctx(os=MAC, ex=FakeExecutor()), "B2_ACCOUNT_ID") is None
+    assert server.secret(Ctx(os=MAC, ex=FakeExecutor()), "B2_ACCOUNT_ID") is None
 
 
 def test_keychain_key_is_read_without_argv_and_removed_after(
@@ -178,7 +178,7 @@ def test_keychain_key_is_read_without_argv_and_removed_after(
         (("security", "find-generic-password"), Result(0, identity + "\n")),
         (("age", "-d"), Result(0, '{"B2_ACCOUNT_ID": "id"}')),
     ])
-    assert server._secret(Ctx(os=MAC, ex=ex), "B2_ACCOUNT_ID") == "id"
+    assert server.secret(Ctx(os=MAC, ex=ex), "B2_ACCOUNT_ID") == "id"
     assert not any(identity in " ".join(c) for c in ex.calls)
     age_call = next(c for c in ex.calls if c[:2] == ["age", "-d"])
     assert not Path(age_call[age_call.index("-i") + 1]).exists()
@@ -277,7 +277,7 @@ def test_a_zero_config_mac_run_blocks_obsidian_sync_and_restic_b2(
     from devboost.core.runner import run_plan
 
     monkeypatch.delenv("DEVBOOST_VAULT_REPO", raising=False)
-    monkeypatch.setattr(server, "_secret", lambda ctx, f: None)
+    monkeypatch.setattr(server, "secret", lambda ctx, f: None)
     monkeypatch.setattr(_credentials, "github_credentials", lambda ctx: None)
     mods = load()
     plan = [p for p in build_plan(["obsidian-sync", "restic-b2"], mods, MAC,
@@ -286,3 +286,42 @@ def test_a_zero_config_mac_run_blocks_obsidian_sync_and_restic_b2(
     results = run_plan(plan, mods, Ctx(os=MAC, ex=RuleExecutor()))
     status = {r.name: r.status for r in results}
     assert status == {"obsidian-sync": "blocked", "restic-b2": "blocked"}
+
+
+def test_a_bundle_that_cannot_be_decrypted_is_said_once_without_the_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    warned: list[str] = []
+    monkeypatch.setattr("devboost.core.log.warn", warned.append)
+    key = tmp_path / "age-key.txt"
+    key.write_text("AGE-SECRET-KEY-1TESTTESTTEST\n", encoding="utf-8")
+    bundle = tmp_path / "secrets.age"
+    bundle.write_bytes(b"x")
+    monkeypatch.setenv("DEVBOOST_SECRETS", str(bundle))
+
+    @contextmanager
+    def the_key(ctx: Ctx) -> Iterator[Path | None]:
+        yield key
+
+    monkeypatch.setattr(server, "age_key", the_key)
+    ex = RuleExecutor(rules=[(("age", "-d"), Result(1, "", "no identity matched"))])
+    assert server.secret(Ctx(os=MAC, ex=ex), "B2_ACCOUNT_ID") is None
+    [shown] = warned
+    assert "could not be decrypted" in shown and str(bundle) in shown
+    assert "AGE-SECRET-KEY" not in shown and str(key) not in shown
+
+
+def test_a_missing_bundle_is_not_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    warned: list[str] = []
+    monkeypatch.setattr("devboost.core.log.warn", warned.append)
+    monkeypatch.setenv("DEVBOOST_SECRETS", str(tmp_path / "no-bundle.age"))
+
+    @contextmanager
+    def the_key(ctx: Ctx) -> Iterator[Path | None]:
+        yield tmp_path / "age-key.txt"
+
+    monkeypatch.setattr(server, "age_key", the_key)
+    assert server.secret(Ctx(os=MAC, ex=FakeExecutor()), "B2_ACCOUNT_ID") is None
+    assert warned == []

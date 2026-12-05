@@ -2,6 +2,8 @@
 
 A Tailscale that is already there is only asked for its state. `tailscale up` is never
 run on it: it would change the settings of a node that may be serving something.
+"Already there" is any trace of it: the CLI or daemon, a unit file, its state directory,
+its socket or its network interface.
 """
 
 from __future__ import annotations
@@ -9,17 +11,24 @@ from __future__ import annotations
 import json
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
+from typing import Literal
 
 from devboost.core.errors import InstallError
+from devboost.exec.executor import system_scoped
+from devboost.exec.primitives import pkg
 from devboost.exec.primitives.remote_script import run_script
 from devboost.model import Ctx
 from devboost.modules import server
 from devboost.runnerhost import Step
 
+SshState = Literal["on", "off", "unknown"]
+
 #: Fixed places, because under sudo's secure_path a present tool can be missing from PATH.
 CLI_BINS: tuple[str, ...] = (
-    "/usr/bin/tailscale", "/usr/sbin/tailscale", "/usr/local/bin/tailscale", "/snap/bin/tailscale",
+    "/usr/bin/tailscale", "/usr/sbin/tailscale", "/usr/local/bin/tailscale",
+    "/snap/bin/tailscale", "/var/lib/snapd/snap/bin/tailscale",
 )
 DAEMON_BINS: tuple[str, ...] = (
     "/usr/sbin/tailscaled", "/usr/bin/tailscaled", "/usr/local/bin/tailscaled",
@@ -28,21 +37,55 @@ UNIT_DIRS: tuple[str, ...] = (
     "/etc/systemd/system", "/run/systemd/system", "/usr/local/lib/systemd/system",
     "/usr/lib/systemd/system", "/lib/systemd/system",
 )
+UNITS: tuple[str, ...] = ("tailscaled.service", "snap.tailscale.tailscaled.service")
+#: What a Tailscale leaves on a machine: its state, its socket, its interface.
+STATE_PATHS: tuple[str, ...] = (
+    "/var/lib/tailscale", "/run/tailscale/tailscaled.sock", "/sys/class/net/tailscale0",
+)
 
 _UP = "sudo tailscale up --ssh"
+#: up.go: "maximum amount of time to wait for tailscaled to enter a Running state;
+#: default (0s) blocks forever".
+_UP_TIMEOUT = "--timeout=15m"
+_ASK = "tailscale status"
 #: ipn.State, as `tailscale status --json` prints it in BackendState (ipnstate.Status).
 _STATES = frozenset({"NoState", "NeedsLogin", "NeedsMachineAuth", "Stopped", "Starting", "Running"})
+#: What the owner is told for each state that is not Running: (what it is, the command).
+_NOT_RUNNING: dict[str, tuple[str, str]] = {
+    "NeedsLogin": ("not signed in (state NeedsLogin)", _UP),
+    # `tailscale up --ssh` on a node with other non-default settings is refused
+    # ("requires mentioning all non-default flags"); a bare `up` only reconnects.
+    "Stopped": (
+        "stopped (state Stopped); `sudo tailscale set --ssh` afterwards turns Tailscale "
+        "SSH on, if it is wanted",
+        "sudo tailscale up",
+    ),
+    "NeedsMachineAuth": (
+        "signed in, waiting for an admin to approve this machine in the tailnet's admin "
+        "console (state NeedsMachineAuth)",
+        "",
+    ),
+    "Starting": ("still starting (state Starting); run this command again in a moment", _ASK),
+    "NoState": ("not connected (state NoState)", _ASK),
+    "": ("the daemon did not answer", _ASK),
+}
 
 
 def _terminal() -> bool:
-    """Somebody can see a sign-in link. `tailscale up` reads nothing, so a terminal on
-    either side is enough: under `curl … | bash` stdin is the pipe and stdout the terminal."""
+    """Somebody can see a sign-in link. `tailscale up` reads nothing and prints the link
+    to stderr (up.go: `fmt.Fprintf(Stderr, "\\nTo authenticate, visit:…")`), so stderr is
+    the stream that has to be a terminal."""
     if os.environ.get("DEVBOOST_NONINTERACTIVE"):
         return False
     try:
-        return sys.stdin.isatty() or sys.stdout.isatty()
+        return sys.stderr.isatty()
     except (AttributeError, ValueError):  # detached/closed streams
         return False
+
+
+def _scoped(ctx: Ctx) -> Ctx:
+    """*ctx* on the system PATH only: never a `tailscale` in a home's ~/.local/bin."""
+    return replace(ctx, ex=system_scoped(ctx.ex))
 
 
 def _cli(ctx: Ctx) -> str:
@@ -53,18 +96,20 @@ def _cli(ctx: Ctx) -> str:
     return "tailscale" if ctx.ex.which("tailscale") else ""
 
 
-def _present(ctx: Ctx) -> bool:
-    return bool(
-        _cli(ctx)
-        or any(Path(p).exists() for p in DAEMON_BINS)
-        or ctx.ex.which("tailscaled")
-        or any(Path(d, "tailscaled.service").exists() for d in UNIT_DIRS)
-    )
+def _trace(ctx: Ctx) -> str:
+    """Where a Tailscale without its CLI shows on this machine, or ""."""
+    units = tuple(str(Path(d, unit)) for d in UNIT_DIRS for unit in UNITS)
+    found = next((p for p in (*DAEMON_BINS, *units, *STATE_PATHS) if Path(p).exists()), "")
+    return found or ("`tailscaled` on PATH" if ctx.ex.which("tailscaled") else "")
 
 
 def _json(ctx: Ctx, argv: list[str]) -> dict[str, object]:
+    """What *argv* printed as a JSON object; {} when it failed or printed something else."""
+    res = ctx.ex.run(argv)
+    if not res.ok:
+        return {}
     try:
-        data = json.loads(ctx.ex.run(argv).stdout)
+        data = json.loads(res.stdout)
     except ValueError:
         return {}
     return data if isinstance(data, dict) else {}
@@ -76,46 +121,79 @@ def _state(ctx: Ctx, cli: str) -> str:
     return state if isinstance(state, str) and state in _STATES else ""
 
 
-def _ssh_on(ctx: Ctx, cli: str) -> bool:
+def _ssh(ctx: Ctx, cli: str) -> SshState:
     # The status has no field for this node's own SSH server; the RunSSH pref is the
     # setting `--ssh` writes.
-    return _json(ctx, [cli, "debug", "prefs"]).get("RunSSH") is True
+    run_ssh = _json(ctx, [cli, "debug", "prefs"]).get("RunSSH") if cli else None
+    return "on" if run_ssh is True else "off" if run_ssh is False else "unknown"
+
+
+def ssh_state(ctx: Ctx) -> SshState:
+    """Whether Tailscale SSH is turned on, or "unknown" when that cannot be read (no
+    Tailscale CLI, a daemon that does not answer, prefs without the setting). Reads only."""
+    ctx = _scoped(ctx)
+    return _ssh(ctx, _cli(ctx))
 
 
 def ssh_ready(ctx: Ctx) -> bool:
-    """Tailscale is running and its SSH server is on. Reads only."""
+    """Tailscale is running and its SSH server is known to be on. Reads only."""
+    ctx = _scoped(ctx)
     cli = _cli(ctx)
-    return _state(ctx, cli) == "Running" and _ssh_on(ctx, cli)
+    return _state(ctx, cli) == "Running" and _ssh(ctx, cli) == "on"
 
 
 def _ssh_detail(ctx: Ctx, cli: str) -> str:
-    if _ssh_on(ctx, cli):
+    ssh = _ssh(ctx, cli)
+    if ssh == "on":
         return "running; Tailscale SSH is on"
-    return "running; Tailscale SSH is off (`sudo tailscale set --ssh` turns it on)"
+    if ssh == "off":
+        return "running; Tailscale SSH is off (`sudo tailscale set --ssh` turns it on)"
+    return "running; could not read whether Tailscale SSH is on (`tailscale debug prefs` shows it)"
+
+
+def _not_running(lead: str, state: str) -> Step:
+    what, fix = _NOT_RUNNING[state]
+    return Step("tailscale", "needed", f"{lead} {what}", fix)
 
 
 def ensure(ctx: Ctx) -> Step:
-    if _present(ctx):
-        cli = _cli(ctx)
+    ctx = _scoped(ctx)
+    cli = _cli(ctx)
+    trace = "" if cli else _trace(ctx)
+    if trace:
+        return Step(
+            "tailscale", "needed",
+            f"a Tailscale was found ({trace}) but not its command, so its state could not "
+            "be read; nothing was installed",
+        )
+    if cli:
         state = _state(ctx, cli)
         if state == "Running":
             return Step("tailscale", "ready", _ssh_detail(ctx, cli))
-        found = f"state {state}" if state else "the daemon did not answer"
-        return Step("tailscale", "needed", f"installed but not connected ({found})", _UP)
+        return _not_running("installed but", state)
     if ctx.dry_run:
         return Step("tailscale", "would-install", "Tailscale, then the sign-in")
-    run_script(ctx, "tailscale", server.TS_INSTALL_URL, "sh")
+    # As root the script calls apt-get itself (install.sh: `SUDO=""` when `id -u` is 0),
+    # so its apt-get inherits this and needrestart's hook restarts nothing.
+    run_script(ctx, "tailscale", server.TS_INSTALL_URL, "sh", env=pkg.KEEP_SERVICES_ENV)
     cli = _cli(ctx) or "tailscale"
-    key = server._secret(ctx, "TAILSCALE_AUTHKEY")
+    key = server.secret(ctx, "TAILSCALE_AUTHKEY")
     if key:
         res = server.up_with_key(ctx, key)
         if not res.ok:
             raise InstallError("tailscale", "tailscale up --ssh --auth-key=file:…", res.code)
     elif _terminal():
-        # On the owner's terminal, so the sign-in link is seen; it waits for the sign-in.
-        ctx.ex.run(["tailscale", "up", "--ssh"], sudo=True, interactive=True)
+        # On the owner's terminal, so the sign-in link is seen. It waits for the sign-in,
+        # for 15 minutes at most; Ctrl-C ends this step, not the whole run.
+        try:
+            res = ctx.ex.run(["tailscale", "up", "--ssh", _UP_TIMEOUT], sudo=True, interactive=True)
+        except KeyboardInterrupt:
+            return Step("tailscale", "needed", "installed; the sign-in was interrupted", _UP)
+        if not res.ok:
+            return Step("tailscale", "needed", "installed; the sign-in was not finished", _UP)
     else:
         return Step("tailscale", "needed", "installed; nobody is here to sign in", _UP)
-    if _state(ctx, cli) != "Running":
-        return Step("tailscale", "needed", "installed; the sign-in was not finished", _UP)
+    state = _state(ctx, cli)
+    if state != "Running":
+        return _not_running("installed;", state)
     return Step("tailscale", "installed", _ssh_detail(ctx, cli))
