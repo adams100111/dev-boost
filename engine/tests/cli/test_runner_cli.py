@@ -77,6 +77,12 @@ class Spies:
         return load_users(self.users_path)[name]
 
 
+@pytest.fixture(autouse=True)
+def _owner_is_not_the_runner(monkeypatch: pytest.MonkeyPatch) -> None:
+    # CI machines run the suite as a user named `runner`, the command's default --name.
+    monkeypatch.setenv("USER", "owner")  # who the run is for (conftest reads $USER)
+
+
 @pytest.fixture
 def spies(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Spies:
     users_path = tmp_path / "users.toml"
