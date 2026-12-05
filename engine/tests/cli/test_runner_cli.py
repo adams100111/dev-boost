@@ -1001,10 +1001,11 @@ def test_a_second_run_with_everything_ready_issues_no_changing_command(spies: Sp
     spies.ex.calls.clear()
     result = cli.invoke(app, ["runner"])
     assert result.exit_code == 0, result.output
-    # The stale-sudoers prune and the group read; the account's own convergence is
+    # The group reads (before anything, and after the apply) and the stale-sudoers
+    # prune; the account's own convergence is
     # apply_user's (faked here, and pinned by its own tests).
     assert [c[:2] if c[0] == "sudo" else c[:1] for c in spies.ex.calls] == [
-        ["sudo", "find"], ["id"]
+        ["id"], ["sudo", "find"], ["id"]
     ]
     assert "still needed" not in result.output
 
@@ -1698,3 +1699,101 @@ def test_a_run_that_applies_stands_in_a_directory_only_root_can_write(spies: Spi
     for flag in ("--dry-run", "--no-apply"):  # nothing is started that could inherit it
         assert cli.invoke(app, ["runner", "--ssh-key", KEY, flag]).exit_code == 0
     assert spies.chdir == []
+
+
+ENDS = "this ends its sessions and jobs"
+KEY2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherKeyOfTheOwners noura@desk"
+
+
+def test_the_dry_run_says_when_a_flagless_run_takes_the_docker_group_away(
+    spies: Spies,
+) -> None:
+    """Stored `containers = "none"`, put in the docker group by hand: the real run takes
+    it out, which locks the account and ends everything it runs. Never "nothing to
+    change"."""
+    _seed(spies, _runner(containers="none"))
+    spies.ex.scripts["id"] = Result(0, stdout="runner docker\n")
+    result = cli.invoke(app, ["runner", "--dry-run"])
+    assert result.exit_code == 0, result.output
+    assert _table(result.output)["account"] == (
+        f"would install (change runner: leaves the docker group; {ENDS})"
+    )
+    assert spies.save == [] and spies.apply == []
+    assert spies.group_calls() == [["id", "-nG", "runner"]]  # read, never changed
+
+
+def test_the_dry_run_says_a_replaced_key_list_and_changed_sudo_commands(spies: Spies) -> None:
+    _seed(spies, _runner(privilege="allowlist", sudo_commands=("/usr/bin/a", "/usr/bin/b")))
+    spies.ex.scripts["id"] = Result(0, stdout="runner docker\n")
+    result = cli.invoke(
+        app, ["runner", "--dry-run", "--ssh-key", KEY2, "--sudo-cmd", "/usr/bin/a"]
+    )
+    assert result.exit_code == 0, result.output
+    assert _table(result.output)["account"] == (
+        "would install (change runner: ssh keys: the list is replaced (1 -> 1), "
+        f"sudo commands /usr/bin/a, /usr/bin/b -> /usr/bin/a; {ENDS})"
+    )
+    # A command that is only added ends nothing; the same key typed again changes nothing.
+    result = cli.invoke(
+        app, ["runner", "--dry-run", "--ssh-key", KEY, "--sudo-cmd", "/usr/bin/a",
+              "--sudo-cmd", "/usr/bin/b", "--sudo-cmd", "/usr/bin/c"],
+    )
+    assert _table(result.output)["account"] == (
+        "would install (change runner: sudo commands /usr/bin/a, /usr/bin/b -> "
+        "/usr/bin/a, /usr/bin/b, /usr/bin/c)"
+    )
+
+
+def test_the_dry_run_says_an_admin_group_given_by_hand_and_a_pending_kill(spies: Spies) -> None:
+    _seed(spies, _runner())
+    spies.ex.scripts["id"] = Result(0, stdout="runner docker wheel\n")
+    reconcile.kill_marker("runner").touch()
+    result = cli.invoke(app, ["runner", "--dry-run"])
+    assert _table(result.output)["account"] == (
+        f"would install (change runner: leaves the wheel group; {ENDS}, an earlier run "
+        f"could not end its processes; {ENDS})"
+    )
+
+
+def test_the_dry_run_of_a_take_over_says_what_the_account_loses(spies: Spies) -> None:
+    spies.existing.add("alice")
+    spies.ex.scripts["id"] = Result(0, stdout="alice docker sudo\n")
+    result = cli.invoke(
+        app, ["runner", "--dry-run", "--name", "alice", "--adopt", "--containers", "none"]
+    )
+    assert _table(result.output)["account"] == (
+        "would install (take over the existing account alice: leaves the sudo group; "
+        f"{ENDS}, leaves the docker group; {ENDS})"
+    )
+
+
+def test_the_real_run_says_the_same_line_before_the_account_is_applied(
+    spies: Spies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed(spies, _runner(containers="none"))
+    spies.ex.scripts["id"] = Result(0, stdout="runner docker\n")
+    from devboost.core import log
+
+    warn = log.warn
+
+    def heard(msg: str) -> None:
+        spies.order.append(msg)
+        warn(msg)
+
+    monkeypatch.setattr(log, "warn", heard)
+    result = cli.invoke(app, ["runner"])
+    assert result.exit_code == 0, result.output
+    line = f"runner: runner changes: leaves the docker group; {ENDS}"
+    assert spies.order.count(line) == 1
+    assert spies.order.index(line) < spies.order.index("apply")
+    assert spies.apply_kw[0]["drop_groups"] == ("docker",)
+
+
+def test_groups_that_cannot_be_read_stop_the_run_before_anything_is_changed(
+    spies: Spies,
+) -> None:
+    _seed(spies, _runner())
+    spies.ex.scripts["id"] = Result(1)
+    result = cli.invoke(app, ["runner"])
+    assert result.exit_code == 1 and "Nothing was changed" in result.output
+    assert spies.save == [] and spies.apply == []

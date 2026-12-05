@@ -556,6 +556,41 @@ def _print_recipe(user: ManagedUser, mode_from: str, order: list[str]) -> None:
     typer.echo("\n".join(lines))
 
 
+#: Said with every change that makes root lock the account and end what it runs
+#: (``reconcile.apply_user``: a right that is removed stays in a running process).
+_ENDS = "this ends its sessions and jobs"
+
+
+def _would_change(
+    stored: ManagedUser | None, user: ManagedUser, held: Collection[str], *, pending: bool
+) -> list[str]:
+    """What applying *user* changes for an account that exists, besides its caps: the
+    key list, the sudo commands, and every right ``apply_user`` would take away (with
+    what that ends). *held* are the account's groups now. Reads nothing: one list for
+    the dry run's row and for the line a real run prints before it applies."""
+    out: list[str] = []
+    if stored is not None:
+        old, new = stored.ssh_authorized_keys, user.ssh_authorized_keys
+        if old != new:
+            out.append(f"ssh keys: the list is replaced ({len(old)} -> {len(new)})")
+        old, new = stored.sudo_commands, user.sudo_commands
+        if old != new:
+            # Gone unless the new tier allows everything without a password anyway.
+            gone = set(old) - set(new) and user.privilege != "nopasswd"
+            out.append(
+                f"sudo commands {', '.join(old) or 'none'} -> {', '.join(new) or 'none'}"
+                + (f"; {_ENDS}" if gone else "")
+            )
+        if stored.privilege == "nopasswd" != user.privilege:
+            out.append(f"loses sudo without a password; {_ENDS}")
+    lost = [g for g in um.ADMIN_GROUPS if user.privilege not in ("full", "nopasswd")]
+    lost += ["docker"] if user.containers == "none" else []
+    out += [f"leaves the {group} group; {_ENDS}" for group in lost if group in held]
+    if pending:
+        out.append(f"an earlier run could not end its processes; {_ENDS}")
+    return out
+
+
 def _account_preview(
     user: ManagedUser, *, stored: ManagedUser | None, present: bool, changed: list[str],
     groups: Collection[str],
@@ -574,7 +609,10 @@ def _account_preview(
     if not present:
         return Step("account", "would-install", f"create {name}{join}")
     if stored is None:
-        return Step("account", "would-install", f"take over the existing account {name}{join}")
+        loses = f": {', '.join(changed)}" if changed else ""
+        return Step(
+            "account", "would-install", f"take over the existing account {name}{loses}{join}"
+        )
     if changed or join:
         what = ", ".join(changed) or "its caps and rights stay as they are"
         return Step("account", "would-install", f"change {name}: {what}{join}")
@@ -683,6 +721,8 @@ def provision(
     # a lookup that refuses refuses with nothing changed.
     try:
         mode, mode_from = _mode(ctx, name, asked_mode, stored, present)
+        # A read, and only for a run that shows or applies what the account loses.
+        held = um.groups_of(ctx, name) if present and (dry_run or apply) else set()
     except AccountsError as exc:
         log.error(f"runner: {log.printable(str(exc), one_line=True)}. Nothing was changed.")
         raise typer.Exit(1) from None
@@ -716,6 +756,11 @@ def provision(
         ]
         if stored.containers not in (None, mode):
             changed.append(f"containers {stored.containers} -> {mode}")
+    # Everything a real run would change or take away, known before the first write:
+    # the dry run's account row, and the line a real run prints before it applies.
+    changed += _would_change(
+        stored, user, held, pending=present and reconcile.kill_marker(name).exists()
+    )
     if applying:
         # From here every package install, by this process and by the ones it starts
         # (the staged copy, the account's bootstrap), restarts no running service, and
@@ -726,8 +771,9 @@ def provision(
         tempfile.tempdir = None  # asked again, from the environment as it is now
         _restage(ctx, root)
 
-    if changed:
-        log.info(f"runner: {name} changes: {', '.join(changed)}")
+    if changed and user.enabled:  # a disabled account's row says it stays disabled
+        say = log.warn if any(_ENDS in what for what in changed) else log.info
+        say(f"runner: {name} changes: {', '.join(changed)}")
     if adopting:
         log.warn(
             f"runner: taking over {name}: its sudo and docker rights will be set to "
@@ -759,9 +805,9 @@ def provision(
             "io-scheduler", lambda: _scheduler(ctx, user, home=True, docker=with_docker)
         )
 
+        groups = set(held)
+
         def preview() -> Step:
-            nonlocal groups
-            groups = um.groups_of(ctx, name) if present else set()
             return _account_preview(
                 user, stored=stored, present=present, changed=changed, groups=groups
             )
