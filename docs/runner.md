@@ -323,8 +323,11 @@ kind) and its caps are set, and only then are its processes killed:
 Root then lists the processes itself and goes on only when none of these is left. The
 account is unlocked after that, and only if it is enabled. The unlock opens the lock
 this sequence took and no more: an enabled account that you had locked yourself
-(`usermod -L`, an expiry date) is left as locked as it was found. What was found is
-written in the marker below by the run that starts the sequence, so a later run that
+(`usermod -L`, an expiry date) is left as locked as it was found. A locked password
+is one with a hash behind the `!`. An account with no password at all (key-only: `!`,
+`!!` or `*` in its shadow entry) is not one you locked: the sequence sets and clears
+only its expiry date, leaves that field as it is, and says nothing about a lock.
+What was found is written in the marker below by the run that starts the sequence, so a later run that
 finishes it puts the same state back, except for what you changed by hand in the
 meantime: a password you unlocked stays open, and an expiry date other than the one
 this sequence sets is kept as it is. Whenever a lock or an expiry date is kept, the
@@ -334,8 +337,12 @@ stays locked and the command names `devboost accounts enable <name>`, which open
 account whatever was found. The lock of `devboost accounts disable` is dev-boost's own:
 what the account had before it is kept next to `users.toml` (`disabled-<name>`), so
 that lock is never taken for yours. When you enable the row again by hand in
-`users.toml`, the next apply or re-run opens that lock (and only that one) and says so
-first: `it was disabled by dev-boost and its row says enabled: it is unlocked again`.
+`users.toml`, the next apply or re-run opens that lock (and only that one) with the
+same sequence, so it ends the account's sessions and jobs, and says so first, as a
+warning: `it was disabled by dev-boost and its row says enabled: the lock dev-boost's
+disable took is opened; this ends its sessions and jobs`. When you had locked the
+account yourself before the disable, the line adds that your own lock is kept and the
+account stays locked.
 If the account's lock state cannot be read when a sequence starts, the run stops with
 nothing changed. If a process survives for 30
 seconds the command fails: the account stays locked, capped and without the rights, it

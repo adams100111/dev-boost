@@ -208,26 +208,53 @@ def set_password(ctx: Ctx, user: str, password: str) -> None:
 
 def lock(ctx: Ctx, user: str) -> None:
     """No login of any kind: the password is locked and the account has expired.
-    Raises when usermod fails: "locked" is what callers go on to rely on."""
-    res = ctx.ex.run(["usermod", "-L", "--expiredate", "1", user], sudo=True)
+    Raises when usermod fails: "locked" is what callers go on to rely on.
+
+    An account that has no password (``_no_password``: key-only) has nothing to lock:
+    only the expiry, which stops every kind of login, is set, and its password field
+    stays as it is. An entry that cannot be read gets the password lock too.
+    """
+    mark = [] if _no_password(_shadow(ctx, user)) else ["-L"]
+    res = ctx.ex.run(["usermod", *mark, "--expiredate", "1", user], sudo=True)
     if not res.ok:
         raise AccountsError(f"could not lock {user!r} (usermod exit {res.code})")
+
+
+def _shadow(ctx: Ctx, user: str) -> tuple[str, str] | None:
+    """(the password field, the expiry date field) of *user*'s shadow entry, read by
+    root; None when the entry cannot be read.
+
+    shadow(5): nine fields, "encrypted password" the second and "account expiration
+    date ... expressed as the number of days since Jan 1, 1970" the eighth.
+    """
+    res = system_scoped(ctx.ex).run(["getent", "shadow", user], sudo=True)
+    fields = res.stdout.strip().split(":")
+    if not res.ok or len(fields) != 9 or fields[0] != user:
+        return None
+    return fields[1], fields[7]
+
+
+def _no_password(entry: tuple[str, str] | None) -> bool:
+    """Does the entry say the account has no password: a field with something in it
+    and no hash (`!`, `!!`, `*`, `!*`: what a key-only account has)? ``lock`` and
+    ``unlock`` leave such a field exactly as it is. False for an entry that was not
+    read, and for an empty field, which is handled as it always was."""
+    return entry is not None and entry[0] != "" and entry[0].lstrip("!") in ("", "*")
 
 
 def lock_state(ctx: Ctx, user: str) -> tuple[bool, str] | None:
     """(is the password locked, the expiry date field) of *user*'s shadow entry, read
     by root; None when the entry cannot be read.
 
-    shadow(5): nine fields, "encrypted password" the second and "account expiration
-    date ... expressed as the number of days since Jan 1, 1970" the eighth; "A password
-    field which starts with an exclamation mark means that the password is locked."
-    These are the two things ``lock`` sets.
+    shadow(5): "A password field which starts with an exclamation mark means that the
+    password is locked." Locked is a password that is there, behind the mark: a field
+    with no hash after it (`!`, `!!`, `!*`; a key-only account) holds no password,
+    which is nothing anybody locked. These are the two things ``lock`` sets.
     """
-    res = system_scoped(ctx.ex).run(["getent", "shadow", user], sudo=True)
-    fields = res.stdout.strip().split(":")
-    if not res.ok or len(fields) != 9 or fields[0] != user:
+    entry = _shadow(ctx, user)
+    if entry is None:
         return None
-    return fields[1].startswith("!"), fields[7]
+    return entry[0].lstrip("!") not in (entry[0], "", "*"), entry[1]
 
 
 def unlock(ctx: Ctx, user: str, *, password: bool = True, expire: str = "") -> None:
@@ -237,11 +264,13 @@ def unlock(ctx: Ctx, user: str, *, password: bool = True, expire: str = "") -> N
 
     The defaults open the account. A caller that locked an account it found locked
     (``lock_state``) passes what it found: *password* False leaves the password
-    locked, and *expire* is the expiry date to put back. What is relied on of
+    locked, and *expire* is the expiry date to put back. An account that has no
+    password (``_no_password``) was not given a password lock by ``lock``, so none is
+    taken off: its field stays as it is. What is relied on of
     ``usermod -e``: a number is taken as a count of days since 1970-01-01 (the form the
     shadow entry holds), and an empty string clears the expiry.
     """
-    if password:
+    if password and not _no_password(_shadow(ctx, user)):
         ctx.ex.run(["usermod", "-U", user], sudo=True)
     res = ctx.ex.run(["usermod", "-e", expire, user], sudo=True)
     if not res.ok:

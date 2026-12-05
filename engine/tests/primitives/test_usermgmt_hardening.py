@@ -534,3 +534,18 @@ def test_a_drop_in_that_cannot_be_read_is_not_pruned() -> None:
     )
     assert um.prune_stale_sudoers(_ctx(ex)) == []
     assert not [c for c in ex.calls if c[:2] == ["sudo", "rm"]]
+
+
+@pytest.mark.parametrize(
+    ("field", "locked"),
+    [
+        ("!$6$salt$hash", True), ("!!$6$salt$hash", True), ("$6$salt$hash", False),
+        ("!", False), ("!!", False), ("*", False), ("!*", False), ("", False),
+    ],
+)
+def test_only_a_hash_behind_the_mark_is_a_locked_password(field: str, locked: bool) -> None:
+    """A key-only account has `!`, `!!` or `*` there: no password, nothing locked."""
+    ex = Sequenced(seq={("getent", "shadow", "dev"): [
+        Result(0, stdout=f"dev:{field}:19900:0:99999:7::20000:\n")
+    ]})
+    assert um.lock_state(_ctx(ex), "dev") == (locked, "20000")

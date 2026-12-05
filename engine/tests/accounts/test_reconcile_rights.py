@@ -1097,5 +1097,62 @@ def test_a_row_enabled_again_by_hand_is_opened_by_an_apply_that_removes_nothing(
     assert ["sudo", "usermod", "-U", "dev"] in ex.calls
     assert ["sudo", "usermod", "-e", "", "dev"] in ex.calls
     assert _has(ex, "sudo", "rm", "-f", str(reconcile.kill_marker("dev")), str(record))
-    assert any("was disabled" in m and "unlocked" in m for m in said)
-    assert not any("could not end" in m or "lost" in m for m in said)
+    assert said == [
+        "dev: it was disabled by dev-boost and its row says enabled: the lock dev-boost's "
+        "disable took is opened; this ends its sessions and jobs"
+    ]
+
+
+def test_a_row_enabled_again_by_hand_keeps_the_lock_its_owner_took_before_the_disable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The record says the owner had it locked before the disable: that lock is put
+    back, so the line must not say the account is open."""
+    said: list[str] = []
+    monkeypatch.setattr(log, "warn", said.append)
+    monkeypatch.setattr(log, "info", said.append)
+    record = reconcile.disabled_note("dev")
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text("kept L 20000\n")
+    ex = _ex(["dev"], **{f"cat {record}": [Result(0, stdout="kept L 20000\n")],
+                         SHADOW: _shadow("!$6$salt$hash", "1")})
+    ctx = Ctx(os=FEDORA, ex=ex)
+    before = reconcile.reopen_line(ctx, _user(), read=True)
+    reconcile.apply_user(ctx, _user())
+    assert _killed(ex) and not _has(ex, "sudo", "usermod", "-U")
+    assert ["sudo", "usermod", "-e", "20000", "dev"] in ex.calls
+    assert said == [f"dev: {before}"]  # one line, the one announced before the apply
+    assert "its owner's own lock from before the disable is kept" in before
+    assert "it stays locked" in before and ENABLE in before and reconcile.ENDS in before
+    assert "unlocked" not in before
+
+
+def test_what_a_disable_kept_is_not_guessed_when_its_record_is_not_read() -> None:
+    line = reconcile.reopen_line(Ctx(os=FEDORA, ex=_ex(["dev"])), _user(), read=False)
+    assert "the lock dev-boost's disable took is opened" in line and reconcile.ENDS in line
+    assert "a lock its owner took before the disable is kept" in line
+
+
+# --- an account without a password is not one its owner locked -----------------------------
+
+
+@pytest.mark.parametrize("field", ["!", "!!", "*", "!*"])
+@pytest.mark.parametrize("old_note", [None, "kept L -\n"])
+def test_a_key_only_account_is_held_and_released_with_its_password_field_untouched(
+    field: str, old_note: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No hash after the `!`: nothing its owner locked. The hold and the restore change
+    the expiry only, so the field is left as it was found, and nothing is said to stay
+    locked. *old_note*: a marker an earlier build wrote, which read the `!` as a lock."""
+    said: list[str] = []
+    monkeypatch.setattr(log, "warn", said.append)
+    seq = {SHADOW: _shadow(field, "1" if old_note else "")}
+    if old_note:
+        seq[f"cat {_left_marker(old_note)}"] = [Result(0, stdout=old_note)]
+    ex = _ex(["dev wheel", "dev"], **seq)
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert _note(ex) == "kept - -\n" and _killed(ex)
+    assert not _has(ex, "sudo", "usermod", "-L") and not _has(ex, "sudo", "usermod", "-U")
+    assert _index(ex, "sudo", "usermod", "--expiredate", "1", "dev") \
+        < _index(ex, "sudo", "pkill", "-KILL") < _index(ex, "sudo", "usermod", "-e", "", "dev")
+    assert not any("stays locked" in m for m in said)

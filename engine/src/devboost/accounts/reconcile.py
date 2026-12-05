@@ -58,8 +58,6 @@ def own_grant(dropin: str, uid: int, name: str) -> tuple[str, ...] | None:
 #: Said with every change that makes root lock the account and end what it runs: a
 #: right that is removed stays in every process the account already runs.
 ENDS = "this ends its sessions and jobs"
-#: Said when an apply opens the lock a disable took (``disabled_note``).
-REOPENS = "it is unlocked again"
 
 
 @dataclass(frozen=True)
@@ -327,6 +325,31 @@ def _stays_locked(name: str) -> str:
     return f"it stays locked; `devboost accounts enable {name}` opens it"
 
 
+def _reopens(name: str, kept: Lock | None) -> str:
+    """What is said of an apply that opens the lock a disable took. *kept* is what the
+    account's owner had locked before the disable and is left with (``_lock_before``);
+    None when that was not read. Opening it is a hold too: it ends what the account runs."""
+    line = (
+        "it was disabled by dev-boost and its row says enabled: the lock dev-boost's "
+        f"disable took is opened; {ENDS}"
+    )
+    if kept is None:
+        return f"{line}; a lock its owner took before the disable is kept"
+    if kept[0] or kept[1]:
+        return (
+            f"{line}; its owner's own lock from before the disable is kept: "
+            f"{_stays_locked(name)}"
+        )
+    return line
+
+
+def reopen_line(ctx: Ctx, user: ManagedUser, *, read: bool) -> str:
+    """``_reopens`` for *user*, before the apply: from the same reads the apply decides
+    on. Without *read* (no root: the record is root's) what the record keeps is not
+    known, and the line says so."""
+    return _reopens(user.name, _lock_before(ctx, user) if read else None)
+
+
 def _lock_before(ctx: Ctx, user: ManagedUser) -> Lock:
     """The lock *user* had before dev-boost locked it: what is restored after the kill.
 
@@ -425,7 +448,8 @@ def _end_processes(
         )
     locked, expire = note[1]
     um.unlock(ctx, user.name, password=not locked, expire=expire)
-    if locked or expire:
+    reopening = not lost and not pending  # only the lock of a disable was there to open
+    if (locked or expire) and not reopening:
         kept = [
             *(["its password lock"] if locked else []),
             *([f"its expiry date (day {expire} since 1970)"] if expire else []),
@@ -435,9 +459,8 @@ def _end_processes(
             f"account its owner locked is not opened here; {_stays_locked(user.name)}"
         )
     _release(ctx, user)
-    if not lost and not pending:
-        # Only the lock of a disable was there to open (``disabled_note``).
-        log.info(f"{user.name}: it was disabled by dev-boost and its row says enabled: {REOPENS}")
+    if reopening:
+        log.warn(f"{user.name}: {_reopens(user.name, (locked, expire))}")
         return
     why = f"lost {', '.join(lost)}" if lost else "an earlier run could not end its processes"
     log.warn(
