@@ -513,6 +513,35 @@ def test_the_stale_drop_ins_are_found_without_removing_any() -> None:
     assert not [c for c in ex.calls if c[:2] == ["sudo", "rm"]]
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "#1005 ALL=(ALL) NOPASSWD: ALL\n#1005 ALL=(root) /usr/bin/x\n",  # a second rule
+        "#1005 was this account's uid\n",  # a comment
+        "#1005 ALL=(ALL) ALL\n",
+        "#1005 ALL=(ALL) NOPASSWD: ALL\n\n",
+    ],
+)
+def test_a_file_that_is_not_dev_boosts_own_line_is_left_and_named_whatever_uid_it_starts_with(
+    text: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from devboost.core import log
+
+    said: list[str] = []
+    monkeypatch.setattr(log, "warn", said.append)
+    ex = Sequenced(
+        scripts={"find": Result(0, stdout="/etc/sudoers.d/devboost-old\n")},
+        seq={
+            ("cat", "/etc/sudoers.d/devboost-old"): [Result(0, stdout=text)],
+            ("id", "-u", "old"): [Result(0, stdout="2000\n")],
+        },
+    )
+    assert um.stale_sudoers(_ctx(ex)) == [] and not said  # what only reads says nothing
+    assert um.prune_stale_sudoers(_ctx(ex)) == []
+    assert not [c for c in ex.calls if c[:2] == ["sudo", "rm"]]
+    assert len(said) == 1 and "/etc/sudoers.d/devboost-old" in said[0] and "left" in said[0]
+
+
 DROPIN = "/etc/sudoers.d/devboost-dev"
 
 

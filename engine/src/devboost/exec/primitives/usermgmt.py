@@ -490,7 +490,11 @@ def disable_linger(ctx: Ctx, user: str) -> None:
 # Privilege tiers: admin group + visudo-validated sudoers drop-in
 # ---------------------------------------------------------------------------
 
-from devboost.accounts.config import AccountsError, Privilege  # noqa: E402
+from devboost.accounts.config import (  # noqa: E402
+    AccountsError,
+    Privilege,
+    sudo_command_problem,
+)
 
 _STAGE = "/etc/sudoers.d/.devboost-stage"
 
@@ -616,6 +620,39 @@ def sudoers_content(
     return f"{user} ALL=(ALL) NOPASSWD: {cmds}\n"
 
 
+#: A name sudoers reads as an alias, never as a user (sudoers(5), "NAME ::=
+#: [A-Z]([A-Z][0-9]_)*"): a line that starts with it grants the account nothing.
+_ALIAS = re.compile(r"[A-Z][A-Z0-9_]*")
+
+
+def own_grant(dropin: str, uid: int, name: str) -> tuple[str, ...] | None:
+    """The commands *dropin* grants the account, read only from dev-boost's own format:
+    ``()`` for no text at all, None for any other text (what it grants is not known).
+
+    The whole text has to be the one line ``sudoers_content`` writes, for this account:
+    ``#<uid> ALL=(ALL) NOPASSWD: <commands>``, or the same line with the account's name
+    (what 1.4.0 wrote), then at most one line break. The commands are ``ALL`` alone, or
+    commands that could be stored (``sudo_command_problem``) joined by ", " and without
+    a ``#``, which starts a comment in sudoers. A comment, a second line, another user,
+    host or run-as user, or anything else is not read as a grant.
+    """
+    if not dropin:
+        return ()
+    # ``Defaults`` starts a line of settings, never a user's rule (sudoers(5),
+    # "Default_Type ::= 'Defaults' | ..."; it gives that one spelling).
+    named = () if _ALIAS.fullmatch(name) or name == "Defaults" else (name,)
+    for who in (f"#{uid}", *named):
+        line = dropin.removeprefix(f"{who} ALL=(ALL) NOPASSWD: ")
+        if line == dropin:
+            continue
+        commands = tuple(line.removesuffix("\n").split(", "))
+        if commands == ("ALL",) or not any(
+            "#" in c or sudo_command_problem(c) for c in commands
+        ):
+            return commands
+    return None
+
+
 def write_sudoers(ctx: Ctx, user: str, content: str) -> None:
     """Stage -> validate with visudo -> fix mode/owner -> atomic move. Raise on invalid."""
     ctx.ex.run(["tee", _STAGE], sudo=True, stdin=content)
@@ -644,44 +681,66 @@ def read_sudoers(ctx: Ctx, user: str) -> str:
     return ""
 
 
-_SUDOERS_UID = re.compile(r"#(\d+)\s")
+_SUDOERS_UID = re.compile(r"#([0-9]+)\s")
 
 
-def stale_sudoers(ctx: Ctx) -> list[str]:
-    """The names whose dev-boost drop-in starts with a ``#uid`` that is no longer their
-    account's uid. Only reads: what ``prune_stale_sudoers`` removes, and what a run
-    says before it does.
+def _stale_sudoers(ctx: Ctx) -> tuple[list[str], list[str]]:
+    """(the names whose dev-boost drop-in is dev-boost's own line for a uid that is no
+    longer their account's, the paths of the files that start with such a uid and are
+    not that line).
 
     A drop-in names its account by uid (``sudoers_content``). When the account was
     removed outside dev-boost, the file stays, and the next user to get that uid gets
-    its sudo. A file whose name is not an account name, that does not start with a
-    ``#uid``, or that cannot be read is not dev-boost's to judge and is left alone.
+    its sudo. Only a file whose whole text is the one line dev-boost writes for the uid
+    it names (``own_grant``) is dev-boost's to remove: with a second rule or a comment
+    in it, somebody else wrote there. A file whose name is not an account name, that
+    does not start with a ``#uid``, or that cannot be read is not dev-boost's to judge
+    and is left alone.
     """
     found = ctx.ex.run(
         ["find", "/etc/sudoers.d", "-maxdepth", "1", "-type", "f", "-name", "devboost-*"],
         sudo=True,
     )
     stale: list[str] = []
+    other: list[str] = []
     for path in found.stdout.splitlines():
         name = path.rsplit("/", 1)[-1].removeprefix("devboost-").replace("%2E", ".")
         if account_name_problem(name) or path != sudoers_path(name):
             continue
         try:
-            uid = _SUDOERS_UID.match(read_sudoers(ctx, name))
+            text = read_sudoers(ctx, name)
         except AccountsError:
             continue
+        uid = _SUDOERS_UID.match(text)
         if uid is None:
             continue
         now = ctx.ex.run(["id", "-u", name])
         if now.ok and now.stdout.strip() == uid.group(1):
             continue
-        stale.append(name)
-    return stale
+        if own_grant(text, int(uid.group(1)), name) is None:
+            other.append(path)
+        else:
+            stale.append(name)
+    return stale, other
+
+
+def stale_sudoers(ctx: Ctx) -> list[str]:
+    """The names whose drop-in ``prune_stale_sudoers`` removes. Only reads: what a run
+    says before it does."""
+    return _stale_sudoers(ctx)[0]
 
 
 def prune_stale_sudoers(ctx: Ctx) -> list[str]:
-    """Remove the drop-ins ``stale_sudoers`` finds. Returns the names removed."""
-    stale = stale_sudoers(ctx)
+    """Remove the drop-ins that are dev-boost's own line for a uid their account no
+    longer has (``_stale_sudoers``). Returns the names removed. A file that starts with
+    such a uid and is not that line is left, and named."""
+    stale, other = _stale_sudoers(ctx)
+    for path in other:
+        log.warn(
+            f"{path}: starts with a uid that is not its account's, but is not the line "
+            "dev-boost writes, so it is left as it is — it gives whoever has that uid "
+            "what it says: check it and remove it by hand"
+        )
     for name in stale:
         remove_sudoers(ctx, name)
     return stale

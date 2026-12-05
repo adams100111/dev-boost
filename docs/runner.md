@@ -423,6 +423,10 @@ a second line, another user, host or run-as user, or anything else is never read
 "what the account already has": a line you commented out is not written back as a live
 rule. A run without the flag leaves such a file untouched. For an account without a
 sudo tier, the run still reports what sudo itself says the account may run.
+A drop-in that already holds exactly the line to write is not written again. One that
+grants the same commands in another form (by name, in another order) is written in the
+current form, and the run says so first: `sudo rule rewritten in its current form;
+same rights`. Nothing is ended for it.
 
 Whether the account "has been in the group" is kept in its row (`docker_group_added`),
 written when a run adds it to the `docker` group or finds it there. A row from before
@@ -439,7 +443,10 @@ that may have gone and ends the account's sessions and jobs.
 
 A sudoers file `devboost-<name>` that names a uid its account no longer has is removed
 before the account is applied (the uid may be given to another account). The dry run
-and the real run say so with a line of its own; nothing is ended for it.
+and the real run say so with a line of its own; nothing is ended for it. Only a file
+that is dev-boost's own line for that uid, and nothing else, is removed: one that
+starts with such a uid and holds anything more (a second rule, a comment) is left as it
+is, and the real run names it for you to check.
 
 A re-run can take a right away without a flag: an account whose stored mode is
 `containers = "none"` and that somebody added to the `docker` group by hand is taken

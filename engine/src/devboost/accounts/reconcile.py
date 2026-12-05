@@ -11,7 +11,6 @@ from devboost.accounts.config import (
     AccountsError,
     ManagedUser,
     dump_users_toml,
-    sudo_command_problem,
     users_path,
 )
 from devboost.core import log
@@ -25,34 +24,8 @@ def home_of(user: ManagedUser) -> str:
     return f"/home/{user.name}"
 
 
-#: A name sudoers reads as an alias, never as a user (sudoers(5), "NAME ::=
-#: [A-Z]([A-Z][0-9]_)*"): a line that starts with it grants the account nothing.
-_ALIAS = re.compile(r"[A-Z][A-Z0-9_]*")
-
-
-def own_grant(dropin: str, uid: int, name: str) -> tuple[str, ...] | None:
-    """The commands *dropin* grants the account, read only from dev-boost's own format:
-    ``()`` for no text at all, None for any other text (what it grants is not known).
-
-    The whole text has to be the one line ``sudoers_content`` writes, for this account:
-    ``#<uid> ALL=(ALL) NOPASSWD: <commands>``, or the same line with the account's name
-    (what 1.4.0 wrote), then at most one line break. The commands are ``ALL`` alone, or
-    commands that could be stored (``sudo_command_problem``) joined by ", " and without
-    a ``#``, which starts a comment in sudoers. A comment, a second line, another user,
-    host or run-as user, or anything else is not read as a grant.
-    """
-    if not dropin:
-        return ()
-    for who in (f"#{uid}", *(() if _ALIAS.fullmatch(name) else (name,))):
-        line = dropin.removeprefix(f"{who} ALL=(ALL) NOPASSWD: ")
-        if line == dropin:
-            continue
-        commands = tuple(line.removesuffix("\n").split(", "))
-        if commands == ("ALL",) or not any(
-            "#" in c or sudo_command_problem(c) for c in commands
-        ):
-            return commands
-    return None
+#: What a drop-in grants, read only from dev-boost's own format.
+own_grant = um.own_grant
 
 
 #: Said with every change that makes root lock the account and end what it runs: a
@@ -70,6 +43,8 @@ class DropinChange:
     the ones stored for it that the machine does not have and this apply does not put
     back. ``unread``: the drop-in is not in dev-boost's own format (``own_grant``), so
     what it grants, and what the account loses or gets with it, is not known.
+    ``text`` is what is written there: None when nothing is (no grant, a file that is
+    left, or one that already holds exactly this text).
     """
 
     grant: tuple[str, ...] | None
@@ -77,6 +52,7 @@ class DropinChange:
     gained: tuple[str, ...]
     withheld: tuple[str, ...]
     unread: bool = False
+    text: str | None = None
 
 
 def dropin_change(user: ManagedUser, dropin: str, *, uid: int, widen: bool) -> DropinChange:
@@ -94,10 +70,16 @@ def dropin_change(user: ManagedUser, dropin: str, *, uid: int, widen: bool) -> D
     """
     wanted = {"nopasswd": ("ALL",), "allowlist": user.sudo_commands}.get(user.privilege, ())
     own = own_grant(dropin, uid, user.name)
+    def text(grant: tuple[str, ...] | None) -> str | None:
+        # By uid: sudoers reads an upper-case name as an alias and ``ALL`` as every user.
+        new = um.sudoers_content(f"#{uid}", user.privilege, grant) if grant else None
+        return None if new == dropin else new
+
     if own is None:
         return DropinChange(
             grant=wanted if widen else None, gone=(), gained=wanted if widen else (),
             withheld=() if widen else wanted, unread=True,
+            text=text(wanted) if widen else None,
         )
     had = set(own)
     grant: tuple[str, ...] | None = wanted
@@ -112,6 +94,7 @@ def dropin_change(user: ManagedUser, dropin: str, *, uid: int, widen: bool) -> D
         gone=() if "ALL" in after else tuple(sorted(had - after)),
         gained=() if "ALL" in had else tuple(sorted(after - had)),
         withheld=tuple(c for c in wanted if c not in after and "ALL" not in after),
+        text=text(grant),
     )
 
 
@@ -170,6 +153,9 @@ def rights_preview(
         changes.append(f"sudo rules change: loses {without} {', '.join(change.gone)}; {ENDS}")
     if change.gained:
         changes.append(f"sudo rules change: gains {without} {', '.join(change.gained)}")
+    if change.text is not None and not (change.unread or change.gone or change.gained):
+        # The same commands in another form: by name (1.4.0), in another order.
+        changes.append("sudo rule rewritten in its current form; same rights")
     if "ALL" in change.withheld:
         state = "grants less" if dropin else "is gone"
         notes.append(
@@ -205,11 +191,9 @@ def _apply_privilege(
     replaced = change.unread and change.grant is not None
     if change.gone or replaced:
         hold()
-    if change.grant:
-        content = um.sudoers_content(f"#{uid}", user.privilege, change.grant)
-        assert content is not None  # a grant is only ever for nopasswd or allowlist
-        um.write_sudoers(ctx, user.name, content)
-    elif change.grant is not None:
+    if change.text is not None:
+        um.write_sudoers(ctx, user.name, change.text)
+    elif change.grant is not None and not change.grant:
         um.remove_sudoers(ctx, user.name)
     if change.gone:
         lost.append("sudo without a password for " + ", ".join(change.gone))

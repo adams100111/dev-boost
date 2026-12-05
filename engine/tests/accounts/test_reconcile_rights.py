@@ -739,6 +739,40 @@ def test_a_narrower_file_under_a_stored_nopasswd_is_left_as_it_is() -> None:
     assert not _has(ex, "sudo", "rm", "-f", "/etc/sudoers.d/devboost-dev")
 
 
+def test_a_drop_in_that_already_holds_the_line_is_not_written_again() -> None:
+    user = _user(privilege="allowlist", sudo_commands=("/usr/bin/a", "/usr/bin/b"))
+    for widen in (False, True):
+        ex = _ex(["dev"], **{DROPIN: _on_disk("/usr/bin/a", "/usr/bin/b")})
+        reconcile.apply_user(Ctx(os=FEDORA, ex=ex), user, widen=widen)
+        assert not _has(ex, "sudo", "tee", STAGE_FILE) and not _has(ex, "sudo", "visudo")
+        assert not _has(ex, "sudo", "mv") and not _killed(ex)
+        assert reconcile.rights_preview(
+            user, ["dev"], _on_disk("/usr/bin/a", "/usr/bin/b")[0].stdout,
+            uid=1005, admin="", widen=widen,
+        ) == ([], [])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "dev ALL=(ALL) NOPASSWD: /usr/bin/a, /usr/bin/b\n",  # by name: what 1.4.0 wrote
+        "#1005 ALL=(ALL) NOPASSWD: /usr/bin/a, /usr/bin/b",  # no line break at the end
+        "#1005 ALL=(ALL) NOPASSWD: /usr/bin/b, /usr/bin/a\n",  # in another order
+    ],
+)
+def test_a_line_in_another_form_is_written_in_the_current_one_and_that_is_said(
+    text: str,
+) -> None:
+    user = _user(privilege="allowlist", sudo_commands=("/usr/bin/a", "/usr/bin/b"))
+    ex = _ex(["dev"], **{DROPIN: [Result(0, stdout=text)]})
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), user, widen=False)
+    assert ex.stdin_of[("tee", STAGE_FILE)] == _on_disk("/usr/bin/a", "/usr/bin/b")[0].stdout
+    assert not _killed(ex)  # the same rights: nothing to end
+    assert reconcile.rights_preview(
+        user, ["dev"], text, uid=1005, admin="", widen=False
+    ) == (["sudo rule rewritten in its current form; same rights"], [])
+
+
 # --- the lock of a hold is opened again only as far as the hold closed it -----------------
 
 SHADOW = "getent shadow dev"
@@ -887,6 +921,7 @@ def test_a_drop_in_dev_boost_cannot_read_is_replaced_under_a_hold_when_it_conver
         ("dev ALL=(ALL) NOPASSWD: ALL\n", "dev", ("ALL",)),  # what 1.4.0 wrote
         ("", "dev", ()),
         ("ADMIN ALL=(ALL) NOPASSWD: ALL\n", "ADMIN", None),  # sudoers reads an alias
+        ("Defaults ALL=(ALL) NOPASSWD: ALL\n", "Defaults", None),  # sudoers' own keyword
         ("other ALL=(ALL) NOPASSWD: ALL\n", "dev", None),
         ("#1006 ALL=(ALL) NOPASSWD: ALL\n", "dev", None),
         ("#1005 ALL=(ALL) NOPASSWD: ALL, /usr/bin/a\n", "dev", None),
