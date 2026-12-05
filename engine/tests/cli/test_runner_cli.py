@@ -65,6 +65,7 @@ class Spies:
     ssh: str = "off"  # Tailscale SSH: "ready" (running and on), "on", "off", "unknown"
     #: how each command was run, index-aligned with ``ex.calls``: env, interactive, sudo
     runs: list[dict[str, Any]] = field(default_factory=list)
+    chdir: list[Any] = field(default_factory=list)  # where the process went, never for real
 
     def steps(self) -> list[str]:
         return [step for step in self.order if isinstance(step, str)]
@@ -102,7 +103,7 @@ def spies(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Spies:
             monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(tempfile, "tempdir", tempfile.tempdir)
     monkeypatch.delenv(rn.STAGED_VAR, raising=False)
-    monkeypatch.setattr(os, "chdir", lambda path: pytest.fail(f"chdir({path}) in a test"))
+    monkeypatch.setattr(os, "chdir", s.chdir.append)
     monkeypatch.setattr(os, "execve", lambda *a: pytest.fail(f"execve{a[:2]} in a test"))
     monkeypatch.setattr("devboost.cli.runner.DOCKER_CONF", str(tmp_path / "daemon.json"))
 
@@ -1015,8 +1016,7 @@ class _Execed(Exception):
 @dataclass
 class Handed:
     staged: list[Any] = field(default_factory=list)  # the executor each staging got
-    #: each step of the hand-over in order: ("flush", stream), ("chdir", path),
-    #: ("execve", path, argv, env)
+    #: each step of the hand-over in order: ("flush", stream), ("execve", path, argv, env)
     did: list[tuple[Any, ...]] = field(default_factory=list)
 
     def execs(self) -> list[tuple[Any, ...]]:
@@ -1041,7 +1041,6 @@ def _frozen(monkeypatch: pytest.MonkeyPatch, *, staged: bool) -> Handed:
     monkeypatch.setattr("devboost.accounts.isolated.runs_staged", lambda: staged)
     monkeypatch.setattr("devboost.accounts.isolated.stage_binary", stage_binary)
     monkeypatch.setattr(os, "execve", execve)
-    monkeypatch.setattr(os, "chdir", lambda path: handed.did.append(("chdir", path)))
     return handed
 
 
@@ -1068,8 +1067,8 @@ def test_a_frozen_binary_outside_the_stage_dir_becomes_the_staged_copy(
     result = cli.invoke(app, ["runner", "--ssh-key", KEY])
     assert isinstance(result.exception, _Execed)
     assert len(handed.staged) == 1
-    assert [step[0] for step in handed.did] == ["chdir", "execve"]
-    assert handed.did[0] == ("chdir", Path("/"))  # SAFE_CWD, not the caller's directory
+    # In SAFE_CWD, not the caller's directory, before the copy is staged or started.
+    assert spies.chdir == [Path("/")] and len(handed.did) == 1
     [(path, argv, env)] = handed.execs()
     assert path == str(STAGED)
     assert argv == [str(STAGED), "runner", "--ssh-key", KEY]  # this run's own arguments
@@ -1108,7 +1107,7 @@ def test_the_hand_over_flushes_what_was_printed_before_it(
     with pytest.raises(_Execed):
         provision()
     assert [step[:2] for step in handed.did[:3]] == [
-        ("flush", "stdout"), ("flush", "stderr"), ("chdir", Path("/"))
+        ("flush", "stdout"), ("flush", "stderr"), ("execve", str(STAGED))
     ]
 
 
@@ -1304,6 +1303,7 @@ def test_scheduler_paths_are_roots_own_and_never_inside_the_home(
         pwd, "getpwnam", lambda name: SimpleNamespace(pw_dir=f"{tmp_path}/home/{name}")
     )
     monkeypatch.setattr("devboost.cli.runner.DOCKER_ROOT", str(docker_root))
+    monkeypatch.setattr("devboost.cli.runner.DOCKER_CONF", str(tmp_path / "daemon.json"))
     checked: list[str] = []
 
     def chain_problem(path: str) -> str | None:
@@ -1566,9 +1566,10 @@ def test_an_odd_settings_file_is_ignored_and_said(
 
 def test_a_settings_file_that_is_not_roots_or_not_a_file_is_ignored(tmp_path: Path) -> None:
     conf = _conf(tmp_path, '{"data-root": "/home/runner/docker"}')
-    assert rn.docker_root(conf)[1].endswith(  # owned by whoever runs the tests, not root
+    assert rn.docker_root(conf, owner=os.getuid() + 1)[1].endswith(  # somebody else's
         f"(it does not belong to root); {rn.DOCKER_ROOT} was assumed"
     )
+    assert inspect.signature(rn.docker_root).parameters["owner"].default == 0
     link = tmp_path / "link.json"
     link.symlink_to(conf)
     assert "it cannot be read" in rn.docker_root(str(link), owner=os.getuid())[1]
@@ -1616,7 +1617,7 @@ def test_an_ignored_settings_file_shows_in_the_scheduler_row(
     conf = _conf(tmp_path, "{not json")
     result = cli.invoke(app, ["runner", "--ssh-key", KEY, "--dry-run"])
     assert _table(result.output)["io-scheduler"].startswith(
-        f"still needed: {conf} was not used (it does not belong to root); "
+        f"still needed: {conf} was not used ("  # not JSON; as a test user, not root's either
     )
 
 
@@ -1642,3 +1643,14 @@ def test_the_dry_run_says_what_would_change_for_an_existing_account(spies: Spies
     )
     assert spies.save == [] and spies.apply == []
     assert all(c[0] == "id" for c in spies.ex.calls)  # reads only
+
+
+def test_a_run_that_applies_stands_in_a_directory_only_root_can_write(spies: Spies) -> None:
+    """From source or from the staged copy too: no command root starts, and no child
+    of one, inherits the caller's directory."""
+    assert cli.invoke(app, ["runner", "--ssh-key", KEY]).exit_code == 0
+    assert spies.chdir == [Path("/")]
+    spies.chdir.clear()
+    for flag in ("--dry-run", "--no-apply"):  # nothing is started that could inherit it
+        assert cli.invoke(app, ["runner", "--ssh-key", KEY, flag]).exit_code == 0
+    assert spies.chdir == []

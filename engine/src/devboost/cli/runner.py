@@ -478,7 +478,8 @@ def _restage(ctx: Ctx, root: Path) -> None:
     (``bootstrap._hand_to_root``); the copy then replaces this process (``execve``), so
     it is the same pid on the same terminal: a signal, Ctrl-C included, reaches the
     process doing the work, and its exit status is the command's. It starts in
-    ``SAFE_CWD`` with the environment of a system-scoped command, which keeps this
+    ``SAFE_CWD`` (where ``provision`` put this process) with the environment of a
+    system-scoped command, which keeps this
     run's ``DEVBOOST_*`` settings and sudo's ``SUDO_UID``; *root* is absolute and is
     passed on when it is not the default.
     """
@@ -502,8 +503,7 @@ def _restage(ctx: Ctx, root: Path) -> None:
     sys.stdout.flush()
     sys.stderr.flush()
     try:
-        os.chdir(SAFE_CWD)
-        os.execve(staged, argv, env)
+        os.execve(staged, argv, env)  # in SAFE_CWD: ``provision`` went there first
     except OSError as exc:
         log.error(
             f"runner: could not start {staged} ({exc.strerror}). Only that copy was "
@@ -604,6 +604,11 @@ def provision(
                 "runner: --root is a relative path and the directory this was started "
                 "in cannot be read. Pass an absolute --root. Nothing was changed."
             )
+    if applying:
+        # Before anything is read: this process, the copy it may hand over to and
+        # every command either starts stand in a directory only root can write, never
+        # in the caller's (which may be an account's home, or gone).
+        os.chdir(SAFE_CWD)
 
     # 2) the refusals, before anything is saved. Only reads from here to the save.
     try:

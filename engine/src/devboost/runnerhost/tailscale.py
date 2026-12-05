@@ -253,7 +253,20 @@ def ensure(ctx: Ctx) -> Step:
         except KeyboardInterrupt:
             return Step("tailscale", "needed", "installed; the sign-in was interrupted", _UP)
         if not res.ok:
-            return Step("tailscale", "needed", "installed; the sign-in was not finished", _UP)
+            # The state tells a sign-in that is still waiting (for the owner, for an
+            # admin, for the connection) from a join that broke for another reason.
+            state = _state(ctx, cli)
+            if state == "NeedsLogin":
+                return Step("tailscale", "needed", "installed; the sign-in was not finished", _UP)
+            if state in ("NeedsMachineAuth", "Starting"):
+                return _not_running("installed;", state)
+            if state != "Running":
+                return Step(
+                    "tailscale", "needed",
+                    f"installed; `tailscale up --ssh` failed (exit {res.code}): "
+                    f"{_NOT_RUNNING[state][0]}",
+                    _UP, failed=True,
+                )
     else:
         return Step("tailscale", "needed", "installed; nobody is here to sign in", _UP)
     state = _state(ctx, cli)

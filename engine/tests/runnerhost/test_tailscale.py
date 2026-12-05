@@ -389,7 +389,46 @@ def test_a_sign_in_that_was_not_finished_is_needed(
     })
     step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex))
     assert (step.state, step.fix, step.failed) == ("needed", SIGN_IN, False)
-    assert ex.calls == [*INSTALL, UP]
+    assert ex.calls == [*INSTALL, UP, STATUS]  # the state says whose move it is
+
+
+@pytest.mark.parametrize(("state", "said"), [("NeedsMachineAuth", "admin console"),
+                                             ("Starting", "still starting")])
+def test_a_sign_in_that_waits_for_an_admin_or_the_connection_is_not_failed(
+    monkeypatch: pytest.MonkeyPatch, state: str, said: str
+) -> None:
+    monkeypatch.setattr(tailscale, "_terminal", lambda: True)
+    ex = Scripted(answers={
+        **MKTEMP, **_answers("tailscale", state), ("tailscale", "up"): Result(1),
+    })
+    step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex))
+    assert (step.state, step.failed) == ("needed", False) and said in step.detail
+
+
+@pytest.mark.parametrize(
+    "status", [Result(1), _status("NoState"), _status("Stopped"), Result(0, stdout="odd")]
+)
+def test_a_join_that_errors_for_another_reason_is_failed(
+    monkeypatch: pytest.MonkeyPatch, status: Result
+) -> None:
+    """Not a sign-in that waits for somebody: this run tried it and it did not take."""
+    monkeypatch.setattr(tailscale, "_terminal", lambda: True)
+    ex = Scripted(answers={
+        **MKTEMP, ("tailscale", "status", "--json"): status, ("tailscale", "up"): Result(1),
+    })
+    step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex))
+    assert (step.state, step.fix, step.failed) == ("needed", SIGN_IN, True)
+    assert "`tailscale up --ssh` failed (exit 1)" in step.detail
+
+
+def test_a_sign_in_that_failed_but_left_the_node_running_is_installed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tailscale, "_terminal", lambda: True)
+    ex = Scripted(answers={
+        **MKTEMP, **_answers("tailscale", "Running"), ("tailscale", "up"): Result(1),
+    })
+    assert tailscale.ensure(Ctx(os=UBUNTU, ex=ex)).state == "installed"
 
 
 def test_ctrl_c_during_the_sign_in_ends_the_step_not_the_run(
