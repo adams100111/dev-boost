@@ -125,3 +125,17 @@ sha256 = "275df56b1e9463d8c8888d208bcfae4ed2ab4cb5aa0177dbfc6044d4b8d3ae78"
 [runner-agents]
 claude-code = "2.1.332"
 codex = "0.174.0"
+
+# The Determinate Systems Nix installer `devboost runner` runs, as root, on a machine with
+# no Nix: the release binary for the machine's architecture, never the shell script.
+# The URL is built from the version:
+# https://github.com/DeterminateSystems/nix-installer/releases/download/v<version>/nix-installer-<arch>-linux
+# sha256 read 2026-12-05 for v3.24.5: the GitHub release API's asset digests, equal to
+# sha256sum of each asset downloaded from that URL and from
+# https://install.determinate.systems/nix/tag/v3.24.5/nix-installer-<arch>-linux.
+[nix-installer]
+version = "3.24.5"
+
+[nix-installer.sha256]
+x86_64 = "56c44b05e0e12ec9296448e07db44c8532efba1745cca4d163f54c011ac15ebb"
+aarch64 = "5e36d8cf36e240e450a38555f4de0df34ac210e30c0ca17b3bc7ba4f79834829"

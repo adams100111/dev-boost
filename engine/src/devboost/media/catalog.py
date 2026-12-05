@@ -27,7 +27,7 @@ from devboost.media.config import IsoSpec
 
 # Keys in catalog.toml that are not OS entries and must be stripped before OS validation.
 _NON_OS_SECTIONS: frozenset[str] = frozenset(
-    {"ventoy", "herdr", "worktrunk", "xcode", "voxtype", "runner-agents"}
+    {"ventoy", "herdr", "worktrunk", "xcode", "voxtype", "runner-agents", "nix-installer"}
 )
 
 
@@ -192,6 +192,31 @@ class _RunnerAgentsRow(BaseModel):
         return v
 
 
+@dataclass(frozen=True)
+class NixInstallerSpec:
+    """Pinned Determinate Systems Nix installer (the ``[nix-installer]`` block)."""
+
+    version: str
+    sha256: dict[str, str]  # arch (x86_64, aarch64) -> digest of nix-installer-<arch>-linux
+
+
+class _NixInstallerDigests(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    x86_64: str = Field(pattern=r"^[0-9a-f]{64}$")
+    aarch64: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class _NixInstallerRow(BaseModel):
+    """The ``[nix-installer]`` block: one exact release and the digest of its binary per
+    architecture. The version goes into a URL root runs, so no ``url`` key is accepted."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: str = Field(pattern=_RELEASE)
+    sha256: _NixInstallerDigests
+
+
 _CATALOG_ADAPTER = TypeAdapter(dict[str, _OsRow])
 
 
@@ -319,6 +344,16 @@ def agent_cli_pins() -> dict[str, str]:
     except ValueError as exc:
         raise MediaError(f"[runner-agents] pin invalid: {exc}") from exc
     return {"claude-code": row.claude_code, "codex": row.codex}
+
+
+@cache
+def nix_installer_pin() -> NixInstallerSpec:
+    """The pinned Determinate Systems Nix installer release (cached), from ``[nix-installer]``."""
+    try:
+        row = _NixInstallerRow.model_validate(_section("nix-installer"))
+    except ValueError as exc:
+        raise MediaError(f"[nix-installer] pin invalid: {exc}") from exc
+    return NixInstallerSpec(version=row.version, sha256=row.sha256.model_dump())
 
 
 def supported() -> list[Os]:
