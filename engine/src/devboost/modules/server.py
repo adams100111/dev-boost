@@ -33,6 +33,9 @@ from devboost.modules._launchd_jobs import job_scheduled, schedule_job
 from devboost.modules.macos import Homebrew
 from devboost.modules.secrets import age_key, bundle_path
 
+#: The undecryptable-bundle warning was given (one process is one run: once is enough).
+_undecryptable_said = False
+
 
 def secret(ctx: Ctx, field: str) -> str | None:
     """Read one field from the age secrets bundle, or None if unavailable.
@@ -43,13 +46,15 @@ def secret(ctx: Ctx, field: str) -> str | None:
     login keychain (M1), materialized 0600 only for the decrypt; off macOS it is exactly
     the configured key path, as before.
     """
+    global _undecryptable_said
     with age_key(ctx) as key:
         if key is None:
             return None
         try:
             data = age.decrypt(ctx, bundle_path(), key)
         except SecretsError:
-            if bundle_path().exists():
+            if bundle_path().exists() and not _undecryptable_said:
+                _undecryptable_said = True
                 # Fixed text: never the error's own, which may quote what `age` printed.
                 log.warn(
                     f"secrets: the bundle at {bundle_path()} could not be decrypted "
@@ -99,10 +104,15 @@ def _auth_key_file(key: str) -> Iterator[str]:
 TS_INSTALL_URL = "https://tailscale.com/install.sh"
 
 
-def up_with_key(ctx: Ctx, key: str) -> Result:
-    """Linux: join the tailnet with Tailscale SSH on, the auth key kept off argv."""
+def up_with_key(ctx: Ctx, key: str, *, timeout: str = "") -> Result:
+    """Linux: join the tailnet with Tailscale SSH on, the auth key kept off argv.
+
+    *timeout* (e.g. "2m") is `tailscale up --timeout` (up.go: "maximum amount of time to
+    wait for tailscaled to enter a Running state; default (0s) blocks forever"): a
+    tailnet that approves new machines by hand never reaches Running on its own."""
+    limit = [f"--timeout={timeout}"] if timeout else []
     with _auth_key_file(key) as auth_arg:
-        return ctx.ex.run(["tailscale", "up", "--ssh", auth_arg], sudo=True)
+        return ctx.ex.run(["tailscale", "up", "--ssh", auth_arg, *limit], sudo=True)
 
 
 def _ts_app_running(ctx: Ctx) -> bool:

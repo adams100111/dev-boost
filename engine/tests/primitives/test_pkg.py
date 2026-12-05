@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from devboost.core.errors import InstallError, UnsupportedOS
@@ -7,7 +9,7 @@ from devboost.core.osinfo import OsInfo, OsMap
 from devboost.exec.executor import FakeExecutor, Result
 from devboost.exec.primitives import pkg
 from devboost.model import AptRepo, Ctx, DnfRepo
-from tests.scripted import Scripted
+from tests.scripted import APT_SIM, Scripted, apt_sim
 
 FEDORA = OsInfo("fedora", "fedora", "x86_64")
 UBUNTU = OsInfo("ubuntu", "debian", "x86_64")
@@ -410,8 +412,9 @@ def test_apt_candidates_reports_a_failed_query() -> None:
 
 _KEPT_INSTALL = [
     "sudo", "env", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_SUSPEND=1",
-    "NEEDRESTART_MODE=l", "apt-get", "install", "-y",
+    "NEEDRESTART_MODE=l", "apt-get", "install", "-y", "--no-remove",
 ]
+_SIMULATE = ["sudo", *APT_SIM]
 
 
 def test_apt_install_without_the_switch_is_what_it_always_was() -> None:
@@ -428,30 +431,212 @@ def test_apt_install_without_the_switch_is_what_it_always_was() -> None:
 def test_apt_install_keeping_services_writes_no_drop_in_and_suspends_the_hook(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The variables are arguments of `env`: sudo's env_reset drops a process variable."""
+    """The variables are arguments of `env`: sudo's env_reset drops a process variable.
+    The simulation comes first; the install itself may remove nothing."""
     monkeypatch.setenv(pkg.KEEP_SERVICES_VAR, "1")
-    ex = Scripted()
+    ex = Scripted(answers={APT_SIM: apt_sim(new=["git", "curl", "liberror-perl"])})
     pkg.install(Ctx(os=UBUNTU, ex=ex), "git", "curl")
-    assert ex.calls == [[*_KEPT_INSTALL, "git", "curl"]]
+    assert ex.calls == [[*_SIMULATE, "git", "curl"], [*_KEPT_INSTALL, "git", "curl"]]
+
+
+@pytest.mark.parametrize(
+    ("sim", "reason"),
+    [
+        (apt_sim(new=["docker-ce"], upgraded=["libseccomp2", "iptables"]),
+         "would upgrade: libseccomp2, iptables"),
+        (apt_sim(new=["containerd.io"], removed=["runc"]), "would remove: runc"),
+        (apt_sim(new=["a"], upgraded=["b"], removed=["c:i386"]),
+         "would upgrade: b and would remove: c:i386"),
+    ],
+)
+def test_a_keep_mode_apt_install_that_would_touch_an_installed_package_is_not_run(
+    monkeypatch: pytest.MonkeyPatch, sim: Result, reason: str
+) -> None:
+    monkeypatch.setenv(pkg.KEEP_SERVICES_VAR, "1")
+    ex = Scripted(answers={APT_SIM: sim})
+    with pytest.raises(pkg.WouldChangeInstalled) as err:
+        pkg.install(Ctx(os=UBUNTU, ex=ex), "docker-ce")
+    assert err.value.reason == reason
+    assert "nothing was installed" in str(err.value)
+    assert ex.calls == [[*_SIMULATE, "docker-ce"]]
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        "",  # a fake, or an apt that prints nothing
+        "Inst git (1:2.43 Ubuntu:24.04/noble [arm64])\n",  # no totals to check against
+        "0 upgraded, 2 newly installed, 0 to remove and 0 not upgraded.\n"
+        "Inst git (1:2.43 Ubuntu:24.04/noble [arm64])\n",  # the lines do not add up
+        "0 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.\n"
+        "Inst git 1:2.43\n",  # not the form apt's source prints
+        "0 aktualisiert, 1 neu installiert, 0 zu entfernen und 0 nicht aktualisiert.\n"
+        "Inst git (1:2.43 Ubuntu:24.04/noble [arm64])\n",  # not the C locale
+    ],
+)
+def test_a_simulation_that_cannot_be_read_installs_nothing(
+    monkeypatch: pytest.MonkeyPatch, stdout: str
+) -> None:
+    monkeypatch.setenv(pkg.KEEP_SERVICES_VAR, "1")
+    ex = Scripted(answers={APT_SIM: Result(0, stdout=stdout)})
+    with pytest.raises(pkg.WouldChangeInstalled, match="cannot read"):
+        pkg.install(Ctx(os=UBUNTU, ex=ex), "git")
+    assert ex.calls == [[*_SIMULATE, "git"]]
+
+
+def test_the_simulation_parser_reads_what_apts_source_prints() -> None:
+    out = (
+        "2 upgraded, 1 newly installed, 1 reinstalled, 1 downgraded, 2 to remove and 0 not"
+        " upgraded.\n"
+        "Remv runc [1.1.12-0ubuntu3]\n"
+        "Purg old-thing:i386 [2.0]\n"
+        "Inst libc6 [2.39-0ubuntu8] (2.39-0ubuntu8.4 Ubuntu:24.04/noble-updates [arm64])"
+        " [libc-bin:arm64 ]\n"  # brackets after the parenthesis: broken packages
+        "Inst iptables [1.8.10-3] (1.8.10-3ubuntu2 Ubuntu:24.04/noble [arm64]) []\n"
+        "Inst tzdata [2024a] (2024a Ubuntu:24.04/noble [all])\n"
+        "Inst newer [3.0] (2.0 Ubuntu:24.04/noble [arm64])\n"
+        "Inst docker-ce (5:27.0.3-1~ubuntu.24.04~noble Docker CE:noble [arm64])\n"
+        "Conf docker-ce (5:27.0.3-1~ubuntu.24.04~noble Docker CE:noble [arm64])\n"
+    )
+    assert pkg.apt_simulated(out) == (
+        ["libc6", "iptables", "tzdata", "newer"], ["runc", "old-thing:i386"], 1,
+    )
+    newer_apt = (
+        "Summary:\n  Upgrading: 0, Installing: 1, Removing: 0, Not Upgrading: 4\n"
+        "Inst git (1:2.47 Debian:13/trixie [arm64])\n"
+    )
+    assert pkg.apt_simulated(newer_apt) == ([], [], 1)
+
+
+# apt's own expectations of `aptget install … -s`, verbatim from its test suite
+# (test/integration/test-bug-612099-multiarch-conflicts and test-multiarch-foreign).
+_APT_UPGRADES = """Reading package lists...
+Building dependency tree...
+Reading state information...
+Selected version '1.0' (stable [i386]) for 'foobar'
+The following NEW packages will be installed:
+  foobar
+The following packages will be upgraded:
+  libc6
+1 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.
+Inst libc6 [1.0] (2.0 testing [all])
+Inst foobar (1.0 stable [i386])
+Conf libc6 (2.0 testing [all])
+Conf foobar (1.0 stable [i386])
+"""
+_APT_REMOVES = """Reading package lists...
+Building dependency tree...
+Reading state information...
+The following additional packages will be installed:
+  libc6:amd64
+The following packages will be REMOVED:
+  libc6
+The following NEW packages will be installed:
+  foobar:amd64 libc6:amd64
+0 upgraded, 2 newly installed, 1 to remove and 0 not upgraded.
+Remv libc6 [1.0]
+Inst libc6:amd64 (1.0 stable [amd64])
+Inst foobar:amd64 (1.0 stable [amd64])
+Conf libc6:amd64 (1.0 stable [amd64])
+Conf foobar:amd64 (1.0 stable [amd64])
+"""
+_APT_ADDS = """Reading package lists...
+Building dependency tree...
+Reading state information...
+The following NEW packages will be installed:
+  foobar
+0 upgraded, 1 newly installed, 0 to remove and 0 not upgraded.
+Inst foobar (1.0 stable [i386])
+Conf foobar (1.0 stable [i386])
+"""
+
+
+def test_the_simulation_parser_reads_apts_own_expected_output() -> None:
+    assert pkg.apt_simulated(_APT_UPGRADES) == (["libc6"], [], 1)
+    assert pkg.apt_simulated(_APT_REMOVES) == ([], ["libc6"], 2)
+    assert pkg.apt_simulated(_APT_ADDS) == ([], [], 1)
+
+
+def test_a_keep_mode_apt_install_with_nothing_to_install_runs_no_install(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(pkg.KEEP_SERVICES_VAR, "1")
+    ex = Scripted(answers={APT_SIM: apt_sim()})
+    pkg.install(Ctx(os=UBUNTU, ex=ex), "git")
+    assert ex.calls == [[*_SIMULATE, "git"]]
+
+
+def test_a_failed_simulation_is_the_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(pkg.KEEP_SERVICES_VAR, "1")
+    ex = Scripted(answers={APT_SIM: Result(100)})  # e.g. "Unable to locate package"
+    with pytest.raises(InstallError) as err:
+        pkg.install(Ctx(os=UBUNTU, ex=ex), "nope")
+    assert (err.value.command, err.value.code) == ("apt-get install -s nope", 100)
+    assert ex.calls == [[*_SIMULATE, "nope"]]
 
 
 def test_a_failed_apt_install_keeping_services_names_the_apt_command(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv(pkg.KEEP_SERVICES_VAR, "1")
-    ex = FakeExecutor(scripts={"env": Result(100)})
+    ex = Scripted(answers={
+        APT_SIM: apt_sim(new=["git"]), ("env", "DEBIAN_FRONTEND=noninteractive"): Result(100),
+    })
     with pytest.raises(InstallError) as err:
         pkg.install(Ctx(os=UBUNTU, ex=ex), "git")
     assert (err.value.command, err.value.code) == ("apt-get install -y git", 100)
+
+
+def test_a_refused_keep_mode_install_takes_back_the_source_it_added(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(pkg.KEEP_SERVICES_VAR, "1")
+    repo = AptRepo(
+        list_line="deb https://example.com/apt stable main", key_url="https://example.com/key"
+    )
+    ex = Scripted(answers={APT_SIM: apt_sim(new=["x"], removed=["runc"])})
+    with pytest.raises(pkg.WouldChangeInstalled):
+        pkg.install(Ctx(os=UBUNTU, ex=ex), "x", source=OsMap(debian=repo))
+    assert ex.calls[-1] == [
+        "sudo", "rm", "-f", "/etc/apt/keyrings/example-com.gpg",
+        "/etc/apt/sources.list.d/example-com.list",
+    ]
+
+
+def test_needrestart_auto_restart_left_reads_the_drop_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conf = tmp_path / "99-devboost.conf"
+    monkeypatch.setattr(pkg, "_NEEDRESTART_CONF", str(conf))
+    assert pkg.needrestart_auto_restart_left() is False
+    conf.write_text("$nrconf{restart} = 'a';\n", encoding="utf-8")
+    assert pkg.needrestart_auto_restart_left() is True
+
+
+def test_keep_mode_pacman_asks_for_absent_targets_only_and_not_through_the_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`--needed` would still upgrade an installed target that is out of date; the
+    omarchy helper is found on PATH and calls sudo itself."""
+    monkeypatch.setenv(pkg.KEEP_SERVICES_VAR, "1")
+    ex = Scripted(
+        present={"omarchy-pkg-add"},
+        answers={("pacman", "-Q"): Result(1), ("pacman", "-Q", "docker-buildx"): Result(0)},
+    )
+    pkg.install(Ctx(os=OMARCHY, ex=ex), "docker", "docker-buildx")
+    assert ex.calls == [
+        ["pacman", "-Q", "docker"], ["pacman", "-Q", "docker-buildx"],
+        ["sudo", "pacman", "-S", "--needed", "--noconfirm", "docker"],
+    ]
 
 
 def test_keeping_services_holds_for_the_block_only(monkeypatch: pytest.MonkeyPatch) -> None:
     assert pkg.keep_services() is False
     with pkg.keeping_services():
         assert pkg.keep_services() is True
-        ex = Scripted()
+        ex = Scripted(answers={APT_SIM: apt_sim(new=["git"])})
         pkg.install(Ctx(os=UBUNTU, ex=ex), "git")
-        assert ex.calls == [[*_KEPT_INSTALL, "git"]]
+        assert ex.calls == [[*_SIMULATE, "git"], [*_KEPT_INSTALL, "git"]]
     assert pkg.keep_services() is False
     monkeypatch.setenv(pkg.KEEP_SERVICES_VAR, "1")  # set by the caller: left as it was
     with pkg.keeping_services():

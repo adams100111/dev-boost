@@ -63,6 +63,17 @@ def test_tailscale_up_with_ssh_when_key_present(monkeypatch: pytest.MonkeyPatch)
     assert not Path(up[4].removeprefix("--auth-key=file:")).parent.exists()
 
 
+def test_up_with_key_takes_a_timeout_only_when_asked() -> None:
+    """`devboost install` passes none (argv as it always was); the runner passes one, so
+    a tailnet that approves machines by hand cannot make `tailscale up` wait for ever."""
+    ctx = _ubuntu()
+    server.up_with_key(ctx, "tskey-abc")
+    server.up_with_key(ctx, "tskey-abc", timeout="2m")
+    plain, timed = ctx.ex.calls  # type: ignore[attr-defined]
+    assert len(plain) == 5 and plain[4].startswith("--auth-key=file:")
+    assert timed[:4] == plain[:4] and timed[5:] == ["--timeout=2m"]
+
+
 def test_tailscale_sudo_needed_off_macos_is_the_default() -> None:
     assert Tailscale().sudo_needed(_ubuntu()) is True
     assert Tailscale().sudo_needed(_ubuntu(present={"tailscale"})) is False

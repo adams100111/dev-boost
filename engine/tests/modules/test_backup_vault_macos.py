@@ -304,9 +304,11 @@ def test_a_bundle_that_cannot_be_decrypted_is_said_once_without_the_key(
         yield key
 
     monkeypatch.setattr(server, "age_key", the_key)
+    monkeypatch.setattr(server, "_undecryptable_said", False)  # a new process
     ex = RuleExecutor(rules=[(("age", "-d"), Result(1, "", "no identity matched"))])
     assert server.secret(Ctx(os=MAC, ex=ex), "B2_ACCOUNT_ID") is None
-    [shown] = warned
+    assert server.secret(Ctx(os=MAC, ex=ex), "B2_ACCOUNT_KEY") is None  # another field
+    [shown] = warned  # once per process, not once per field
     assert "could not be decrypted" in shown and str(bundle) in shown
     assert "AGE-SECRET-KEY" not in shown and str(key) not in shown
 

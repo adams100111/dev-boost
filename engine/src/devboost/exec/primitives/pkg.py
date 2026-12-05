@@ -109,7 +109,116 @@ def keeping_services() -> Iterator[None]:
             os.environ[KEEP_SERVICES_VAR] = before
 
 
+def needrestart_auto_restart_left() -> bool:
+    """An earlier `devboost install` left its needrestart drop-in on this machine: apt
+    restarts services automatically after every install. Reads only."""
+    return Path(_NEEDRESTART_CONF).exists()
+
+
+class WouldChangeInstalled(InstallError):
+    """A keep-mode install was not run, because it would upgrade or remove packages the
+    machine already has, or because that could not be told. ``reason`` says which."""
+
+    def __init__(self, manager: str, command: str, reason: str) -> None:
+        super().__init__(manager, command, 1)
+        self.reason = reason
+        self.args = (f"{manager}: `{command}` {reason}; nothing was installed",)
+
+
+# What `apt-get -s` prints for each dpkg operation, from apt's source
+# (apt-pkg/algorithms.cc, pkgSimulate): an unpack is
+#     cout << "Inst "; Describe(Pkg,cout,true,true);
+# a removal is
+#     cout << "Purg " / "Remv "; Describe(Pkg,cout,true,false);
+# and Describe prints
+#     out << Pkg.FullName(true);
+#     if (Current) { Ver = Pkg.CurrentVer(); if (!Ver.end()) out << " [" << Ver.VerStr() << ']'; }
+#     if (Candidate) { ...; out << " (" << Ver.VerStr() << ' ' << Ver.RelStr() << ')'; }
+# So a bracket between the name and the parenthesis is the installed version: that package
+# exists and would be replaced. Brackets after the parenthesis are something else (broken
+# packages, apt-get(8): "Square brackets indicate broken packages").
+_SIM_INST = re.compile(r"Inst (\S+)( \[[^\]]*\])? \(")
+_SIM_REMV = re.compile(r"(?:Remv|Purg) (\S+)(?: |$)")
+# The totals of the same run (apt-private/private-output.cc, Stats):
+#     "%lu upgraded, %lu newly installed, " ["%lu reinstalled, "] ["%lu downgraded, "]
+#     "%lu to remove and %lu not upgraded.\n"
+# and with APT::Output-Version >= 30:
+#     "Upgrading: %lu, Installing: %lu, " ["Reinstalling: %lu, "] ["Downgrading: %lu, "]
+#     "Removing: %lu, Not Upgrading: %lu\n"
+# The lines above are only believed when they add up to these.
+_SIM_TOTALS = (
+    re.compile(
+        r"(\d+) upgraded, (\d+) newly installed, (?:(\d+) reinstalled, )?"
+        r"(?:(\d+) downgraded, )?(\d+) to remove and \d+ not upgraded\."
+    ),
+    re.compile(
+        r"\s*Upgrading: (\d+), Installing: (\d+), (?:Reinstalling: (\d+), )?"
+        r"(?:Downgrading: (\d+), )?Removing: (\d+), Not Upgrading: \d+"
+    ),
+)
+
+
+def apt_simulated(stdout: str) -> tuple[list[str], list[str], int] | None:
+    """What an `apt-get install -s` run (C locale) says it would do: the installed
+    packages it would replace (upgrade, downgrade, reinstall), those it would remove, and
+    how many new ones it would install. None when the output is not in the form above."""
+    replaced: list[str] = []
+    removed: list[str] = []
+    new = 0
+    totals: tuple[int, int, int] | None = None
+    for line in stdout.splitlines():
+        if line.startswith("Inst "):
+            inst = _SIM_INST.match(line)
+            if inst is None:
+                return None
+            if inst.group(2):
+                replaced.append(inst.group(1))
+            else:
+                new += 1
+        elif line.startswith(("Remv ", "Purg ")):
+            remv = _SIM_REMV.match(line)
+            if remv is None:
+                return None
+            removed.append(remv.group(1))
+        else:
+            for form in _SIM_TOTALS:
+                found = form.fullmatch(line)
+                if found:
+                    up, fresh, re_, down, gone = (int(n or 0) for n in found.groups())
+                    totals = (up + re_ + down, gone, fresh)
+    if totals != (len(replaced), len(removed), new):
+        return None
+    return replaced, removed, new
+
+
 class Apt:
+    def _touches_nothing(self, ctx: Ctx, pkgs: tuple[str, ...]) -> bool:
+        """Ask apt what installing *pkgs* would do, without doing it. True when it would
+        only add packages; False when there is nothing to install; anything that would
+        upgrade or remove an installed package (or cannot be told) raises.
+
+        apt-get(8): "-s ... perform a simulation of events that would occur based on the
+        current system state but do not actually change the system"."""
+        cmd = f"apt-get install -s {' '.join(pkgs)}"
+        sim = ctx.ex.run(["env", "LC_ALL=C", "apt-get", "install", "-s", *pkgs], sudo=True)
+        if not sim.ok:
+            raise InstallError("apt", cmd, sim.code)
+        told = apt_simulated(sim.stdout)
+        if told is None:
+            raise WouldChangeInstalled(
+                "apt", cmd,
+                "could not be checked for upgrades or removals of installed packages: "
+                "apt's simulation printed something this command cannot read",
+            )
+        replaced, removed, new = told
+        if replaced or removed:
+            parts = [
+                f"would {verb}: {', '.join(names)}"
+                for verb, names in (("upgrade", replaced), ("remove", removed)) if names
+            ]
+            raise WouldChangeInstalled("apt", cmd, " and ".join(parts))
+        return new > 0
+
     def _quiet_needrestart(self, ctx: Ctx) -> None:
         ctx.ex.run(["mkdir", "-p", "/etc/needrestart/conf.d"], sudo=True)
         ctx.ex.run(["tee", _NEEDRESTART_CONF], sudo=True, stdin=_NEEDRESTART_BODY)
@@ -117,13 +226,17 @@ class Apt:
     def install(self, ctx: Ctx, *pkgs: str) -> None:
         if pkgs:
             if keep_services():
+                if not self._touches_nothing(ctx, pkgs):
+                    return  # all there already: not even marked as manually installed
                 # No drop-in (it would auto-restart services on every later apt run too),
                 # and the hook is told not to run. The variables are arguments of `env`:
                 # sudo's env_reset drops them from the environment of the process.
+                # apt-get(8), --no-remove: "If any packages are to be removed apt-get
+                # immediately aborts without prompting."
                 settings = {"DEBIAN_FRONTEND": "noninteractive", **KEEP_SERVICES_ENV}
                 result = ctx.ex.run(
                     ["env", *(f"{k}={v}" for k, v in settings.items()),
-                     "apt-get", "install", "-y", *pkgs],
+                     "apt-get", "install", "-y", "--no-remove", *pkgs],
                     sudo=True,
                 )
             else:
@@ -139,17 +252,21 @@ class Apt:
     def installed(self, ctx: Ctx, pkg: str) -> bool:
         return ctx.ex.run(["dpkg", "-s", pkg]).ok
 
+    def repo_files_absent(self, repo: AptRepo) -> list[str]:
+        """What ``add_repo`` would create (and so may be removed again): not a file that
+        is there."""
+        slug = _apt_slug(repo.list_line)
+        files = ((f"/etc/apt/keyrings/{slug}.gpg", bool(repo.key_url)),
+                 (f"/etc/apt/sources.list.d/{slug}.list", True))
+        return [path for path, written in files if written and not Path(path).exists()]
+
     def add_repo(self, ctx: Ctx, repo: Repo) -> None:
         if not isinstance(repo, AptRepo):
             raise TypeError(f"Apt.add_repo expects AptRepo, got {type(repo).__name__}")
         slug = _apt_slug(repo.list_line)
         key_path = f"/etc/apt/keyrings/{slug}.gpg"
         list_path = f"/etc/apt/sources.list.d/{slug}.list"
-        # What this call creates (and so may remove again): not a file that was there.
-        created = [
-            path for path, written in ((key_path, bool(repo.key_url)), (list_path, True))
-            if written and not Path(path).exists()
-        ]
+        created = self.repo_files_absent(repo)
         # Fetch the signing key and normalize it to a BINARY keyring. Vendors serve
         # either ASCII-armored keys (ddev, Microsoft, Docker) or binary keyrings;
         # `gpg --dearmor` accepts both and always emits binary, matching the `.gpg`
@@ -203,9 +320,16 @@ class Pacman:
     """
 
     def install(self, ctx: Ctx, *pkgs: str) -> None:
+        if keep_services():
+            # pacman(8), --needed: "Do not reinstall the targets that are already
+            # up-to-date": a target that is installed but out of date would be upgraded,
+            # so only what is absent is asked for.
+            pkgs = tuple(p for p in pkgs if not self.installed(ctx, p))
         if not pkgs:
             return
-        if ctx.ex.which(_OMARCHY_ADD):
+        # The helper calls `sudo` itself, which a root login may not have, and is found
+        # on PATH: a keep-mode (root, runner) install asks pacman directly.
+        if not keep_services() and ctx.ex.which(_OMARCHY_ADD):
             # Manages its own elevation (root-aware); wrapping it in sudo would nest.
             result = ctx.ex.run([_OMARCHY_ADD, *pkgs])
             cmd = f"{_OMARCHY_ADD} {' '.join(pkgs)}"
@@ -461,12 +585,23 @@ def install(
     refresh: bool = False,
 ) -> None:
     mgr = manager_for(ctx.os)
+    created: list[str] = []
     if source is not None:
         repo = source.get(ctx.os)
         if repo is None:
             raise UnsupportedOS(f"no install source for {ctx.os.distro!r}")
+        if keep_services() and isinstance(mgr, Apt) and isinstance(repo, AptRepo):
+            created = mgr.repo_files_absent(repo)
         mgr.add_repo(ctx, repo)
     names = _resolve_names(ctx, pkgs)
+    if created:
+        # Keep mode: an install that is refused or fails leaves no source behind.
+        try:
+            mgr.install(ctx, *names)
+        except InstallError:
+            ctx.ex.run(["rm", "-f", *created], sudo=True)
+            raise
+        return
     if refresh and isinstance(mgr, Dnf) and names:
         result = ctx.ex.run(["dnf", "install", "--refresh", "-y", *names], sudo=True)
         if not result.ok:

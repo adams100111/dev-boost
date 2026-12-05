@@ -128,3 +128,15 @@ def test_conftest_pins_only_argumentless_detect(tmp_path: Path) -> None:
     assert osinfo.detect().distro == "fedora"
     assert osinfo.detect(os_release_path=str(rel)).distro == "arch"
     assert osinfo.detect(system="Darwin", mac_version="27.0").family == "macos"
+
+
+def test_detect_reads_the_debian_release_a_derivative_is_built_on(tmp_path: Path) -> None:
+    rel = tmp_path / "os-release"
+    rel.write_text(
+        'ID=linuxmint\nID_LIKE=debian\nVERSION_CODENAME=faye\nDEBIAN_CODENAME=bookworm\n',
+        encoding="utf-8",
+    )
+    info = detect(os_release_path=str(rel), machine="x86_64", env={}, system="Linux")
+    assert (info.family, info.codename, info.debian_codename) == ("debian", "faye", "bookworm")
+    rel.write_text("ID=debian\nVERSION_CODENAME=bookworm\n", encoding="utf-8")
+    assert detect(os_release_path=str(rel), system="Linux").debian_codename == ""

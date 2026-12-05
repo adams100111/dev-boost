@@ -30,6 +30,7 @@ from devboost.core.settings import settings
 from devboost.exec.executor import FakeExecutor, Result
 from devboost.model import Ctx
 from devboost.runnerhost import Step, gitkey
+from tests.scripted import APT_SIM, apt_sim
 
 pytestmark = pytest.mark.filterwarnings("ignore:.*multi-threaded.*fork:DeprecationWarning")
 
@@ -696,6 +697,10 @@ class _Installing(FakeExecutor):
 
     def run(self, argv, **kw):  # type: ignore[no-untyped-def]
         res = super().run(argv, **kw)
+        if tuple(argv[:5]) == APT_SIM:  # apt is asked first what the install would do
+            return apt_sim(new=["openssh-client"])
+        if list(argv[:2]) == ["pacman", "-Q"]:  # pacman is asked only for what is absent
+            return Result(1)
         if "install" in argv or "-S" in argv:
             self._on_install()
         return res
@@ -703,7 +708,8 @@ class _Installing(FakeExecutor):
 
 @pytest.mark.parametrize(("os_info", "command"), [
     (FEDORA, ["dnf", "install", "-y", "openssh"]),  # the package that ships ssh-keygen
-    (DEBIAN, ["apt-get", "install", "-y", "openssh-client"]),
+    (DEBIAN, ["env", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_SUSPEND=1",
+              "NEEDRESTART_MODE=l", "apt-get", "install", "-y", "--no-remove", "openssh-client"]),
     (ARCH, ["pacman", "-S", "--needed", "--noconfirm", "openssh"]),
 ])
 def test_installs_the_openssh_client_when_keygen_is_missing(
@@ -717,6 +723,23 @@ def test_installs_the_openssh_client_when_keygen_is_missing(
 
     assert command in ex.calls  # root's own command: no `sudo` in front
     assert (step.state, key) == ("installed", GOOD)
+
+
+def test_the_openssh_install_on_debian_never_restarts_or_touches_what_is_there(
+    home: Path, tmp_path: Path
+) -> None:
+    """A runner may host live services: no needrestart drop-in that restarts them
+    automatically, the hook suspended, and apt asked first what it would do."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    ex = _Installing(lambda: _stub_keygen(bindir))
+
+    _ensure(bindir, ex=ex, os_info=DEBIAN)
+
+    assert not any("needrestart" in arg for call in ex.calls for arg in call)
+    [install] = [c for c in ex.calls if "install" in c and "-s" not in c]
+    assert "NEEDRESTART_SUSPEND=1" in install
+    assert ex.calls.index([*APT_SIM, "openssh-client"]) < ex.calls.index(install)
 
 
 def test_keygen_present_installs_no_package(home: Path, tmp_path: Path) -> None:
