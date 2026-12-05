@@ -52,9 +52,16 @@ class Scripted(FakeExecutor):
 class Sequenced(FakeExecutor):
     """``seq`` maps an argv prefix to its answers in call order; the last one repeats.
     For code that asks the same question before and after it acts (``id -nG``, ``pgrep``).
-    The longest matching prefix wins, then ``scripts`` (by argv[0]), then Result(0)."""
+    The longest matching prefix wins, then ``scripts`` (by argv[0]), then Result(0).
+
+    Two things are as on a machine unless a test scripts them: a `cat` of a file a `tee`
+    wrote answers what was written (a scripted answer is what the file held before), and
+    `getent shadow <name>` answers an account that is not locked. ``stdin_of`` keeps what
+    each command was given on standard input, by argv."""
 
     seq: dict[tuple[str, ...], list[Result]] = field(default_factory=dict)
+    stdin_of: dict[tuple[str, ...], str | None] = field(default_factory=dict)
+    _written: dict[str, str] = field(default_factory=dict)
 
     def run(
         self,
@@ -67,14 +74,23 @@ class Sequenced(FakeExecutor):
         interactive: bool = False,
         timeout: float | None = None,
     ) -> Result:
-        default = super().run(
+        res = self._answer(tuple(argv), super().run(
             argv, sudo=sudo, stdin=stdin, env=env, cwd=cwd, interactive=interactive
-        )
-        key = tuple(argv)
+        ))
+        self.stdin_of[tuple(argv)] = stdin
+        if argv[0] == "tee" and res.ok:
+            self._written[argv[1]] = stdin or ""
+        return res
+
+    def _answer(self, key: tuple[str, ...], default: Result) -> Result:
+        if key[0] == "cat" and key[1] in self._written:
+            return Result(0, stdout=self._written[key[1]])
         for n in range(len(key), 0, -1):
             answers = self.seq.get(key[:n])
             if answers:
                 return answers.pop(0) if len(answers) > 1 else answers[0]
+        if key[:2] == ("getent", "shadow") and default.ok and not default.stdout:
+            return Result(0, stdout=f"{key[2]}:$6$salt$hash:19900:0:99999:7:::\n")
         return default
 
 

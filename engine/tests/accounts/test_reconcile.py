@@ -57,11 +57,11 @@ def test_apply_user_nopasswd_writes_sudoers() -> None:
 
 
 def test_apply_user_disabled_locks_instead_of_creating() -> None:
-    ctx = _ctx(scripts={
+    ex = Sequenced(scripts={
         "getent": Result(0), "id": Result(0, stdout="1005\n"), "pgrep": Result(1), "ps": PS_QUIET,
     })
-    reconcile.apply_user(ctx, _user(enabled=False))
-    calls = ctx.ex.calls  # type: ignore[attr-defined]
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(enabled=False))
+    calls = ex.calls
     assert ["sudo", "usermod", "-L", "--expiredate", "1", "dev"] in calls
 
 

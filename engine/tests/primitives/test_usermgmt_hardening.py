@@ -498,3 +498,39 @@ def test_a_drop_in_whose_uid_is_no_longer_the_names_is_removed() -> None:
     assert um.prune_stale_sudoers(_ctx(ex)) == ["old", "gone"]
     removed = [c[-1] for c in ex.calls if c[:3] == ["sudo", "rm", "-f"]]
     assert removed == ["/etc/sudoers.d/devboost-old", "/etc/sudoers.d/devboost-gone"]
+
+
+def test_the_stale_drop_ins_are_found_without_removing_any() -> None:
+    """What a dry run announces is what the real run prunes: one decision."""
+    ex = Sequenced(
+        scripts={"find": Result(0, stdout="/etc/sudoers.d/devboost-old\n")},
+        seq={
+            ("cat", "/etc/sudoers.d/devboost-old"): [_rule("#1005")],
+            ("id", "-u", "old"): [Result(0, stdout="2000\n")],
+        },
+    )
+    assert um.stale_sudoers(_ctx(ex)) == ["old"]
+    assert not [c for c in ex.calls if c[:2] == ["sudo", "rm"]]
+
+
+DROPIN = "/etc/sudoers.d/devboost-dev"
+
+
+def test_a_drop_in_that_is_not_there_reads_as_empty() -> None:
+    ex = Sequenced(seq={("cat", DROPIN): [Result(1)], ("test", "-e", DROPIN): [Result(1)]})
+    assert um.read_sudoers(_ctx(ex), "dev") == ""
+
+
+def test_a_drop_in_that_is_there_and_cannot_be_read_is_never_read_as_none() -> None:
+    ex = Sequenced(seq={("cat", DROPIN): [Result(1)], ("test", "-e", DROPIN): [Result(0)]})
+    with pytest.raises(AccountsError, match="could not read /etc/sudoers.d/devboost-dev"):
+        um.read_sudoers(_ctx(ex), "dev")
+
+
+def test_a_drop_in_that_cannot_be_read_is_not_pruned() -> None:
+    ex = Sequenced(
+        scripts={"find": Result(0, stdout=f"{DROPIN}\n")},
+        seq={("cat", DROPIN): [Result(1)], ("id", "-u", "dev"): [Result(1)]},
+    )
+    assert um.prune_stale_sudoers(_ctx(ex)) == []
+    assert not [c for c in ex.calls if c[:2] == ["sudo", "rm"]]

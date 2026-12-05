@@ -38,12 +38,13 @@ def merge_flags(
     bootstrap_profiles: tuple[str, ...],
     enabled: bool = True,
     containers: Containers | None = None,
+    docker_group_added: bool = False,
 ) -> ManagedUser:
     return ManagedUser(
         name=name, enabled=enabled, shell=shell, lock_shell=lock_shell, linger=linger,
         privilege=privilege, sudo_commands=sudo_commands, ram=ram, cpu=cpu, tasks=tasks,
         disk=disk, ssh_authorized_keys=ssh_keys, bootstrap_profiles=bootstrap_profiles,
-        containers=containers,
+        containers=containers, docker_group_added=docker_group_added,
     )
 
 
@@ -100,4 +101,5 @@ def run_form(default: ManagedUser | None = None) -> ManagedUser:  # pragma: no c
         bootstrap_profiles=tuple(bootstrap or ()),
         enabled=d.enabled if d else True,
         containers=d.containers if d else None,  # `accounts edit` keeps a runner's mode
+        docker_group_added=d.docker_group_added if d else False,
     )

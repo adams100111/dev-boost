@@ -29,8 +29,9 @@ class AccountsError(DevbootError):
 
 #: What a sudoers line reads as syntax, so no command of the allowlist may carry it:
 #: ',' starts another command, a line break another line, a backslash escapes or continues a
-#: line, '!' negates, '=' and ':' belong to the user specification itself.
-_SUDO_CMD_SYNTAX = ",\\!=:"
+#: line, '!' negates, '=' and ':' belong to the user specification itself, '#' starts a
+#: comment (the rest of the command would be dropped, and the rule would allow more).
+_SUDO_CMD_SYNTAX = ",\\!=:#"
 
 
 def sudo_command_problem(cmd: str) -> str | None:
@@ -41,7 +42,7 @@ def sudo_command_problem(cmd: str) -> str | None:
     in it may be read by sudoers as more than this one command.
     """
     if not cmd.isprintable() or any(ch in cmd for ch in _SUDO_CMD_SYNTAX):
-        return "no ',', '\\', '!', '=', ':' and no line break or control character"
+        return "no ',', '\\', '!', '=', ':', '#' and no line break or control character"
     words = cmd.split(" ")
     if "" in words:
         return "one space between the command and each argument"
@@ -69,6 +70,9 @@ class UserRow(BaseModel):
     bootstrap_profiles: list[str] = []
     #: Absent in a row no `devboost runner` has saved since the mode was stored.
     containers: Containers | None = None
+    #: `devboost runner` has put the account in the docker group, or found it there,
+    #: since ``root-daemon`` was stored: out of it now means its owner took it out.
+    docker_group_added: bool = False
 
     @field_validator("ram", "disk")
     @classmethod
@@ -117,6 +121,7 @@ class ManagedUser:
     ssh_authorized_keys: tuple[str, ...]
     bootstrap_profiles: tuple[str, ...]
     containers: Containers | None = None
+    docker_group_added: bool = False
 
     def __post_init__(self) -> None:
         # Checked here, once: users.toml, the flags and the form all build a ManagedUser,
@@ -128,6 +133,10 @@ class ManagedUser:
             problem = sudo_command_problem(cmd)
             if problem:
                 raise AccountsError(f"invalid sudo command {cmd!r} ({problem})")
+        if self.privilege == "allowlist" and not self.sudo_commands:
+            # Its sudoers line would name no command: refused here, before any apply
+            # takes away the drop-in the account has.
+            raise AccountsError("privilege allowlist needs at least one sudo command")
 
 
 def _to_managed(name: str, row: UserRow) -> ManagedUser:
@@ -137,6 +146,7 @@ def _to_managed(name: str, row: UserRow) -> ManagedUser:
         ram=row.ram, cpu=row.cpu, tasks=row.tasks, disk=row.disk,
         ssh_authorized_keys=tuple(row.ssh_authorized_keys),
         bootstrap_profiles=tuple(row.bootstrap_profiles), containers=row.containers,
+        docker_group_added=row.docker_group_added,
     )
 
 
@@ -215,6 +225,8 @@ def dump_users_toml(users: Mapping[str, ManagedUser]) -> str:
         ):
             if v is not None:
                 row[k] = v
+        if u.docker_group_added:
+            row["docker_group_added"] = True
         table[name] = row
     for name, (raw, _why) in getattr(users, "invalid", {}).items():
         table.setdefault(name, raw)  # an unreadable entry is kept exactly as it was

@@ -464,10 +464,11 @@ def _mode(
 
 
 def _account(
-    ctx: Ctx, user: ManagedUser, *, docker_ok: bool, root: Path, widen: bool
+    ctx: Ctx, user: ManagedUser, *, docker_ok: bool, root: Path, widen: bool, join: bool
 ) -> tuple[Step, set[str]]:
     """Create or converge the account; (its row, its groups). Raises when it could not.
-    Without *widen* its sudo rights are only narrowed (``reconcile.apply_user``)."""
+    Without *widen* its sudo rights are only narrowed (``reconcile.apply_user``).
+    Without *join* it is not added to the docker group (``_joins_docker``)."""
     name = user.name
     prune_stale_sudoers(ctx)  # before this account can be given a recycled uid
     # What the account loses (sudo, the admin groups, the docker group) it loses in
@@ -510,7 +511,7 @@ def _account(
             "Install it yourself, then run this command again",
             no.fix,
         )
-    if user.containers == "root-daemon" and "docker" not in groups:
+    if join and "docker" not in groups:
         # The account is there, applied and bootstrapped whatever happens here.
         if not docker_ok:
             log.warn(
@@ -619,6 +620,22 @@ def _print_recipe(user: ManagedUser, mode_from: str, order: list[str]) -> None:
 
 
 _ENDS = reconcile.ENDS
+_JOINS = "joins the docker group once Docker is ready"
+
+
+def _joins_docker(
+    user: ManagedUser, held: Collection[str], *, present: bool, typed: bool
+) -> bool:
+    """Does this run add *user* to the docker group (once Docker is ready)?
+
+    A new account with the mode ``root-daemon`` does, and so does a typed
+    ``--containers root-daemon``. A run without the flag only finishes an add that was
+    never done (Docker was not ready then): once the account has been in the group
+    (``docker_group_added``), out of it means its owner took it out, and it stays out.
+    """
+    if user.containers != "root-daemon" or "docker" in held:
+        return False
+    return not present or typed or not user.docker_group_added
 
 
 def _would_change(
@@ -628,9 +645,12 @@ def _would_change(
     *,
     pending: bool,
     dropin: str | None,
+    uid: int,
     admin: str,
     widen: bool,
     looked: bool,
+    join: bool = False,
+    reopen: bool = False,
 ) -> tuple[list[str], list[str]]:
     """(what applying *user* changes for an account that exists, besides its caps;
     what it leaves narrower than stored, or could not read).
@@ -638,7 +658,8 @@ def _would_change(
     The key list from the stored row (root never reads the account's own file); the
     sudo rules and the groups from the machine, as ``apply_user`` decides them: *held*
     are the account's groups now, *dropin* the text of its sudoers drop-in (None when
-    it was not read). Every right the apply takes away is said with what that ends.
+    it was not read), *uid* its uid, *join* whether the run adds it to the docker
+    group. Every right the apply takes away is said with what that ends.
     Without *looked* (`--no-apply`: the machine is not read, and nothing is applied)
     only what the saved row changes is said: the key list and the sudo commands.
     Reads nothing: one answer for the dry run's row and for the lines a real run
@@ -662,21 +683,35 @@ def _would_change(
             old, cmds = stored.sudo_commands, user.sudo_commands
             out.append(f"sudo commands {', '.join(old) or 'none'} -> {', '.join(cmds) or 'none'}")
         return out, []
-    rights, notes = reconcile.rights_preview(user, held, dropin, admin=admin, widen=widen)
+    rights, notes = reconcile.rights_preview(
+        user, held, dropin, uid=uid, admin=admin, widen=widen
+    )
     out += rights
     if user.containers == "none" and "docker" in held:
         out.append(f"leaves the docker group; {_ENDS}")
+    if join:
+        out.append(_JOINS)
+    elif user.containers == "root-daemon" and "docker" not in held:
+        notes.append(
+            "containers root-daemon is stored for it and it has been in the docker "
+            "group, but it is not in it now: left out (pass --containers root-daemon "
+            "to put it back)"
+        )
     if pending:
         out.append(f"an earlier run could not end its processes; {_ENDS}")
+    elif reopen and user.enabled:
+        # `accounts disable`, then the row enabled by hand: that lock is dev-boost's.
+        out.append(f"it was disabled by dev-boost and its row says enabled: {reconcile.REOPENS}")
     return out, notes
 
 
 def _account_preview(
     user: ManagedUser, *, stored: ManagedUser | None, present: bool, changed: list[str],
-    notes: list[str], groups: Collection[str],
+    notes: list[str], join: bool,
 ) -> Step:
     """The account row of a dry run: what a real run would create or change. *notes*
-    are what it would leave as it is and says so."""
+    are what it would leave as it is and says so. *join*: a new account is added to
+    the docker group (for one that exists it is in *changed*)."""
     name = user.name
     also = "".join(f"; {note}" for note in notes)
     if not user.enabled:
@@ -686,21 +721,16 @@ def _account_preview(
             "account", "needed", f"{name} is disabled and stays disabled{loses}{also}",
             f"sudo devboost accounts enable {name}",
         )
-    join = (
-        "; would join the docker group once Docker is ready"
-        if user.containers == "root-daemon" and "docker" not in groups else ""
-    )
     if not present:
-        return Step("account", "would-install", f"create {name}{join}")
+        joins = "; would join the docker group once Docker is ready" if join else ""
+        return Step("account", "would-install", f"create {name}{joins}")
     if stored is None:
         loses = f": {', '.join(changed)}" if changed else ""
         return Step(
-            "account", "would-install",
-            f"take over the existing account {name}{loses}{join}{also}",
+            "account", "would-install", f"take over the existing account {name}{loses}{also}"
         )
-    if changed or join:
-        what = ", ".join(changed) or "its caps and rights stay as they are"
-        return Step("account", "would-install", f"change {name}: {what}{join}{also}")
+    if changed:
+        return Step("account", "would-install", f"change {name}: {', '.join(changed)}{also}")
     if notes == ["sudo rules could not be read without root"]:
         return Step("account", "ready", f"{name}{also}")  # not "nothing to change"
     return Step("account", "ready", f"{name}, nothing to change{also}")
@@ -814,8 +844,15 @@ def provision(
         # groups, and its sudoers drop-in as the apply reads it. Without root that
         # file is not asked for (sudo would prompt for a password in a dry run).
         looked = present and (dry_run or apply)
+        as_root = (dry_run or apply) and os.geteuid() == 0
         held = um.groups_of(ctx, name) if looked else set()
-        dropin = um.read_sudoers(ctx, name) if looked and os.geteuid() == 0 else None
+        # The drop-ins the real run removes before the apply (``_account``): one that
+        # names a uid its account no longer has. This account's is gone by the apply.
+        stale = um.stale_sudoers(ctx) if as_root else []
+        dropin, uid = None, 0
+        if looked and as_root:
+            uid = um.uid_of(ctx, name)
+            dropin = "" if name in stale else um.read_sudoers(ctx, name)
         admin = um.admin_group(ctx) if looked and tier in ("full", "nopasswd") else ""
     except AccountsError as exc:
         log.error(f"runner: {log.printable(str(exc), one_line=True)}. Nothing was changed.")
@@ -842,6 +879,11 @@ def provision(
             tasks=tasks or stored.tasks, privilege=tier,
             sudo_commands=(sudo_commands or kept_commands) if tier == "allowlist" else (),
             containers=mode,
+            # In the group now, or put in it since this mode was stored.
+            docker_group_added=mode == "root-daemon" and (
+                "docker" in held
+                or (stored.containers == "root-daemon" and stored.docker_group_added)
+            ),
         )
         changed = [
             f"{field} {getattr(stored, field) or 'none'} -> {getattr(user, field) or 'none'}"
@@ -856,11 +898,17 @@ def provision(
     # have. Without one its rights are only narrowed: a group or a rule its owner took
     # away by hand is not put back because the stored row still names it.
     widen = not present or asked_tier is not None or bool(sudo_commands)
+    # The same rule for the docker group: only the typed flag puts back what its owner
+    # took away; a run without it finishes an add that was never done.
+    join = _joins_docker(user, held, present=present, typed=asked_mode == "root-daemon")
     notes: list[str] = []
+    if name in stale:
+        changed.append("its sudoers file is removed: the uid in it is no longer its own")
     if present:
         more, notes = _would_change(
             stored, user, held, pending=reconcile.kill_marker(name).exists(),
-            dropin=dropin, admin=admin, widen=widen, looked=looked,
+            dropin=dropin, uid=uid, admin=admin, widen=widen, looked=looked,
+            join=join and looked, reopen=reconcile.disabled_note(name).exists(),
         )
         changed += more
     if applying:
@@ -878,6 +926,12 @@ def provision(
         say(f"runner: {name} changes: {', '.join(changed)}")
     for note in notes:
         log.warn(f"runner: {name}: {note}")
+    for other in stale:
+        if other != name:
+            log.warn(
+                f"runner: the sudoers file of {other} is removed: the uid in it is no "
+                f"longer {other}'s"
+            )
     if adopting:
         log.warn(
             f"runner: taking over {name}: its sudo and docker rights will be set to "
@@ -914,7 +968,7 @@ def provision(
         def preview() -> Step:
             return _account_preview(
                 user, stored=stored, present=present, changed=changed, notes=notes,
-                groups=groups,
+                join=join,
             )
 
         report.run("account", preview)
@@ -961,9 +1015,13 @@ def provision(
         nonlocal groups, made
         step, groups = _account(
             ctx, user, root=root, docker_ok=with_docker and report.ok("docker"),
-            widen=widen,
+            widen=widen, join=join,
         )
         made = True
+        if with_docker and "docker" in groups and not user.docker_group_added:
+            # Written down once it is done: out of the group later is its owner's doing.
+            users[name] = replace(user, docker_group_added=True)
+            reconcile.save(ctx, users)
         return step
 
     report.run("account", account)

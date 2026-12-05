@@ -32,6 +32,7 @@ def _ex(groups: list[str], **seq: list[Result]) -> Sequenced:
         ("id", "-u"): [UID],
         ("id", "-nG", "dev"): [Result(0, stdout=g + "\n") for g in groups],
         ("cat", "/etc/sudoers.d/devboost-dev"): [Result(1)],
+        ("test", "-e", "/etc/sudoers.d/devboost-dev"): [Result(1)],
         **QUIET,
     }
     answers.update({tuple(k.split()): v for k, v in seq.items()})
@@ -171,7 +172,7 @@ def test_the_account_is_locked_capped_and_sudo_less_before_the_kill(
         ("sudo", "rm", "-f", "/etc/sudoers.d/devboost-dev"),
         ("sudo", "usermod", "-L", "--expiredate", "1", "dev"),
         ("sudo", "systemctl", "set-property", "user-1005.slice"),
-        ("sudo", "touch", marker),
+        ("sudo", "tee", marker),
     ):
         assert _index(ex, *before) < kill, before
     assert not _has(ex, "sudo", "usermod", "-U")  # still locked
@@ -185,9 +186,8 @@ def test_a_pending_kill_is_tried_again_when_no_right_is_lost_this_time(
     said: list[str] = []
     monkeypatch.setattr(log, "warn", said.append)
     marker = reconcile.kill_marker("dev")
-    marker.parent.mkdir(parents=True)
-    marker.touch()
-    ex = _ex(["dev"])
+    _left_marker("kept - -\n")
+    ex = _ex(["dev"], **{f"cat {marker}": [Result(0, stdout="kept - -\n")]})
     reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
     order = [
         _index(ex, "sudo", "usermod", "-L"),
@@ -276,12 +276,11 @@ def test_a_disable_whose_kill_fails_is_finished_by_enable_before_it_unlocks(
     ex = _ex(["dev"], pgrep=[Result(0)])
     with pytest.raises(AccountsError, match="still has processes"):
         reconcile.disable_user(Ctx(os=FEDORA, ex=ex), _user(enabled=False))
-    assert _index(ex, "sudo", "touch", str(marker)) < _index(ex, "sudo", "pkill", "-KILL")
+    assert _index(ex, "sudo", "tee", str(marker)) < _index(ex, "sudo", "pkill", "-KILL")
     assert not _has(ex, "sudo", "rm", "-f", str(marker))
 
-    marker.parent.mkdir(parents=True)
-    marker.touch()  # what the failed disable left behind
-    ex = _ex(["dev"])
+    _left_marker("kept - -\n")  # what the failed disable left behind
+    ex = _ex(["dev"], **{f"cat {marker}": [Result(0, stdout="kept - -\n")]})
     reconcile.enable_user(Ctx(os=FEDORA, ex=ex), _user())
     kill = _index(ex, "sudo", "pkill", "-KILL")
     assert _index(ex, "sudo", "usermod", "-L") < kill < _index(ex, "sudo", "usermod", "-U", "dev")
@@ -307,7 +306,7 @@ def test_the_marker_is_written_and_the_account_locked_before_a_group_is_removed(
         reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(), drop_groups=("docker",))
     marker = str(reconcile.kill_marker("dev"))
     removed = _index(ex, "sudo", "gpasswd", "-d", "dev", "docker")
-    assert _index(ex, "sudo", "touch", marker) < _index(ex, "sudo", "usermod", "-L") < removed
+    assert _index(ex, "sudo", "tee", marker) < _index(ex, "sudo", "usermod", "-L") < removed
     assert not _has(ex, "sudo", "rm", "-f", marker) and not _has(ex, "sudo", "usermod", "-U")
 
 
@@ -318,7 +317,7 @@ def test_the_marker_is_written_before_a_sudo_rule_is_narrowed() -> None:
     with pytest.raises(AccountsError, match="visudo"):
         reconcile.apply_user(Ctx(os=FEDORA, ex=ex), user)
     marker = str(reconcile.kill_marker("dev"))
-    assert _index(ex, "sudo", "touch", marker) < _index(ex, "sudo", "tee", STAGE_FILE)
+    assert _index(ex, "sudo", "tee", marker) < _index(ex, "sudo", "tee", STAGE_FILE)
     assert not _has(ex, "sudo", "rm", "-f", marker)
 
 
@@ -354,8 +353,8 @@ def test_a_disabled_account_has_lost_its_rights_and_is_capped_before_a_kill_that
         reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(enabled=False))
     marker = str(reconcile.kill_marker("dev"))
     order = [
+        _index(ex, "sudo", "tee", marker),
         _index(ex, "sudo", "usermod", "-L"),
-        _index(ex, "sudo", "touch", marker),
         _index(ex, "sudo", "gpasswd", "-d", "dev", "wheel"),
         _index(ex, "sudo", "systemctl", "set-property", "user-1005.slice"),
         _index(ex, "sudo", "pkill", "-KILL"),
@@ -370,14 +369,6 @@ REVERT = ["sudo", "systemctl", "revert", "user-1005.slice"]
 GONE = {"getent passwd dev": [Result(2)], "getent passwd 1005": [Result(2)]}
 
 
-class _Stdin(Sequenced):
-    """Also keeps what each command was given on standard input, by argv."""
-
-    def run(self, argv, *, stdin=None, **kw):  # type: ignore[no-untyped-def]
-        self.__dict__.setdefault("stdins", {})[tuple(argv)] = stdin
-        return super().run(argv, stdin=stdin, **kw)
-
-
 def _left_marker(text: str) -> str:
     marker = reconcile.kill_marker("dev")
     marker.parent.mkdir(parents=True, exist_ok=True)
@@ -388,7 +379,7 @@ def _left_marker(text: str) -> str:
 def test_delete_reverts_the_slice_once_the_account_is_gone() -> None:
     """`systemctl set-property` left files for the uid; the next account with that uid
     would start with these caps."""
-    ex = _Stdin(seq={**_ex(["dev"]).seq, ("getent", "passwd", "dev"): [Result(0), Result(2)]})
+    ex = _ex(["dev"], **{"getent passwd dev": [Result(0), Result(2)]})
     reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
     marker = str(reconcile.kill_marker("dev"))
     order = [
@@ -399,7 +390,7 @@ def test_delete_reverts_the_slice_once_the_account_is_gone() -> None:
         _index(ex, "sudo", "rm", "-f", marker),
     ]
     assert order == sorted(order)
-    assert ex.stdins[("tee", marker)] == "1005\n"  # type: ignore[attr-defined]
+    assert ex.stdin_of[("tee", marker)] == "uid 1005 kept - -\n"
 
 
 def test_a_delete_whose_cleanup_failed_is_finished_when_it_is_run_again() -> None:
@@ -443,17 +434,20 @@ def test_a_marker_without_a_uid_is_only_removed() -> None:
     assert not _has(ex, *REVERT) and _has(ex, "sudo", "rm", "-f", marker)
 
 
-def test_a_disabled_account_is_locked_even_when_the_marker_cannot_be_written() -> None:
-    ex = _ex(["dev"], touch=[Result(1)])
-    with pytest.raises(AccountsError, match="touch"):
+@pytest.mark.parametrize("fails", [{"tee": [Result(1)]}, {"getent shadow dev": [Result(2)]}])
+def test_a_disabled_account_is_locked_even_when_its_state_cannot_be_written_down(
+    fails: dict[str, list[Result]],
+) -> None:
+    ex = _ex(["dev"], **fails)
+    with pytest.raises(AccountsError, match="was locked all the same"):
         reconcile.disable_user(Ctx(os=FEDORA, ex=ex), _user(enabled=False))
     assert _has(ex, "sudo", "usermod", "-L", "--expiredate", "1", "dev")
 
 
 def test_an_enabled_account_keeps_its_rights_when_the_marker_cannot_be_written() -> None:
     """No marker, no removal: nothing would make the next apply end its processes."""
-    ex = _ex(["dev wheel", "dev"], touch=[Result(1)])
-    with pytest.raises(AccountsError, match="touch"):
+    ex = _ex(["dev wheel", "dev"], tee=[Result(1)])
+    with pytest.raises(AccountsError, match="could not write"):
         reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
     assert not _has(ex, "sudo", "gpasswd")
 
@@ -484,8 +478,8 @@ def test_a_delete_that_did_not_remove_the_account_is_resolved_by_the_next_apply(
     marker = str(reconcile.kill_marker("dev"))
     assert _has(ex, "sudo", "tee", marker) and not _has(ex, "sudo", "rm", "-f", marker)
 
-    _left_marker("1005\n")  # what `tee` left
-    again = _ex(["dev"], **{f"cat {marker}": [UID]})
+    _left_marker("uid 1005 kept - -\n")  # what `tee` left
+    again = _ex(["dev"], **{f"cat {marker}": [Result(0, stdout="uid 1005 kept - -\n")]})
     reconcile.apply_user(Ctx(os=FEDORA, ex=again), _user())
     order = [
         _index(again, "sudo", "pkill", "-KILL"),
@@ -564,7 +558,7 @@ def test_an_enabled_account_that_lost_a_right_is_killed_even_when_the_caps_fail(
 def test_a_pending_kill_is_done_on_every_apply_even_when_a_step_keeps_failing(
     fails: dict[str, list[Result]], error: str
 ) -> None:
-    marker = _left_marker("")  # an earlier run held the account
+    marker = _left_marker("kept - -\n")  # an earlier run held the account
     ex = _ex(["dev"], **fails)
     with pytest.raises(AccountsError, match=error):
         reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
@@ -605,10 +599,13 @@ def test_delete_writes_the_marker_and_locks_before_the_first_right_goes(
 
 def test_delete_changes_nothing_when_the_marker_cannot_be_written() -> None:
     ex = _ex(["dev wheel"], tee=[Result(1)])
-    with pytest.raises(AccountsError, match="was not removed"):
+    with pytest.raises(AccountsError, match="nothing was changed"):
         reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user(privilege="full"))
+    marker = str(reconcile.kill_marker("dev"))
     assert [c for c in ex.calls if c[0] == "sudo"] == [
-        ["sudo", "tee", str(reconcile.kill_marker("dev"))]
+        ["sudo", "getent", "shadow", "dev"],  # only read
+        ["sudo", "tee", marker],
+        ["sudo", "rm", "-f", marker],  # what the failed write may have left
     ]
 
 
@@ -702,7 +699,7 @@ def test_without_widening_the_drop_in_only_ever_gets_narrower(
 ) -> None:
     text = f"#1005 ALL=(ALL) NOPASSWD: {disk}\n" if disk else ""
     change = reconcile.dropin_change(
-        _user(privilege=tier, sudo_commands=stored), text, widen=False
+        _user(privilege=tier, sudo_commands=stored), text, uid=1005, widen=False
     )
     assert (change.grant, change.gone, change.withheld) == (grant, gone, withheld)
     assert change.gained == ()
@@ -711,7 +708,7 @@ def test_without_widening_the_drop_in_only_ever_gets_narrower(
 def test_widening_writes_the_stored_tier_whatever_is_on_disk() -> None:
     change = reconcile.dropin_change(
         _user(privilege="allowlist", sudo_commands=("/a", "/b")),
-        "#1005 ALL=(ALL) NOPASSWD: /a, /c\n", widen=True,
+        "#1005 ALL=(ALL) NOPASSWD: /a, /c\n", uid=1005, widen=True,
     )
     assert (change.grant, change.gone, change.gained, change.withheld) == (
         ("/a", "/b"), ("/c",), ("/b",), ()
@@ -770,21 +767,21 @@ def test_an_account_its_owner_locked_by_hand_stays_locked_after_a_right_is_remov
 def test_an_account_that_was_open_is_opened_again_as_before() -> None:
     ex = _ex(["dev wheel", "dev"], **{SHADOW: _shadow("$6$salt$hash", "")})
     reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
-    assert not _has(ex, "sudo", "tee", str(reconcile.kill_marker("dev")))
+    assert _note(ex) == "kept - -\n"  # said, never left to be read from nothing
     assert ["sudo", "usermod", "-U", "dev"] in ex.calls
     assert ["sudo", "usermod", "-e", "", "dev"] in ex.calls
 
 
 def test_the_state_found_survives_a_run_that_was_interrupted() -> None:
     """The second run finds the lock the first one took. What it restores is what the
-    first run wrote down, never what it reads now."""
+    first run wrote down, never dev-boost's own lock that it reads now."""
     marker = reconcile.kill_marker("dev")
     marker.parent.mkdir(parents=True)
     marker.write_text(MARKER_TEXT)
     ex = _ex(["dev"], **{SHADOW: _shadow("!$6$salt$hash", "1")})
     ex.seq[("cat", str(marker))] = [Result(0, stdout=MARKER_TEXT)]
     reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
-    assert not _has(ex, "sudo", "getent", "shadow") and not _has(ex, "sudo", "tee", str(marker))
+    assert _note(ex) == MARKER_TEXT
     assert _killed(ex) and not _has(ex, "sudo", "usermod", "-U")
     assert ["sudo", "usermod", "-e", "20000", "dev"] in ex.calls
 
@@ -794,7 +791,7 @@ def test_enable_opens_an_account_whatever_an_unfinished_hold_wrote_down() -> Non
     marker.parent.mkdir(parents=True)
     marker.write_text(MARKER_TEXT)
     ex = _ex(["dev"])
-    ex.seq[("cat", str(marker))] = [Result(0, stdout=MARKER_TEXT), Result(0, stdout="")]
+    ex.seq[("cat", str(marker))] = [Result(0, stdout=MARKER_TEXT)]
     reconcile.enable_user(Ctx(os=FEDORA, ex=ex), _user())
     assert _index(ex, "sudo", "pkill", "-KILL") < _index(ex, "sudo", "usermod", "-U", "dev")
     assert ["sudo", "usermod", "-e", "", "dev"] in ex.calls
@@ -810,31 +807,295 @@ def test_a_marker_that_holds_a_lock_state_is_no_uid_of_a_delete() -> None:
     assert _has(ex, "sudo", "rm", "-f", str(marker))
 
 
-@pytest.mark.parametrize(
-    ("tier", "stored"), [("nopasswd", ()), ("allowlist", ("/usr/bin/a",))]
-)
-def test_a_drop_in_edited_into_something_else_is_left_by_a_run_that_may_not_widen(
-    tier: str, stored: tuple[str, ...]
+# --- what the account "has" is read only from dev-boost's own drop-in format ---------------
+
+UNREAD = [
+    "# #1005 ALL=(ALL) NOPASSWD: ALL\n",  # commented out
+    "#1005 ALL=(deploy) NOPASSWD: ALL\n",  # as another user
+    "#1005 otherhost=(ALL) NOPASSWD: ALL\n",  # on another host
+    "# a note\n#1006 ALL=(ALL) NOPASSWD: ALL\n",  # another uid's rule
+    "# off: #1005 ALL=(ALL) NOPASSWD: /usr/bin/a, /usr/bin/b\n",
+    # the stored allowlist, rewritten by hand: in two lines, with a comment
+    "#1005 ALL=(ALL) NOPASSWD: /usr/bin/a\n#1005 ALL=(ALL) NOPASSWD: /usr/bin/b\n",
+    "#1005 ALL=(ALL) NOPASSWD: /usr/bin/a, /usr/bin/b # mine\n",
+    "#1005 ALL=(ALL) NOPASSWD: /usr/bin/a : #1006 ALL=(ALL) NOPASSWD: ALL\n",
+    "\n",
+]
+TIERS = [("none", ()), ("nopasswd", ()), ("allowlist", ("/usr/bin/a", "/usr/bin/b"))]
+RM_DROPIN = ("sudo", "rm", "-f", "/etc/sudoers.d/devboost-dev")
+
+
+@pytest.mark.parametrize("text", UNREAD)
+@pytest.mark.parametrize(("tier", "stored"), TIERS)
+def test_a_drop_in_dev_boost_cannot_read_is_left_by_a_run_that_may_not_widen(
+    text: str, tier: str, stored: tuple[str, ...]
 ) -> None:
-    """The owner rewrote the file (a rule that asks for the password): no command of
-    dev-boost's own format is in it. It is narrower than the stored tier as far as
-    dev-boost can tell, so it stays, and the note does not call it gone."""
-    text = "#1005 ALL=(ALL) /usr/bin/systemctl\n"
     user = _user(privilege=tier, sudo_commands=stored)
-    change = reconcile.dropin_change(user, text, widen=False)
-    assert change.grant is None and change.withheld
+    change = reconcile.dropin_change(user, text, uid=1005, widen=False)
+    assert change.unread and change.grant is None
+    assert (change.gone, change.gained) == ((), ())
     groups = "dev wheel" if tier == "nopasswd" else "dev"
     changes, notes = reconcile.rights_preview(
-        user, set(groups.split()), text, admin="wheel", widen=False
+        user, set(groups.split()), text, uid=1005, admin="wheel", widen=False
     )
-    assert changes == [] and len(notes) == 1 and "gone" not in notes[0]
-    assert "left" in notes[0]
+    assert changes == [] and len(notes) == 1
+    assert "left as it is" in notes[0] and f"--privilege {tier}" in notes[0]
+    assert "\n" not in notes[0]
     ex = _ex([groups], **{DROPIN: [Result(0, stdout=text)]})
     reconcile.apply_user(Ctx(os=FEDORA, ex=ex), user, widen=False)
-    assert not _has(ex, "sudo", "rm", "-f", "/etc/sudoers.d/devboost-dev")
-    assert not _has(ex, "sudo", "tee", STAGE_FILE)
-    # A tier without a drop-in still removes it, and says so.
-    changes, _ = reconcile.rights_preview(_user(), {"dev"}, text, admin="", widen=False)
-    assert changes == [
-        "sudo rules change: its drop-in, which grants nothing dev-boost can read, is removed"
+    assert not _has(ex, *RM_DROPIN) and not _has(ex, "sudo", "tee", STAGE_FILE)
+    assert not _killed(ex) and not _has(ex, "sudo", "usermod", "-L")
+
+
+@pytest.mark.parametrize("text", UNREAD)
+@pytest.mark.parametrize(("tier", "stored"), TIERS)
+def test_a_drop_in_dev_boost_cannot_read_is_replaced_under_a_hold_when_it_converges(
+    text: str, tier: str, stored: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`accounts apply`: the file may have granted anything, so the sessions that may
+    carry it are ended, and that is said."""
+    said: list[str] = []
+    monkeypatch.setattr(log, "warn", said.append)
+    user = _user(privilege=tier, sudo_commands=stored)
+    change = reconcile.dropin_change(user, text, uid=1005, widen=True)
+    assert change.unread and change.grant == {"nopasswd": ("ALL",)}.get(tier, stored)
+    groups = "dev wheel" if tier == "nopasswd" else "dev"
+    changes, notes = reconcile.rights_preview(
+        user, set(groups.split()), text, uid=1005, admin="wheel", widen=True
+    )
+    assert notes == [] and any(
+        ("removed" if tier == "none" else "replaced") in c and reconcile.ENDS in c
+        for c in changes
+    )
+    ex = _ex([groups], **{DROPIN: [Result(0, stdout=text)]})
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), user)
+    changed = RM_DROPIN if tier == "none" else ("sudo", "tee", STAGE_FILE)
+    assert _index(ex, "sudo", "tee", str(reconcile.kill_marker("dev"))) \
+        < _index(ex, "sudo", "usermod", "-L") < _index(ex, *changed)
+    assert _killed(ex)
+    assert any("not in dev-boost's own format" in m and "were ended" in m for m in said)
+    assert all("\n" not in m for m in said)
+
+
+@pytest.mark.parametrize(
+    ("text", "name", "grant"),
+    [
+        ("#1005 ALL=(ALL) NOPASSWD: ALL\n", "dev", ("ALL",)),
+        ("#1005 ALL=(ALL) NOPASSWD: /usr/bin/a, /usr/bin/b x\n", "dev",
+         ("/usr/bin/a", "/usr/bin/b x")),
+        ("#1005 ALL=(ALL) NOPASSWD: /usr/bin/a", "dev", ("/usr/bin/a",)),
+        ("dev ALL=(ALL) NOPASSWD: ALL\n", "dev", ("ALL",)),  # what 1.4.0 wrote
+        ("", "dev", ()),
+        ("ADMIN ALL=(ALL) NOPASSWD: ALL\n", "ADMIN", None),  # sudoers reads an alias
+        ("other ALL=(ALL) NOPASSWD: ALL\n", "dev", None),
+        ("#1006 ALL=(ALL) NOPASSWD: ALL\n", "dev", None),
+        ("#1005 ALL=(ALL) NOPASSWD: ALL, /usr/bin/a\n", "dev", None),
+        ("#1005 ALL=(ALL) NOPASSWD: /usr/bin/a,/usr/bin/b\n", "dev", None),
+        ("#1005 ALL=(ALL) NOPASSWD: ALL\n\n", "dev", None),
+    ],
+)
+def test_only_the_lines_dev_boost_itself_writes_are_read_as_a_grant(
+    text: str, name: str, grant: tuple[str, ...] | None
+) -> None:
+    assert reconcile.own_grant(text, 1005, name) == grant
+
+
+# --- the marker is one write, and one that says nothing fails closed -----------------------
+
+MARKER = "kill-pending-dev"
+RECORD = "disabled-dev"
+ENABLE = "devboost accounts enable dev"
+
+
+def _note(ex: Sequenced, name: str = MARKER) -> str | None:
+    return ex.stdin_of.get(("tee", str(reconcile.kill_marker("dev").parent / name)))
+
+
+def test_the_marker_is_written_once_with_the_state_the_account_was_found_in() -> None:
+    ex = _ex(["dev wheel", "dev"])
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    marker = str(reconcile.kill_marker("dev"))
+    assert not _has(ex, "sudo", "touch")
+    assert [c for c in ex.calls if c[:2] == ["sudo", "tee"] and c[2] == marker] == [
+        ["sudo", "tee", marker]
     ]
+    assert _note(ex) == "kept - -\n"
+    assert _index(ex, "sudo", "getent", "shadow", "dev") < _index(ex, "sudo", "tee", marker) \
+        < _index(ex, "sudo", "usermod", "-L")
+    assert ["sudo", "usermod", "-U", "dev"] in ex.calls
+
+
+@pytest.mark.parametrize("text", ["", "garbage\n", "1005\n", "kept L\n", "kept - -\nx\n"])
+def test_a_marker_that_does_not_say_what_was_found_leaves_the_account_locked(
+    text: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A full disk (which the account can cause) or an interrupted run leaves a marker
+    with nothing in it: that is never read as "the account was open"."""
+    said: list[str] = []
+    monkeypatch.setattr(log, "warn", said.append)
+    marker = _left_marker(text)
+    ex = _ex(["dev"], **{f"cat {marker}": [Result(0, stdout=text)],
+                         SHADOW: _shadow("!$6$salt$hash", "1")})
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert _killed(ex)
+    assert not _has(ex, "sudo", "usermod", "-U")
+    assert ["sudo", "usermod", "-e", "", "dev"] not in ex.calls
+    assert any(ENABLE in m and "stays locked" in m for m in said)
+
+
+def test_enable_opens_an_account_whose_marker_says_nothing() -> None:
+    marker = _left_marker("")
+    ex = _ex(["dev"], **{SHADOW: _shadow("!$6$salt$hash", "1")})
+    reconcile.enable_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert _index(ex, "sudo", "pkill", "-KILL") < _index(ex, "sudo", "usermod", "-U", "dev")
+    assert ["sudo", "usermod", "-e", "", "dev"] in ex.calls
+    assert _has(ex, "sudo", "rm", "-f", marker)
+
+
+def test_a_marker_that_cannot_be_written_whole_is_not_left_behind() -> None:
+    ex = _ex(["dev wheel", "dev"], tee=[Result(1)])
+    with pytest.raises(AccountsError, match="nothing was changed"):
+        reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert not _has(ex, "sudo", "gpasswd") and not _has(ex, "sudo", "usermod", "-L")
+    assert _has(ex, "sudo", "rm", "-f", str(reconcile.kill_marker("dev")))
+
+
+@pytest.mark.parametrize(
+    "shadow",
+    [[Result(2)], [Result(0, stdout="dev:x:1:2\n")], _shadow("$6$salt$hash", "soon")],
+)
+def test_a_lock_state_that_cannot_be_read_stops_the_run_before_a_right_goes(
+    shadow: list[Result],
+) -> None:
+    ex = _ex(["dev wheel", "dev"], **{SHADOW: shadow})
+    with pytest.raises(
+        AccountsError, match="could not read the account's lock state; nothing was changed"
+    ):
+        reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert not _has(ex, "sudo", "gpasswd") and not _has(ex, "sudo", "tee")
+    assert not _has(ex, "sudo", "usermod", "-L")
+    ex = _ex(["dev wheel", "dev"], **{SHADOW: shadow})
+    with pytest.raises(AccountsError, match="could not read the account's lock state"):
+        reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert not _has(ex, *RM_DROPIN) and not _has(ex, "sudo", "userdel")
+
+
+# --- what the owner changed by hand while a marker was there wins --------------------------
+
+
+@pytest.mark.parametrize(
+    ("note", "now", "password_opened", "expire"),
+    [
+        ("kept L 20000\n", ("$6$salt$hash", ""), True, ""),  # unlocked by hand
+        ("kept L 20000\n", ("!$6$salt$hash", "1"), False, "20000"),  # dev-boost's own lock
+        ("kept - -\n", ("!$6$salt$hash", "20500"), True, "20500"),  # an expiry set by hand
+        ("kept L -\n", ("!$6$salt$hash", "20500"), False, "20500"),
+        ("kept - -\n", ("!$6$salt$hash", "1"), True, ""),
+    ],
+)
+def test_a_later_run_restores_what_the_owner_set_in_the_meantime(
+    note: str, now: tuple[str, str], password_opened: bool, expire: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    said: list[str] = []
+    monkeypatch.setattr(log, "warn", said.append)
+    marker = _left_marker(note)
+    ex = _ex(["dev"], **{f"cat {marker}": [Result(0, stdout=note)], SHADOW: _shadow(*now)})
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert _has(ex, "sudo", "usermod", "-U", "dev") == password_opened
+    assert ["sudo", "usermod", "-e", expire, "dev"] in ex.calls
+    kept = [m for m in said if ENABLE in m]
+    assert len(kept) == (0 if password_opened and not expire else 1)
+
+
+# --- a delete writes down the lock it found, in the same write as the uid ------------------
+
+
+def test_a_delete_that_fails_leaves_an_account_its_owner_locked_locked() -> None:
+    ex = _ex(["dev"], userdel=[Result(8)], **{SHADOW: _shadow("!$6$salt$hash", "20000")})
+    with pytest.raises(AccountsError, match="userdel"):
+        reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
+    marker = str(reconcile.kill_marker("dev"))
+    assert _note(ex) == "uid 1005 kept L 20000\n"
+    assert len([c for c in ex.calls if c == ["sudo", "tee", marker]]) == 1
+
+    _left_marker("uid 1005 kept L 20000\n")
+    again = _ex(["dev"], **{f"cat {marker}": [Result(0, stdout="uid 1005 kept L 20000\n")],
+                            SHADOW: _shadow("!$6$salt$hash", "1")})
+    reconcile.apply_user(Ctx(os=FEDORA, ex=again), _user())
+    assert _killed(again) and not _has(again, "sudo", "usermod", "-U")
+    assert ["sudo", "usermod", "-e", "20000", "dev"] in again.calls
+
+
+def test_a_delete_over_a_marker_keeps_what_that_marker_says() -> None:
+    marker = _left_marker("kept L 20000\n")
+    ex = _ex(["dev"], **{f"cat {marker}": [Result(0, stdout="kept L 20000\n")],
+                         SHADOW: _shadow("!$6$salt$hash", "1"),
+                         "getent passwd dev": [Result(0), Result(2)]})
+    reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert _note(ex) == "uid 1005 kept L 20000\n"
+
+
+def test_the_uid_of_a_delete_is_read_from_the_new_marker_once_the_name_is_gone() -> None:
+    marker = _left_marker("uid 1005 kept - -\n")
+    ex = _ex(["dev"], **{**GONE, f"cat {marker}": [Result(0, stdout="uid 1005 kept - -\n")]})
+    reconcile.delete_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert _index(ex, *REVERT) < _index(ex, "sudo", "rm", "-f", marker)
+
+
+# --- the lock of a disable is dev-boost's own, not the owner's -----------------------------
+
+
+def test_a_row_enabled_again_by_hand_is_opened_by_the_hold_of_the_next_apply() -> None:
+    ex = _ex(["dev"])
+    reconcile.disable_user(Ctx(os=FEDORA, ex=ex), _user(enabled=False))
+    record = reconcile.disabled_note("dev")
+    assert _note(ex, RECORD) == "kept - -\n" and _note(ex) == "kept - -\n"
+    assert _index(ex, "sudo", "tee", str(record)) < _index(ex, "sudo", "usermod", "-L")
+    assert not _has(ex, "sudo", "touch") and not _has(ex, "sudo", "rm", "-f", str(record))
+
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text("kept - -\n")  # what the disable left; users.toml now says enabled
+    ex = _ex(["dev docker", "dev docker", "dev"],
+             **{f"cat {record}": [Result(0, stdout="kept - -\n")],
+                SHADOW: _shadow("!$6$salt$hash", "1")})
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user(), drop_groups=("docker",))
+    assert _index(ex, "sudo", "pkill", "-KILL") < _index(ex, "sudo", "usermod", "-U", "dev")
+    assert ["sudo", "usermod", "-e", "", "dev"] in ex.calls
+    assert any(str(record) in c for c in ex.calls if c[:3] == ["sudo", "rm", "-f"])
+
+
+def test_a_disable_keeps_the_lock_the_owner_took_before_it() -> None:
+    ex = _ex(["dev"], **{SHADOW: _shadow("!$6$salt$hash", "20000")})
+    reconcile.disable_user(Ctx(os=FEDORA, ex=ex), _user(enabled=False))
+    assert _note(ex, RECORD) == "kept L 20000\n"
+
+
+def test_enable_forgets_what_a_disable_wrote_down() -> None:
+    record = reconcile.disabled_note("dev")
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text("kept L 20000\n")
+    ex = _ex(["dev"])
+    reconcile.enable_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert _index(ex, "sudo", "rm", "-f", str(record)) < _index(ex, "sudo", "usermod", "-U", "dev")
+
+
+def test_a_row_enabled_again_by_hand_is_opened_by_an_apply_that_removes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The lock is the disable's own (its note says so) and the row says enabled: left
+    there, the note would outlive the lock and later be read against one the owner took."""
+    said: list[str] = []
+    monkeypatch.setattr(log, "warn", said.append)
+    monkeypatch.setattr(log, "info", said.append)
+    record = reconcile.disabled_note("dev")
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text("kept - -\n")
+    ex = _ex(["dev"], **{f"cat {record}": [Result(0, stdout="kept - -\n")],
+                         SHADOW: _shadow("!$6$salt$hash", "1")})
+    reconcile.apply_user(Ctx(os=FEDORA, ex=ex), _user())
+    assert ["sudo", "usermod", "-U", "dev"] in ex.calls
+    assert ["sudo", "usermod", "-e", "", "dev"] in ex.calls
+    assert _has(ex, "sudo", "rm", "-f", str(reconcile.kill_marker("dev")), str(record))
+    assert any("was disabled" in m and "unlocked" in m for m in said)
+    assert not any("could not end" in m or "lost" in m for m in said)
