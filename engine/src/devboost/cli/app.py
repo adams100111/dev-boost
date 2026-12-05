@@ -454,10 +454,11 @@ def runner(
         str,
         typer.Option(
             "--containers",
-            help="none: no Docker access; root-daemon: member of the docker group "
-            "(root on this machine in practice)",
+            help="root-daemon: Docker is installed when the machine has none and the "
+            "account joins the docker group (root on this machine in practice); "
+            "none: no Docker access",
         ),
-    ] = "none",
+    ] = "root-daemon",
     privilege: Annotated[
         str, typer.Option("--privilege", help="sudo tier: none, full, nopasswd or allowlist")
     ] = "none",
@@ -469,18 +470,25 @@ def runner(
         bool,
         typer.Option(
             "--adopt",
-            help="take over an existing account that dev-boost does not manage; its sudo "
-            "and docker rights are set to what you ask for here",
+            help="take over an existing account that dev-boost does not manage: it ends "
+            "that account's sessions and jobs and sets its sudo and docker rights to what "
+            "you ask for here. It is never for a daily user",
         ),
     ] = False,
     dry_run: DryOpt = False,
     force: ForceOpt = False,
     apply_: Annotated[bool, typer.Option("--apply/--no-apply")] = True,
 ) -> None:
-    """Create or update a capped, sudo-less account that runs jobs (the `runner` profile).
+    """Set this Linux machine up as a runner: what it needs, and a capped account for jobs.
 
-    Run again to change it: a flag you leave out keeps the value the account already
-    has. It never signs in to an agent CLI and never installs anything at host level.
+    Installs multi-user Nix, Docker, the BFQ disk scheduler rule and Tailscale where the
+    machine has none, then creates a capped, sudo-less account (the `runner` profile) and
+    an SSH key of its own for git. Whatever is already on the machine is reported and
+    never restarted, reconfigured or upgraded. It ends with what is ready, what is still
+    yours to do, and the commands to run on your own machine.
+
+    Run again to change the account: a flag you leave out keeps the value it already
+    has. It never signs in for you, to an agent CLI or anywhere else.
     """
     from devboost.accounts import bootstrap as bs
     from devboost.cli import runner as rn

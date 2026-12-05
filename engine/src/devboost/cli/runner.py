@@ -1,15 +1,28 @@
-"""`devboost runner`: a dedicated, capped, sudo-less account that runs jobs.
+"""`devboost runner`: set a Linux machine up as a runner, in one command.
+
+What the machine needs (multi-user Nix, Docker, the BFQ disk scheduler, Tailscale) and a
+dedicated, capped, sudo-less account that runs the jobs. The machine may already host
+live services, so each machine-level step (``devboost.runnerhost``) installs only what is
+absent and reports the rest; a second run changes nothing.
 
 The account will run code its owner did not write, so this command is strict about
 order: every value from the command line is checked before the first system call, the
-two refusals come before anything is saved, and what root takes away from the account
-(sudo, the docker group) is taken away before anything runs as the account.
+refusals come before anything is saved, and what root takes away from the account
+(sudo, the docker group) is taken away before anything runs as the account. A step that
+fails does not stop the steps that do not need it: the readiness table at the end says
+what is ready and what is still the owner's to do.
 """
 
 from __future__ import annotations
 
+import json
 import os
+import pwd
+import re
+import socket
+import sys
 from collections.abc import Callable, Collection
+from dataclasses import replace
 from pathlib import Path
 from typing import NoReturn
 
@@ -17,8 +30,9 @@ import typer
 from pydantic import ValidationError
 
 from devboost.accounts import bootstrap as bs
+from devboost.accounts import isolated as iso
 from devboost.accounts import reconcile
-from devboost.accounts.config import ManagedUser, Privilege, UserRow
+from devboost.accounts.config import AccountsError, ManagedUser, Privilege, UserRow
 from devboost.accounts.form import merge_flags
 from devboost.cli.accounts import (
     apply_one,
@@ -28,12 +42,30 @@ from devboost.cli.accounts import (
 )
 from devboost.cli.brain import default_ssh_keys
 from devboost.core import log, osinfo
-from devboost.exec.executor import RealExecutor, account_name_problem
+from devboost.core.errors import DevbootError
+from devboost.exec import invoker
+from devboost.exec.executor import (
+    RealExecutor,
+    RootExecutor,
+    account_name_problem,
+    system_scoped,
+)
 from devboost.exec.invoker import UnknownInvoker
+from devboost.exec.primitives import pkg
 from devboost.exec.primitives import usermgmt as um
 from devboost.model import Ctx
+from devboost.runnerhost import Step, bfq, docker, gitkey, nix, tailscale
 
 PROFILE = "runner"
+#: The readiness table's rows, in the order they are printed.
+ITEMS = (
+    "nix", "docker", "io-scheduler", "tailscale", "account", "login", "git-key", "nix-trusted"
+)
+#: Docker's data root. Its default place: asking the daemon (`docker info`) would start a
+#: socket-activated engine, which this command never does to a Docker it did not install.
+DOCKER_ROOT = "/var/lib/docker"
+#: A DNS name: what may be printed as this machine's name in the owner's next command.
+_HOST = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
 CONTAINER_MODES = ("none", "root-daemon")
 PRIVILEGES: tuple[Privilege, ...] = ("none", "full", "nopasswd", "allowlist")
 DEFAULT_TASKS = 4096
@@ -151,6 +183,193 @@ def _check_values(
     return allowed
 
 
+class _Report:
+    """What each step ended as, and whether any step this run tried failed."""
+
+    def __init__(self) -> None:
+        self.rows: dict[str, Step] = {}
+        self.failed = False
+
+    def add(self, step: Step) -> Step:
+        self.rows[step.name] = step
+        return step
+
+    def run(self, name: str, step: Callable[[], Step]) -> Step:
+        """Run one step. One that raises becomes its row and the run goes on: the
+        errors ``apply_one`` reports for an account, for the same reason."""
+        try:
+            return self.add(step())
+        except (DevbootError, OSError) as exc:
+            self.failed = True
+            return self.add(
+                Step(name, "needed", f"failed: {log.printable(str(exc), one_line=True)}")
+            )
+
+    def ok(self, name: str) -> bool:
+        return self.rows[name].state in ("ready", "installed")
+
+    def lines(self) -> list[str]:
+        out: list[str] = []
+        for name in ITEMS:
+            step = self.rows.get(name)
+            if step is None:
+                continue
+            detail = f" ({step.detail})" if step.detail else ""
+            if step.state == "needed":
+                out.append(f"  {name}: still needed: {step.detail}")
+                if step.fix:  # never an empty command
+                    out.append(f"      {step.fix}")
+            elif step.state == "installed":
+                out.append(f"  {name}: ready (set up now{': ' + step.detail if detail else ''})")
+            elif step.state == "ready":
+                out.append(f"  {name}: ready{detail}")
+            else:
+                out.append(f"  {name}: {step.state.replace('-', ' ')}{detail}")
+        return out
+
+
+def scheduler_paths(
+    user: ManagedUser, *, home: bool, docker: bool
+) -> tuple[list[str], list[str]]:
+    """(the paths whose disks get the scheduler, why one was left out).
+
+    Never a path inside the account's home, which the account controls: the directory
+    that holds the home, as root resolves it. It is given only when every directory and
+    link on the way is root's (``iso.chain_problem``), so its real path is root's too.
+    """
+    paths: list[str] = []
+    notes: list[str] = []
+    if home:
+        try:
+            where = pwd.getpwnam(user.name).pw_dir
+        except KeyError:  # not created yet (a dry run): where it will be made
+            where = reconcile.home_of(user)
+        parent = os.path.dirname(where)
+        problem = (
+            iso.chain_problem(parent) if os.path.isabs(where)
+            else f"its passwd home {where!r} is not an absolute path"
+        )
+        if problem is None:
+            paths.append(os.path.realpath(parent))
+        else:
+            notes.append(
+                f"the disk under {user.name}'s home was not looked at: "
+                f"{log.printable(problem, one_line=True)}"
+            )
+    if docker and os.path.lexists(DOCKER_ROOT):
+        paths.append(DOCKER_ROOT)
+    return paths, notes
+
+
+def _scheduler(
+    ctx: Ctx, user: ManagedUser, *, home: bool, docker: bool, more: tuple[str, ...] = ()
+) -> Step:
+    paths, notes = scheduler_paths(user, home=home, docker=docker)
+    step = bfq.ensure(ctx, paths)
+    notes = [*more, *notes]
+    if not notes:
+        return step
+    # A disk that was not looked at is not "ready", whatever the others are.
+    return replace(step, state="needed", detail="; ".join([*notes, step.detail]))
+
+
+def _login(ctx: Ctx, user: ManagedUser) -> Step:
+    """Who can log in to the account: a key of the owner's, or Tailscale SSH."""
+    keys = len(user.ssh_authorized_keys)
+    if keys:
+        return Step("login", "ready", f"{keys} authorized key{'s' if keys > 1 else ''}")
+    if tailscale.ssh_ready(ctx):
+        return Step("login", "ready", "Tailscale SSH")
+    why = {
+        "on": "Tailscale is not running (its SSH is turned on)",
+        "off": "Tailscale SSH is off",
+        "unknown": "whether Tailscale SSH is on is unknown",
+    }[tailscale.ssh_state(ctx)]
+    return Step(
+        "login", "needed", f"{user.name} has no authorized key and {why}",
+        f'sudo devboost runner --name {user.name} --ssh-key "$(cat ~/.ssh/id_ed25519.pub)"',
+    )
+
+
+def _host_name(ctx: Ctx) -> str:
+    """This machine's name for the owner's `runners add`: its Tailscale DNS name while
+    Tailscale is running, else its hostname. For the terminal only; never stored."""
+    ex = system_scoped(ctx.ex)
+    cli = next((p for p in tailscale.CLI_BINS if Path(p).exists()), "") or (
+        "tailscale" if ex.which("tailscale") else ""
+    )
+    if cli:
+        res = ex.run([cli, "status", "--json"])
+        try:
+            status = json.loads(res.stdout) if res.ok else None
+        except ValueError:
+            status = None
+        if isinstance(status, dict) and status.get("BackendState") == "Running":
+            me = status.get("Self")
+            name = me.get("DNSName") if isinstance(me, dict) else None
+            if isinstance(name, str) and _HOST.fullmatch(name.rstrip(".")):
+                return name.rstrip(".")
+    name = socket.gethostname()
+    return name if _HOST.fullmatch(name) else "<this-host>"
+
+
+def _account(
+    ctx: Ctx, user: ManagedUser, *, containers: str, docker_ok: bool, root: Path
+) -> tuple[Step, set[str]]:
+    """Create or converge the account; (its row, its groups). Raises when it could not."""
+    name = user.name
+    prune_stale_sudoers(ctx)  # before this account can be given a recycled uid
+    # What the account loses (sudo, the admin groups, the docker group) it loses in
+    # apply_user, before anything runs as it; apply_user says what it really removed,
+    # and on every run what sudo rights the account has from elsewhere.
+    if not apply_one(
+        ctx, user, bootstrap=lambda c, u: bootstrap(c, u, root=root),
+        drop_groups=("docker",) if containers == "none" else (), check_sudo=True,
+    ):
+        raise AccountsError(f"{name} could not be created or updated (the error is above)")
+    groups = um.groups_of(ctx, name)
+    if not user.enabled:
+        return Step(
+            "account", "needed", f"{name} is disabled and stays disabled",
+            f"sudo devboost accounts enable {name}",
+        ), groups
+    if containers == "root-daemon" and not docker_ok:
+        log.warn(
+            f"runner: {name} was not added to the docker group: Docker is not ready on "
+            "this machine (see below). Run this command again once it is."
+        )
+    elif containers == "root-daemon":
+        if "docker" not in groups:  # a second run changes nothing
+            if not ctx.ex.run(["usermod", "-aG", "docker", name], sudo=True).ok:
+                raise AccountsError(f"could not add {name} to the docker group")
+            groups.add("docker")
+        log.warn(
+            f"runner: {name} is in the docker group. That is root on this machine in practice."
+        )
+    return Step("account", "ready", name), groups
+
+
+def _restage(ctx: Ctx) -> None:
+    """Run this same command from the root-owned copy of the binary, when this process
+    is the frozen binary from somewhere else (an admin's ~/.local/bin).
+
+    Every step after this then runs from a file only root can replace: the git key step
+    and the account's bootstrap start a child that becomes the account, and refuse to
+    from anything else. The same staging call and executor as the bootstrap's own
+    hand-over (``bootstrap._hand_to_root``), with this run's own arguments, in the
+    caller's directory (a relative ``--root`` still means the same).
+    """
+    if getattr(sys, "_MEIPASS", None) is None or iso.runs_staged():
+        return
+    ex = RootExecutor(ctx.ex)
+    try:
+        staged = iso.stage_binary(ex)
+    except AccountsError as exc:
+        log.error(f"runner: {log.printable(str(exc), one_line=True)}. Nothing was changed.")
+        raise typer.Exit(1) from None
+    raise typer.Exit(ex.run([str(staged), *sys.argv[1:]], interactive=True).code)
+
+
 def _print_recipe(user: ManagedUser, containers: str, order: list[str]) -> None:
     sudo = "" if user.privilege == "none" else "  (sudo: a runner account does not need it)"
     docker = (
@@ -192,19 +411,31 @@ def provision(
     root: Path,
     module_order: Callable[[], list[str]],
 ) -> None:
-    """Create or converge the runner account *name*. Empty or 0 means "flag not given"."""
+    """Set this machine up as a runner with the account *name*. Empty or 0 means "flag
+    not given"."""
     # 1) the values, before any system call.
     tier = _check_values(
         name=name, ram=ram, cpu=cpu, disk=disk, tasks=tasks, ssh_keys=ssh_keys,
         containers=containers, privilege=privilege, sudo_commands=sudo_commands,
     )
-    if apply and not dry_run and os.geteuid() != 0:
-        # Said before anything is read or saved: the account, its caps and its sudo
-        # rights are root's to set, and its profile is installed by a process that drops
-        # from root to the account.
+    applying = apply and not dry_run
+    if applying and os.geteuid() != 0:
+        # Said before anything is read or saved: the machine-level steps, the account,
+        # its caps and its sudo rights are root's to set, and its profile is installed
+        # by a process that drops from root to the account.
         _refuse("runner: run it as root (`sudo devboost runner`)")
 
     # 2) the refusals, before anything is saved. Only reads from here to the save.
+    try:
+        admin = invoker.run_user_name()
+    except UnknownInvoker:
+        admin = ""  # sudo names a uid nobody has: no account is that one
+    if name == admin:
+        _refuse(
+            f"runner: {name} is the account you are running this as. A runner account "
+            "must never be the one that owns your files and the installed devboost. Pick "
+            "another --name. Nothing was changed."
+        )
     ctx = _ctx(force, dry_run)
     users = load_registry()
     if name in users.invalid:
@@ -227,16 +458,16 @@ def provision(
     present = um.exists(ctx, name)
     adopting = stored is None and present
     if adopting and not adopt:
+        # It may be somebody's daily user: taking it over is never suggested here.
         _refuse(
             f"runner: {name} already exists on this machine and is not managed by "
-            "dev-boost. Nothing was changed. Use another --name, or pass --adopt to take "
-            "it over (its sudo and docker rights will be set to what you ask for here)."
+            "dev-boost. It was left untouched. Pick another --name."
         )
-    if containers == "root-daemon" and not ctx.ex.which("dockerd"):
-        _refuse(
-            "runner: --containers root-daemon needs Docker installed on this machine "
-            "first (devboost install docker)"
-        )
+    if applying:
+        # From here every package install, by this process and by the ones it starts
+        # (the staged copy, the account's bootstrap), restarts no running service.
+        os.environ[pkg.KEEP_SERVICES_VAR] = "1"
+        _restage(ctx)
 
     # 3) the recipe. On a re-run a flag that was not given keeps the stored value, so
     # caps the owner lowered with `accounts edit` are never raised back to the defaults.
@@ -264,56 +495,124 @@ def provision(
         ]
         if changed:
             log.info(f"runner: {name} changes: {', '.join(changed)}")
-    if not user.ssh_authorized_keys:
-        log.warn(
-            f"runner: no --ssh-key given and no ~/.ssh/*.pub found: nobody can log in to "
-            f"{name} until a key is added (sudo devboost runner --name {name} "
-            '--ssh-key "$(cat ~/.ssh/id_ed25519.pub)")'
-        )
     if adopting:
         log.warn(
             f"runner: taking over {name}: its sudo and docker rights will be set to what "
             f"you ask for here (privilege {user.privilege}, containers {containers})"
         )
+    report = _Report()
+    with_docker = containers == "root-daemon"
+
+    def docker_step() -> Step:
+        if not with_docker:
+            return report.add(Step("docker", "skipped", "--containers none"))
+        return report.run("docker", lambda: docker.ensure(ctx))
+
     if dry_run:
+        # The recipe, then what each machine-level step finds: its own dry run.
         _print_recipe(user, containers, module_order())
+        report.run("nix", lambda: nix.ensure(ctx))
+        docker_step()
+        report.run(
+            "io-scheduler", lambda: _scheduler(ctx, user, home=True, docker=with_docker)
+        )
+        report.run("git-key", lambda: gitkey.ensure(ctx, name)[0])
+        report.run("tailscale", lambda: tailscale.ensure(ctx))
+        report.run("login", lambda: _login(ctx, user))
+        typer.echo(
+            "\n".join(["this machine (nothing is installed in a dry run):", *report.lines()])
+        )
+        if report.failed:
+            raise typer.Exit(1)
+        return
+    if not apply:
+        # 4a) --no-apply: the recipe is saved; nothing is installed, at any level.
+        users[name] = user
+        reconcile.save(ctx, users)
+        log.info(
+            f"runner: {name} saved, nothing applied or installed. Run devboost runner "
+            "again without --no-apply to set the machine up."
+        )
         return
 
-    # 4) save, then apply.
+    # 4) what the machine needs first, then the account, then what needs the account.
+    # Tailscale is last: its sign-in can wait for the owner.
+    report.run("nix", lambda: nix.ensure(ctx))
+    docker_step()
     users[name] = user
     reconcile.save(ctx, users)
     if user.privilege != "none":
         log.warn(f"runner: {name} has sudo ({user.privilege}). A runner account does not need it.")
-    if not apply:
-        log.info(
-            f"runner: {name} saved, nothing applied. Run devboost runner again without "
-            "--no-apply to create it."
+    groups: set[str] = set()
+    made = False  # the account is there and applied, enabled or not
+
+    def account() -> Step:
+        nonlocal groups, made
+        step, groups = _account(
+            ctx, user, containers=containers, root=root,
+            docker_ok=with_docker and report.ok("docker"),
         )
-        return
-    prune_stale_sudoers(ctx)  # before this account can be given a recycled uid
-    # What the account loses (sudo, the admin groups, the docker group) it loses in
-    # apply_user, before anything runs as it; apply_user says what it really removed,
-    # and on every run what sudo rights the account has from elsewhere.
-    if not apply_one(
-        ctx, user, bootstrap=lambda c, u: bootstrap(c, u, root=root),
-        drop_groups=("docker",) if containers == "none" else (), check_sudo=True,
-    ):
-        raise typer.Exit(1)
-    if not user.enabled:
-        log.warn(
-            f"runner: {name} is disabled and stays disabled (devboost accounts enable {name})"
-        )
-        return
-    if containers == "root-daemon":
-        if not ctx.ex.run(["usermod", "-aG", "docker", name], sudo=True).ok:
-            log.error(f"runner: could not add {name} to the docker group")
-            raise typer.Exit(1)
-        log.warn(
-            f"runner: {name} is in the docker group. That is root on this machine in practice."
-        )
-    log.info(
-        f"next, as the owner: 1) sign in to each agent CLI as {name} (claude auth login; "
-        f"codex login --device-auth)  2) give {name} git access to your projects  3) on "
-        f"your own machine: runners add <runner-name> {name}@<this-host>"
+        made = True
+        return step
+
+    report.run("account", account)
+    usable = report.ok("account")
+    no_account = () if made else (f"the disk under {name}'s home was not looked at: no account",)
+    report.run(
+        "io-scheduler",
+        lambda: _scheduler(ctx, user, home=made, docker=with_docker, more=no_account),
     )
-    log.info(f"review {name}'s caps for this machine: devboost accounts edit {name}")
+    key = ""
+
+    def git_key() -> Step:
+        nonlocal key
+        step, key = gitkey.ensure(ctx, name)
+        return step
+
+    def trusted() -> Step:
+        problem = nix.trusted_problem(ctx, name, groups)
+        if problem:
+            return Step("nix-trusted", "needed", problem)
+        return Step("nix-trusted", "ready", f"{name} is not a Nix trusted user")
+
+    if usable:
+        report.run("git-key", git_key)
+    else:
+        why = "the account is disabled" if made else "the account step failed"
+        report.add(Step("git-key", "needed", f"no key was made: {why}"))
+    if made:
+        report.run("nix-trusted", trusted)
+    else:
+        report.add(Step("nix-trusted", "needed", "not checked: the account step failed"))
+    report.run("tailscale", lambda: tailscale.ensure(ctx))
+    if made:
+        report.run("login", lambda: _login(ctx, user))
+    else:
+        report.add(Step("login", "needed", "the account step failed"))
+
+    # 5) what is ready, what is still the owner's, and the owner's next commands. Echoed,
+    # not logged: this machine's name goes to the terminal and nowhere else.
+    out = [f"runner: this machine, for the account {name}:", *report.lines()]
+    if key:
+        out += [
+            f"git access for {name}: add this public key where {name} should read from, "
+            "only as a read-only deploy key, one per project.",
+            f"  {key}",
+            f"  Never add it to your own account: the key belongs to {name}, which runs "
+            "code you did not write.",
+        ]
+    if usable:
+        out += [
+            "next, on your own machine:",
+            f"  runners add <name> {name}@{_host_name(ctx)}",
+            "  runners doctor <name>",
+        ]
+    typer.echo("\n".join(out))
+    if usable:
+        log.info(
+            f"sign in to each agent CLI as {name} yourself (claude auth login; "
+            "codex login --device-auth): this command never signs in for you"
+        )
+        log.info(f"review {name}'s caps for this machine: devboost accounts edit {name}")
+    if report.failed:
+        raise typer.Exit(1)
