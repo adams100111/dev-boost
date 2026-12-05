@@ -76,3 +76,25 @@ class Sequenced(FakeExecutor):
             if answers:
                 return answers.pop(0) if len(answers) > 1 else answers[0]
         return default
+
+
+#: The simulation a keep-mode apt install runs first (`pkg.Apt`), as the fakes see it.
+APT_SIM: tuple[str, ...] = ("env", "LC_ALL=C", "apt-get", "install", "-s")
+
+
+def apt_sim(
+    new: Sequence[str] = (), upgraded: Sequence[str] = (), removed: Sequence[str] = ()
+) -> Result:
+    """What `LC_ALL=C apt-get install -s` prints, built from apt's source (the formats
+    quoted in ``pkg.py``); not captured from a real machine."""
+    lines = [
+        "Reading package lists...", "Building dependency tree...",
+        "Reading state information...",
+        f"{len(upgraded)} upgraded, {len(new)} newly installed, "
+        f"{len(removed)} to remove and 3 not upgraded.",
+        *(f"Remv {name} [1.0-1]" for name in removed),
+        *(f"Inst {name} [1.0-1] (1.1-1 Ubuntu:24.04/noble-updates [arm64])" for name in upgraded),
+        *(f"Inst {name} (2.0-1 Ubuntu:24.04/noble [arm64])" for name in new),
+        *(f"Conf {name} (2.0-1 Ubuntu:24.04/noble [arm64])" for name in (*upgraded, *new)),
+    ]
+    return Result(0, stdout="\n".join(lines) + "\n")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,6 +57,7 @@ def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         monkeypatch.setattr(tailscale, name, rooted)
     monkeypatch.setattr(tailscale, "_terminal", lambda: False)
     monkeypatch.setattr(server, "secret", lambda ctx, field: None)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)  # `devboost runner` runs as root
     return tmp_path
 
 
@@ -185,7 +187,6 @@ def test_a_stopped_node_is_told_how_to_turn_ssh_on_afterwards(machine: Path) -> 
         "/usr/sbin/tailscaled",
         "/usr/lib/systemd/system/tailscaled.service",
         "/etc/systemd/system/snap.tailscale.tailscaled.service",
-        "/var/lib/tailscale",
         "/run/tailscale/tailscaled.sock",
         "/sys/class/net/tailscale0",
     ],
@@ -203,6 +204,28 @@ def test_a_trace_of_tailscale_without_its_cli_blocks_the_install(
     assert tailscale.ssh_ready(ctx) is False
     assert tailscale.ssh_state(ctx) == "unknown"
     assert ex.calls == []
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_the_leftovers_of_an_earlier_tailscale_are_named_and_left(
+    machine: Path, dry_run: bool
+) -> None:
+    """Only its state directory: no command, daemon, unit, socket or interface."""
+    where = _put(machine, "/var/lib/tailscale")
+    ex = Scripted()
+    step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex, dry_run=dry_run))
+    assert (step.state, step.fix) == ("needed", "")  # moving data is the owner's decision
+    assert "leftovers of an earlier install" in step.detail
+    assert "Nothing was installed over it" in step.detail
+    assert f"Moving {where} away" in step.detail
+    assert ex.calls == []
+
+
+def test_a_state_directory_beside_a_daemon_is_not_called_leftovers(machine: Path) -> None:
+    _put(machine, "/var/lib/tailscale")
+    where = _put(machine, "/usr/sbin/tailscaled")
+    step = tailscale.ensure(Ctx(os=UBUNTU, ex=Scripted()))
+    assert where in step.detail and "leftovers" not in step.detail
 
 
 def test_a_daemon_on_path_alone_blocks_the_install() -> None:
@@ -245,7 +268,9 @@ def test_absent_with_a_key_installs_and_joins_through_the_modules_key_file(
     up = ex.calls[5]
     assert ex.calls == [*INSTALL, up, STATUS, PREFS]  # download, then run: never curl | sh
     assert up[:4] == ["sudo", "tailscale", "up", "--ssh"]
-    assert len(up) == 5 and up[4].startswith("--auth-key=file:")
+    # It gives up after two minutes: a tailnet that approves machines by hand never
+    # reaches Running on its own, and `up` without a timeout waits for ever.
+    assert len(up) == 6 and up[4].startswith("--auth-key=file:") and up[5] == "--timeout=2m"
     assert not any("tskey-abc" in arg for c in ex.calls for arg in c)
     assert not Path(up[4].removeprefix("--auth-key=file:")).parent.exists()
     assert not ex.interactives[5]
@@ -290,6 +315,56 @@ def test_a_key_join_that_does_not_end_running_is_needed(
     assert (step.state, step.fix) == ("needed", "")
     assert step.detail.startswith("installed") and "NeedsMachineAuth" in step.detail
     assert ex.calls[6:] == [STATUS]
+
+
+@pytest.mark.parametrize(
+    ("state", "fix"), [("NeedsMachineAuth", ""), ("Starting", "tailscale status")]
+)
+def test_a_key_join_that_times_out_waiting_for_approval_is_needed(
+    monkeypatch: pytest.MonkeyPatch, state: str, fix: str
+) -> None:
+    _has_key(monkeypatch)
+    ex = Scripted(answers={
+        **MKTEMP, **_answers("tailscale", state), ("tailscale", "up"): Result(1),
+    })
+    step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex))
+    assert (step.state, step.fix) == ("needed", fix)
+    assert step.detail.startswith("installed") and state in step.detail
+    assert "admin console" in step.detail
+    assert ex.calls[6:] == [STATUS]
+
+
+@pytest.mark.parametrize(("state", "said"), [("NeedsMachineAuth", "admin console"),
+                                             ("NeedsLogin", "interrupted")])
+def test_ctrl_c_during_the_key_join_ends_the_step_not_the_run(
+    monkeypatch: pytest.MonkeyPatch, state: str, said: str
+) -> None:
+    _has_key(monkeypatch)
+    ex = Interrupted(answers={**MKTEMP, **_answers("tailscale", state)})
+    step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex))  # no KeyboardInterrupt comes out
+    assert step.state == "needed" and said in step.detail
+    assert "tskey-abc" not in step.detail + step.fix
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_without_root_nothing_is_installed(monkeypatch: pytest.MonkeyPatch, dry_run: bool) -> None:
+    """Never through a nested sudo: the step says it needs root."""
+    _has_key(monkeypatch)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    ex = Scripted()
+    step = tailscale.ensure(Ctx(os=UBUNTU, ex=ex, dry_run=dry_run))
+    assert (step.state, step.fix) == ("needed", "")
+    assert "must run as root" in step.detail
+    assert ex.calls == []
+
+
+def test_without_root_a_tailscale_that_is_there_is_still_reported(
+    machine: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    cli = _put(machine, "/usr/bin/tailscale")
+    ex = Scripted(answers=_answers(cli, "Running"))
+    assert tailscale.ensure(Ctx(os=UBUNTU, ex=ex)).state == "ready"
 
 
 def test_absent_without_a_key_runs_up_on_the_terminal(monkeypatch: pytest.MonkeyPatch) -> None:

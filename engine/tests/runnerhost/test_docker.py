@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import socket
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -9,11 +10,11 @@ import pytest
 
 from devboost.core.errors import InstallError
 from devboost.core.osinfo import OsInfo
-from devboost.exec.executor import Result
+from devboost.exec.executor import FakeExecutor, Result
 from devboost.exec.primitives import pkg
 from devboost.model import Ctx
 from devboost.runnerhost import docker
-from tests.scripted import Scripted, Sequenced
+from tests.scripted import APT_SIM, Scripted, Sequenced, apt_sim
 
 FEDORA = OsInfo("fedora", "fedora", "x86_64")
 UBUNTU = OsInfo("ubuntu", "debian", "aarch64", version_id="24.04", codename="noble")
@@ -32,6 +33,10 @@ ENABLE = ["sudo", "systemctl", "enable", "--now", "docker.service"]
 KEEP = ["DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_SUSPEND=1", "NEEDRESTART_MODE=l"]
 CE = ["docker-ce", "docker-ce-cli", "containerd.io", "docker-buildx-plugin",
       "docker-compose-plugin"]
+#: apt's simulation of an install that only adds packages.
+ADDS: dict[tuple[str, ...], list[Result]] = {APT_SIM: [apt_sim(new=CE)]}
+ARCH_PKGS = ["docker", "docker-buildx", "docker-compose"]
+ARCH_ABSENT: dict[tuple[str, ...], list[Result]] = {("pacman", "-Q"): [NO]}
 SHIM_QUERY = {
     "fedora": ["rpm", "-q", "podman-docker"],
     "debian": ["dpkg", "-s", "podman-docker"],
@@ -48,8 +53,11 @@ SHIM_FIX = {
 def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """An empty machine under tmp_path: the real one's Docker never leaks into a test."""
     monkeypatch.delenv(pkg.KEEP_SERVICES_VAR, raising=False)  # the caller did not set it
+    monkeypatch.setattr(os, "geteuid", lambda: 0)  # `devboost runner` runs as root
+    monkeypatch.setattr(pkg, "_NEEDRESTART_CONF", f"{tmp_path}/99-devboost.conf")
     for name in (
         "ENGINE_BINS", "CLI_BINS", "UNIT_DIRS", "SNAP_DIRS", "STATE_PATHS", "CONTAINERD_BINS",
+        "RUNC_BINS",
     ):
         rooted = tuple(f"{tmp_path}{p}" for p in getattr(docker, name))
         monkeypatch.setattr(docker, name, rooted)
@@ -124,16 +132,31 @@ def test_present_but_stopped_is_reported_with_the_command(machine: Path, dry_run
     assert ex.calls == [IS_SERVICE, IS_SOCKET]  # not enabled, not started, nothing installed
 
 
-@pytest.mark.parametrize("signal", ["/usr/bin/dockerd", "/var/lib/docker", "/etc/docker"])
-def test_stopped_docker_without_its_unit_file_gets_no_enable_command(
-    machine: Path, signal: str
-) -> None:
+def test_stopped_docker_without_its_unit_file_gets_no_enable_command(machine: Path) -> None:
     """`systemctl enable --now docker.service` cannot work where that unit does not exist."""
-    where = _put(machine, signal)
+    where = _put(machine, "/usr/bin/dockerd")
     ex = Scripted(answers={ACTIVE: DOWN})
     step = docker.ensure(Ctx(os=UBUNTU, ex=ex))
     assert (step.state, step.fix) == ("needed", "")
     assert where in step.detail and "not started" in step.detail
+    assert ex.calls == [IS_SERVICE, IS_SOCKET]
+
+
+@pytest.mark.parametrize("dirs", [["/var/lib/docker"], ["/etc/docker"],
+                                  ["/var/lib/docker", "/etc/docker"]])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_the_leftovers_of_an_earlier_docker_are_named_and_left(
+    machine: Path, dirs: list[str], dry_run: bool
+) -> None:
+    """Only a state directory: no binary, no unit, no socket. The owner is told what it
+    is and what lets this command install; moving data away is theirs to decide."""
+    found = [_put(machine, d) for d in dirs]
+    ex = Scripted(answers={ACTIVE: DOWN})
+    step = docker.ensure(Ctx(os=UBUNTU, ex=ex, dry_run=dry_run))
+    assert (step.state, step.fix) == ("needed", "")
+    assert "leftovers of an earlier install" in step.detail
+    assert "Nothing was installed over" in step.detail
+    assert all(f"move {path} away" in step.detail for path in found)
     assert ex.calls == [IS_SERVICE, IS_SOCKET]
 
 
@@ -187,7 +210,7 @@ def test_stopped_snap_docker_is_reported_with_the_snap_command(
         "/etc/systemd/system/containerd.service",
     ],
 )
-@pytest.mark.parametrize("os_info", [UBUNTU, DEBIAN, FEDORA, ARCH])
+@pytest.mark.parametrize("os_info", [UBUNTU, DEBIAN, FEDORA])
 @pytest.mark.parametrize("dry_run", [False, True])
 def test_a_containerd_only_machine_gets_no_docker(
     machine: Path, signal: str, os_info: OsInfo, dry_run: bool
@@ -207,7 +230,75 @@ def test_containerd_on_path_alone_blocks_the_install() -> None:
     assert ex.calls == []
 
 
+@pytest.mark.parametrize("signal", [
+    "/usr/bin/runc", "/usr/sbin/runc", "/usr/local/sbin/runc", "/usr/local/bin/runc",
+])
+@pytest.mark.parametrize("os_info", [UBUNTU, DEBIAN, FEDORA])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_machine_with_its_own_runc_gets_no_docker(
+    machine: Path, signal: str, os_info: OsInfo, dry_run: bool
+) -> None:
+    """containerd.io Conflicts/Replaces runc (deb) and Obsoletes/Conflicts it (rpm)."""
+    where = _put(machine, signal)
+    ex = Scripted()
+    step = docker.ensure(Ctx(os=os_info, ex=ex, dry_run=dry_run))
+    assert (step.state, step.fix) == ("needed", "")
+    assert "would replace this machine's runc" in step.detail and where in step.detail
+    assert "nothing was installed" in step.detail
+    assert ex.calls == []
+
+
+@pytest.mark.parametrize("signal", ["/usr/bin/containerd", "/usr/bin/runc"])
+def test_arch_is_not_stopped_by_its_own_containerd_or_runc(machine: Path, signal: str) -> None:
+    """Arch's docker package depends on the distro's containerd and runc: nothing of
+    theirs is replaced."""
+    _put(machine, signal)
+    ex = Sequenced(seq=dict(ARCH_ABSENT))
+    assert docker.ensure(Ctx(os=ARCH, ex=ex)).state == "installed"
+
+
 # ── a `docker` command without an engine ─────────────────────────────────────
+@pytest.mark.parametrize("os_info", [FEDORA, UBUNTU])
+def test_podmans_linked_socket_is_not_a_docker_engine(machine: Path, os_info: OsInfo) -> None:
+    """podman-docker's tmpfiles entry links /run/docker.sock to Podman's socket, which
+    is live while podman.socket is active."""
+    _put(machine, "/usr/bin/docker")
+    run = machine / "run"
+    (run / "podman").mkdir(parents=True)
+    cwd = os.getcwd()
+    os.chdir(run / "podman")  # AF_UNIX names are short: bind by a relative name
+    try:
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.bind("podman.sock")
+            (run / "docker.sock").symlink_to(run / "podman" / "podman.sock")
+            ex = Scripted(answers={ACTIVE: DOWN})
+            step = docker.ensure(Ctx(os=os_info, ex=ex))
+    finally:
+        os.chdir(cwd)
+    assert (step.state, step.fix) == ("needed", SHIM_FIX[os_info.family])
+    assert "Podman's shim" in step.detail
+    assert ex.calls == [SHIM_QUERY[os_info.family]]
+
+
+def test_a_linked_socket_alone_does_not_count_as_docker(machine: Path) -> None:
+    (machine / "run").mkdir()
+    (machine / "run" / "docker.sock").symlink_to(machine / "run" / "elsewhere.sock")
+    ex = Scripted()
+    assert docker.ensure(Ctx(os=FEDORA, ex=ex, dry_run=True)).state == "would-install"
+    assert ex.calls == []
+
+
+def test_a_client_on_a_system_without_a_package_manager_gets_its_own_message(
+    machine: Path,
+) -> None:
+    where = _put(machine, "/usr/local/bin/docker")
+    ex = Scripted()
+    step = docker.ensure(Ctx(os=OsInfo("plan9", "plan9", "x86_64"), ex=ex))
+    assert step.state == "needed" and where in step.detail
+    assert "upgrade the existing client" in step.detail
+    assert ex.calls == []
+
+
 @pytest.mark.parametrize("os_info", [FEDORA, UBUNTU, ARCH])
 @pytest.mark.parametrize("dry_run", [False, True])
 def test_a_podman_shim_is_left_and_the_owner_gets_the_remove_command(
@@ -248,6 +339,33 @@ def test_absent_on_fedora_installs_enables_and_starts() -> None:
     assert rest == [ENABLE, IS_SERVICE]
 
 
+def test_the_whole_install_runs_on_the_system_path() -> None:
+    """Never a helper from a home's ~/.local/bin: every command of the install goes
+    through the system-scoped executor, as the lookups do."""
+
+    class Homes(FakeExecutor):
+        def __init__(self) -> None:
+            super().__init__(present={"omarchy-pkg-add"})  # one in a home's ~/.local/bin
+            self.system = Sequenced(seq=dict(ARCH_ABSENT))
+
+        def system_scoped(self) -> Sequenced:
+            return self.system
+
+    ex = Homes()
+    assert docker.ensure(Ctx(os=ARCH, ex=ex)).state == "installed"
+    assert ex.calls == []
+    assert ex.system.calls[3:] == [
+        ["sudo", "pacman", "-S", "--needed", "--noconfirm", *ARCH_PKGS], ENABLE, IS_SERVICE,
+    ]
+
+
+def test_arch_never_installs_through_the_omarchy_helper() -> None:
+    """It calls `sudo` itself: a root login without sudo could not use it."""
+    ex = Sequenced(present={"omarchy-pkg-add"}, seq=dict(ARCH_ABSENT))
+    assert docker.ensure(Ctx(os=ARCH, ex=ex)).state == "installed"
+    assert not any(c[0] == "omarchy-pkg-add" for c in ex.calls)
+
+
 def _apt_calls(base: str) -> list[list[str]]:
     key = (
         "mkdir -p /etc/apt/keyrings && "
@@ -258,15 +376,16 @@ def _apt_calls(base: str) -> list[list[str]]:
         ["sudo", "sh", "-c", key],
         ["sudo", "tee", "/etc/apt/sources.list.d/download-docker-com.list"],
         ["sudo", "apt-get", "update"],
+        ["sudo", *APT_SIM, *CE],  # first asked what it would do
         # No needrestart drop-in, and the hook is told not to run: nothing is restarted.
-        ["sudo", "env", *KEEP, "apt-get", "install", "-y", *CE],
+        ["sudo", "env", *KEEP, "apt-get", "install", "-y", "--no-remove", *CE],
         ENABLE,
         IS_SERVICE,
     ]
 
 
 def test_absent_on_ubuntu_installs_the_ce_packages_without_restarting_services() -> None:
-    ex = WithStdin()
+    ex = WithStdin(seq=dict(ADDS))
     assert docker.ensure(Ctx(os=UBUNTU, ex=ex)).state == "installed"
     assert ex.calls == _apt_calls("ubuntu")
     assert ex.stdins[1] == (
@@ -277,7 +396,7 @@ def test_absent_on_ubuntu_installs_the_ce_packages_without_restarting_services()
 
 
 def test_absent_on_debian_proper_uses_dockers_debian_repo() -> None:
-    ex = WithStdin()
+    ex = WithStdin(seq=dict(ADDS))
     assert docker.ensure(Ctx(os=DEBIAN, ex=ex)).state == "installed"
     assert ex.calls == _apt_calls("debian")
     assert ex.stdins[1] == (
@@ -286,10 +405,34 @@ def test_absent_on_debian_proper_uses_dockers_debian_repo() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("sim", "why"),
+    [
+        (apt_sim(new=CE, upgraded=["libseccomp2"]), "would upgrade: libseccomp2"),
+        (apt_sim(new=CE, removed=["runc"]), "would remove: runc"),
+        (Result(0, stdout="something else\n"), "could not be checked"),
+    ],
+)
+def test_an_install_that_would_touch_an_installed_package_is_not_run(
+    sim: Result, why: str
+) -> None:
+    ex = Sequenced(seq={APT_SIM: [sim]})
+    step = docker.ensure(Ctx(os=UBUNTU, ex=ex))
+    assert (step.state, step.fix) == ("needed", "")
+    assert step.detail.startswith("installing Docker ") and why in step.detail
+    assert step.detail.endswith("nothing was installed")
+    assert not any("--no-remove" in c for c in ex.calls)  # the install itself never ran
+    assert ENABLE not in ex.calls
+    # The source this run added is taken back.
+    assert ex.calls[-1][:3] == ["sudo", "rm", "-f"]
+    assert "/etc/apt/sources.list.d/download-docker-com.list" in ex.calls[-1]
+
+
 def test_absent_on_arch_installs_from_extra() -> None:
-    ex = Sequenced()
+    ex = Sequenced(seq=dict(ARCH_ABSENT))
     assert docker.ensure(Ctx(os=ARCH, ex=ex)).state == "installed"
     assert ex.calls == [
+        *(["pacman", "-Q", name] for name in ARCH_PKGS),  # only what is absent is asked for
         ["sudo", "pacman", "-S", "--needed", "--noconfirm", "docker", "docker-buildx",
          "docker-compose"],
         ENABLE,
@@ -298,7 +441,7 @@ def test_absent_on_arch_installs_from_extra() -> None:
 
 
 def test_a_second_run_after_an_install_changes_nothing(machine: Path) -> None:
-    assert docker.ensure(Ctx(os=UBUNTU, ex=Sequenced())).state == "installed"
+    assert docker.ensure(Ctx(os=UBUNTU, ex=Sequenced(seq=dict(ADDS)))).state == "installed"
     for left in ("/usr/bin/dockerd", "/usr/bin/docker", "/usr/lib/systemd/system/docker.service"):
         _put(machine, left)  # what the packages put on the machine
     ex = Scripted()
@@ -326,3 +469,60 @@ def test_dry_run_installs_nothing(os_info: OsInfo) -> None:
     step = docker.ensure(Ctx(os=os_info, ex=ex, dry_run=True))
     assert step.state == "would-install"
     assert ex.calls == []
+
+
+# ── who runs it, and where ───────────────────────────────────────────────────
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_without_root_nothing_is_installed(monkeypatch: pytest.MonkeyPatch, dry_run: bool) -> None:
+    """Never through a nested sudo: the step says it needs root."""
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    ex = Scripted()
+    step = docker.ensure(Ctx(os=UBUNTU, ex=ex, dry_run=dry_run))
+    assert (step.state, step.fix) == ("needed", "")
+    assert "must run as root" in step.detail
+    assert ex.calls == []
+
+
+def test_without_root_a_docker_that_is_there_is_still_reported(
+    machine: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    _put(machine, "/usr/bin/dockerd")
+    ex = Scripted()
+    assert docker.ensure(Ctx(os=UBUNTU, ex=ex)).state == "ready"
+    assert ex.calls == [IS_SERVICE]
+
+
+@pytest.mark.parametrize(
+    "os_info",
+    [
+        OsInfo("plan9", "plan9", "x86_64"),
+        OsInfo("scientific", "fedora", "x86_64", id_like=("rhel", "centos", "fedora")),
+    ],
+)
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_system_docker_has_no_install_for_is_said_also_by_a_dry_run(
+    os_info: OsInfo, dry_run: bool
+) -> None:
+    ex = Scripted()
+    step = docker.ensure(Ctx(os=os_info, ex=ex, dry_run=dry_run))
+    assert (step.state, step.fix) == ("needed", "")
+    assert os_info.distro in step.detail and "no Docker engine install" in step.detail
+    assert ex.calls == []
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_needrestart_drop_in_left_by_devboost_install_is_made_visible(
+    machine: Path, dry_run: bool
+) -> None:
+    """Not removed (not this command's call), but said."""
+    conf = machine / "99-devboost.conf"
+    conf.write_text("$nrconf{restart} = 'a';\n", encoding="utf-8")
+    _put(machine, "/usr/bin/dockerd")
+    ex = Scripted()
+    step = docker.ensure(Ctx(os=UBUNTU, ex=ex, dry_run=dry_run))
+    assert step.state == "ready"
+    assert step.detail.endswith(
+        f". An earlier devboost install left apt set to restart services automatically: {conf}"
+    )
+    assert conf.exists() and ex.calls == [IS_SERVICE]
