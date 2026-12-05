@@ -253,8 +253,34 @@ gs_on_signal() {
   exit "$1"
 }
 
+# gs_quote WORD… — the words as one shell line that pastes back unchanged.
+gs_quote() {
+  local out="" word
+  for word in "$@"; do out="${out}$(printf '%q' "$word") "; done
+  printf '%s' "${out% }"
+}
+
+# gs_runner_sudo_ready BIN ARG… — checked before `exec sudo`, so a machine that cannot
+# run it ends with a clear line instead of sudo's own error: no sudo at all (a fresh
+# Debian with a root password), or a sudo that needs a password and no terminal to ask on
+# (`ssh host 'curl … | bash -s -- runner'`).
+gs_runner_sudo_ready() {
+  local inner
+  if ! command -v sudo >/dev/null 2>&1; then
+    inner="$(gs_quote "$@" | sed "s/'/'\\\\''/g")"
+    gs_err "sudo is not installed — as root, run:"
+    gs_err "  su -c '${inner}'"
+    return 1
+  fi
+  if ! sudo -n true 2>/dev/null && [ ! -t 0 ] && ! ( : <"$GS_TTY" ) 2>/dev/null; then
+    gs_err "sudo needs your password and there is no terminal to ask on — connect with" \
+      "ssh -t (or open a terminal) and re-run"
+    return 1
+  fi
+}
+
 gs_main() {
-  local os arch tmp profiles bindir link rc first
+  local os arch tmp profiles bindir link rc first names
   gs_check_base || return 1
   os="$(gs_os)" || return 1
 
@@ -393,11 +419,18 @@ gs_main() {
   if [ "$first" = "runner" ]; then
     shift
     if [ "$(id -u)" = 0 ]; then
-      gs_err "running: devboost runner $*"
+      gs_err "running: devboost runner $(gs_quote "$@")"
       exec "${GS_PREFIX}/bin/devboost" runner "$@"
     fi
-    gs_err "running: sudo devboost runner $*   (sudo may ask for your password)"
-    exec sudo "${GS_PREFIX}/bin/devboost" runner "$@"
+    gs_runner_sudo_ready "${GS_PREFIX}/bin/devboost" runner "$@" || return 1
+    gs_err "running: sudo devboost runner $(gs_quote "$@")   (sudo may ask for your password)"
+    # env_reset drops DEVBOOST_*: pass those names (only the set ones), as accounts
+    # bootstrap's hand-off does, so this path reads the same settings as the root path.
+    names="$(compgen -e DEVBOOST_ | sort | paste -sd, - || true)"
+    if [ -n "$names" ]; then
+      exec sudo "--preserve-env=${names}" -- "${GS_PREFIX}/bin/devboost" runner "$@"
+    fi
+    exec sudo -- "${GS_PREFIX}/bin/devboost" runner "$@"
   fi
   if [ "$#" -eq 0 ]; then
     gs_err "running: devboost install   (default profile for this OS)"
@@ -422,3 +455,5 @@ gs_main() {
 if ! (return 0 2>/dev/null); then
   gs_main "$@"
 fi
+# Nothing may be appended after the final `fi`: under `curl | bash` the child sees EOF on
+# stdin only because bash has parsed the whole script before gs_main runs.
