@@ -351,7 +351,10 @@ def test_agent_cli_pins_in_the_live_catalog() -> None:
 # nix-installer pin (the Determinate Systems installer `devboost runner` runs as root)
 # ---------------------------------------------------------------------------
 
-_NIX_SHA = '[nix-installer.sha256]\nx86_64 = "' + "a" * 64 + '"\naarch64 = "' + "b" * 64 + '"\n'
+_NIX_SHA = (
+    '[nix-installer.sha256]\nx86_64 = "' + "a" * 64 + '"\naarch64 = "' + "b" * 64 + '"\n'
+    '"aarch64-darwin" = "' + "d" * 64 + '"\n'
+)
 
 
 def _nix_pin_from(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block: str) -> object:
@@ -376,7 +379,8 @@ def test_nix_installer_pin_reads_the_block(tmp_path: Path, monkeypatch: pytest.M
 
     block = '\n[nix-installer]\nversion = "3.24.5"\n' + _NIX_SHA
     assert _nix_pin_from(tmp_path, monkeypatch, block) == NixInstallerSpec(
-        version="3.24.5", sha256={"x86_64": "a" * 64, "aarch64": "b" * 64}
+        version="3.24.5",
+        sha256={"x86_64": "a" * 64, "aarch64": "b" * 64, "aarch64-darwin": "d" * 64},
     )
     # the block is not an OS entry
     assert "nix-installer" not in load_catalog(tmp_path / "catalog.toml")
@@ -393,6 +397,8 @@ def test_nix_installer_pin_reads_the_block(tmp_path: Path, monkeypatch: pytest.M
         '\n[nix-installer]\nversion = "3.24.5"\nurl = "https://example.invalid/nix"\n' + _NIX_SHA,
         '\n[nix-installer]\nversion = "3.24.5"\n',  # no digests: nothing to verify against
         '\n[nix-installer]\nversion = "3.24.5"\n' + _NIX_SHA.split("aarch64")[0],  # one arch
+        # no macOS digest: a Mac would have nothing to verify against
+        '\n[nix-installer]\nversion = "3.24.5"\n' + _NIX_SHA.split('"aarch64-darwin"')[0],
         '\n[nix-installer]\nversion = "3.24.5"\n' + _NIX_SHA.replace("a" * 64, "A" * 64),
         '\n[nix-installer]\nversion = "3.24.5"\n' + _NIX_SHA.replace("a" * 64, "a" * 63),
         '\n[nix-installer]\nversion = "3.24.5"\n' + _NIX_SHA + 'riscv64 = "' + "c" * 64 + '"\n',
@@ -410,5 +416,6 @@ def test_nix_installer_pin_in_the_live_catalog() -> None:
 
     pin = nix_installer_pin()
     assert re.fullmatch(r"\d+\.\d+\.\d+", pin.version)
-    assert set(pin.sha256) == {"x86_64", "aarch64"}
+    assert set(pin.sha256) == {"x86_64", "aarch64", "aarch64-darwin"}
     assert all(re.fullmatch(r"[0-9a-f]{64}", d) for d in pin.sha256.values())
+

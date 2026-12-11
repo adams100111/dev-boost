@@ -28,13 +28,18 @@ orca-box = ["orca-ide","orca-serve"]
 # the launchd timers install like everything else as of M4; M5 appends "macos-desktop".
 macos = ["base","cli","shell","editors","python","web","laravel","dotnet","data",
          "devops","react-native","apps","dev-hygiene","remote","claude","codex","pi",
-         "macos-desktop"]
+         "macos-desktop","devenv"]
 # macOS desktop layer (M5, spec §2/§9): snapshot-and-revert defaults, the open-files
 # limit + firewall + Time Machine sweep, launcher/menu-bar/window apps, and Quick Look.
 # `default-apps` (duti) was dropped — code files open in Zed via `Utiluti` (M5-D2).
 macos-desktop = ["macos-defaults","macos-limits","macos-firewall","timemachine-exclusions",
                  "stats","raycast","aerospace","alt-tab","thaw","monitorcontrol","keka",
                  "quicklook"]
+# devenv — multi-user Nix + devenv + devenv's binary cache in the daemon (no trusted users).
+# Default on macOS (in `macos` above); opt-in on Linux: `devboost install devenv`. Nix is a
+# large, machine-wide install, so `full`/`omarchy` do not pull it in. The `nix` module shares
+# the runner's pinned installer, so a later `devboost runner` finds the daemon ready.
+devenv = ["nix","devenv-cli"]
 # ios — opt-in Xcode + iOS simulator runtime (M5, spec §2). Kept out of `macos`/`full`:
 # the Xcode download is 10 GB+ and needs an interactive Apple ID sign-in (D19).
 ios = ["xcode","ios-tooling"]

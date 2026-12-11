@@ -120,8 +120,9 @@ enrollment on NVIDIA when Secure Boot is on.
 | `gnome-theme` | `gnome-theme-bundle` |
 | `hardware-nvidia` | `nvidia-akmod`, `cuda`, `libva-nvidia-driver`, `secureboot-mok`, `nvidia-resign-service`, `nvidia-container-toolkit`, `nvidia-driver-ubuntu` |
 | `ios` | `xcode`, `ios-tooling` |
+| `devenv` | `nix`, `devenv-cli` (default on macOS, opt-in on Linux) |
 | `laravel` | `ddev`, `ddev-remote`, `laravel-lsp` |
-| `macos` | `base`, `cli`, `shell`, `editors`, `python`, `web`, `laravel`, `dotnet`, `data`, `devops`, `react-native`, `apps`, `dev-hygiene`, `remote`, `claude`, `codex`, `pi`, `macos-desktop` |
+| `macos` | `base`, `cli`, `shell`, `editors`, `python`, `web`, `laravel`, `dotnet`, `data`, `devops`, `react-native`, `apps`, `dev-hygiene`, `remote`, `claude`, `codex`, `pi`, `macos-desktop`, `devenv` |
 | `macos-desktop` | `macos-defaults`, `macos-limits`, `macos-firewall`, `timemachine-exclusions`, `stats`, `raycast`, `aerospace`, `alt-tab`, `thaw`, `monitorcontrol`, `keka`, `quicklook` |
 | `macos-extras` | `maccy`, `ollama-app`, `lm-studio`, `pearcleaner`, `keycastr`, `linearmouse`, `android-studio`, `expo-orbit`, `herd`, `wezterm` |
 | `multimedia` | `ffmpeg-full`, `codecs`, `va-hwaccel`, `openh264`, `ffmpeg-ubuntu`, `codecs-ubuntu` |
@@ -201,6 +202,8 @@ enrollment on NVIDIA when Secure Boot is on.
 | `docker-build-gc` | base | Cap Docker's build cache (daemon.json builder.gc) so it can't fill the disk. |
 | `dotfiles` | shell | Apply the in-repo chezmoi dotfiles source. |
 | `dotnet-lsp` | dotnet | csharp-ls + csharpier (dotnet global tools). |
+| `nix` | devenv | Multi-user Nix: the pinned Determinate installer the runner uses, run through sudo; an existing Nix is reported, never installed over. |
+| `devenv-cli` | devenv | devenv in your Nix profile + devenv.cachix.org in the daemon's config (no trusted users). Per project: `.envrc` with `eval "$(devenv direnvrc)"` and `use devenv`. |
 | `dotnet-sdk` | dotnet | .NET 10 LTS SDK. |
 | `duf` | cli |  |
 | `dust` | cli |  |
