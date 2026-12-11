@@ -250,7 +250,7 @@ def test_ssh_proof_locked_when_encrypted_and_agent_empty(ssh_dir: Path) -> None:
     assert gha.ssh_proof(ctx) == SshProof(False, reason="locked")
 
 
-def test_ssh_proof_denied_when_encrypted_but_agent_holds_keys(ssh_dir: Path) -> None:
+def test_ssh_proof_denied_when_encrypted_and_agent_holds_this_key(ssh_dir: Path) -> None:
     _with_key(ssh_dir)
     ctx, _ = _ctx({
         _ssh(ssh_dir): _DENIED,
@@ -258,6 +258,18 @@ def test_ssh_proof_denied_when_encrypted_but_agent_holds_keys(ssh_dir: Path) -> 
         ("ssh-add", "-l"): Result(0, stdout=_FP),
     })
     assert gha.ssh_proof(ctx) == SshProof(False, reason="denied")
+
+
+def test_ssh_proof_locked_when_agent_holds_only_other_keys(ssh_dir: Path) -> None:
+    # IdentitiesOnly offers only the machine key: another key in the agent does not count.
+    _with_key(ssh_dir)
+    other = "256 SHA256:OtherAccountKey dits-sa@laptop (ED25519)\n"
+    ctx, _ = _ctx({
+        _ssh(ssh_dir): _DENIED,
+        ("ssh-keygen", "-y"): _LOCKED,
+        ("ssh-add", "-l"): Result(0, stdout=other),
+    })
+    assert gha.ssh_proof(ctx) == SshProof(False, reason="locked")
 
 
 # --- gh: status, login, scope ----------------------------------------------------------

@@ -77,7 +77,8 @@ def ensure_key(ctx: Ctx, *, interactive: bool) -> KeyInfo:
 
     *interactive*: ssh-keygen gets the terminal and asks the passphrase itself;
     otherwise the key gets an empty passphrase (unattended, as ssh-setup always did).
-    Raises InstallError when ssh-keygen fails.
+    Raises InstallError when ssh-keygen fails, GithubError when the key (existing or just
+    made) cannot be read.
     """
     existing = key_info(ctx)
     if existing is not None:
@@ -161,10 +162,11 @@ class SshProof:
     reason: Literal["", "locked", "denied", "hostkey", "other"] = ""
 
 
-def _agent_empty(ctx: Ctx) -> bool:
-    # ssh-add(1): exit 1 = the agent holds no identities, 2 = no agent to ask. Either way
-    # an encrypted key cannot have been offered.
-    return ctx.ex.run(["ssh-add", "-l"]).code in (1, 2)
+def _agent_holds(ctx: Ctx, fingerprint: str) -> bool:
+    # `ssh-add -l` lines: "<bits> <fingerprint> <comment> (<type>)"; exit 1 = no identities,
+    # 2 = no agent. Other keys do not count: IdentitiesOnly offers only the machine key.
+    res = ctx.ex.run(["ssh-add", "-l"])
+    return res.ok and any(fingerprint in line.split() for line in res.stdout.splitlines())
 
 
 def ssh_proof(ctx: Ctx) -> SshProof:
@@ -179,7 +181,7 @@ def ssh_proof(ctx: Ctx) -> SshProof:
         return SshProof(True, hi.group(1))
     if "Permission denied (publickey)" in out:
         info = key_info(ctx)
-        if info is not None and info.encrypted and _agent_empty(ctx):
+        if info is not None and info.encrypted and not _agent_holds(ctx, info.fingerprint):
             return SshProof(False, reason="locked")
         return SshProof(False, reason="denied")
     if "Host key verification failed" in out:
