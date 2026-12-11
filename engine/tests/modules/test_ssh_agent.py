@@ -261,7 +261,7 @@ def test_env_files_written_atomically_with_mode_0644(
         replaced.append(str(dst))
         real_replace(src, dst)
 
-    monkeypatch.setattr(agent.os, "replace", spy)
+    monkeypatch.setattr(os, "replace", spy)
     old = os.umask(0o077)
     try:
         agent.ensure_agent(_ctx(answers={SHOW: LOADED, CAT: Result(0, stdout=UBUNTU_SOCKET)}))
