@@ -117,14 +117,15 @@ token cannot list keys (a fine-grained PAT without the SSH-key permission), it s
 - `sudo loginctl enable-linger <user>`, so the agent outlives the SSH session and serves background jobs.
 - `~/.config/environment.d/50-devboost-ssh-agent.conf` with
   `SSH_AUTH_SOCK=${XDG_RUNTIME_DIR}/openssh_agent`, so systemd user services (e.g. the pass sync timer) see it.
-- The shell fragments export the same `SSH_AUTH_SOCK` when it is unset and the socket exists, so herdr panes and
-  every interactive shell use it.
+- The shell fragments always set `SSH_AUTH_SOCK` to the machine's socket (never a forwarded one, even when one is
+  already set), so herdr panes and every interactive shell use it.
 - Unlock now: `ssh-add` once.
 - **After a reboot:** the owner's first *login* session finds the key encrypted and the agent empty
   (`ssh-add -l` against the machine's own socket), and asks once: `Unlock your GitHub key for agents? [Y/n]` →
   `ssh-add`. *(Author's call, from the builder check.)* "Login session" means a login shell on a TTY (an SSH
   session or the console), never a sub-shell: herdr panes, tmux windows, `wt` shells and agent-spawned shells are
-  never asked, so an agent can never hang on it. Declining is remembered until the next boot by a marker in
+  never asked, so an agent can never hang on it. A login shell on a TTY is not enough by itself, because tmux opens
+  every window as one: the prompt is also skipped when `TMUX` or `HERDR_ENV` is set or `SHLVL` is greater than 1. Declining is remembered until the next boot by a marker in
   `$XDG_RUNTIME_DIR`; `devboost github unlock` works any time.
 - **The machine's own agent, always.** `unlock`, `status` and the shell fragments use the machine's socket
   (`$XDG_RUNTIME_DIR/openssh_agent`), never a forwarded one: a key added to a forwarded agent leaves with the SSH
