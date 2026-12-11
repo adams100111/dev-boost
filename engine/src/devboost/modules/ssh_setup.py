@@ -167,11 +167,11 @@ class SshSetup(Module):
             info = gha.key_info(ctx)
             if info is None:
                 return  # keygen deferred to a real run; nothing to register yet
-            reg = gha.registration(ctx, data["GITHUB_PAT"], info)
+            on_account = _report(ctx, gha.registration(ctx, data["GITHUB_PAT"], info))
         except GithubError as exc:
             log.warn(f"ssh-setup: GitHub key check failed ({exc}) — will retry on next run")
             return  # non-blocking
-        if _report(ctx, reg):
+        if on_account:
             marker = _state_marker()
             marker.parent.mkdir(parents=True, exist_ok=True)
             marker.touch()

@@ -179,3 +179,24 @@ def test_ensure_block_switches_os_in_place() -> None:
     linux = ssh_setup._ensure_block(mac, mac=False)
     assert "UseKeychain" not in linux and linux.count("# BEGIN devboost-managed") == 1
     assert linux.startswith("Host a\n")
+
+
+def test_ssh_setup_proof_failure_never_stops_the_install(
+    home: Path, monkeypatch: pytest.MonkeyPatch, said: list[str]
+) -> None:
+    _registers_as(monkeypatch, gha.Registration("unlisted", reason="no scope"))
+
+    def unreadable(ctx: Ctx) -> gha.SshProof:
+        raise GithubError("cannot read the machine key: bad permissions")
+
+    monkeypatch.setattr(gha, "ssh_proof", unreadable)
+    ctx = _ctx()
+    SshSetup().install(ctx)  # does not raise
+    assert any("cannot read the machine key" in s and "retry" in s for s in said)
+    assert SshSetup().verify(ctx) is False
+
+
+def test_ensure_block_twice_on_macos_keeps_one_use_keychain() -> None:
+    twice = ssh_setup._ensure_block(ssh_setup._ensure_block("", mac=True), mac=True)
+    assert twice.count("UseKeychain yes") == 1
+    assert twice.count("IgnoreUnknown UseKeychain") == 1

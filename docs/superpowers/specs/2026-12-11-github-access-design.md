@@ -131,9 +131,10 @@ token cannot list keys (a fine-grained PAT without the SSH-key permission), it s
   (`$XDG_RUNTIME_DIR/openssh_agent`), never a forwarded one: a key added to a forwarded agent leaves with the SSH
   session and background jobs never see it. In agent mode the fragment sets `SSH_AUTH_SOCK` to the machine's
   socket. *(Author's call: the owner's ssh config sets no `ForwardAgent`.)*
-- **Every Linux family.** Use the distro's `ssh-agent.socket` user unit when it is there (Ubuntu, F7); where it is
-  not, dev-boost writes its own user unit listening on the same `%t/openssh_agent`, so `environment.d` and the
-  fragments name one path everywhere. *(Builder: check what Fedora's and Arch's openssh packages ship.)*
+- **Every Linux family.** Ubuntu uses the distro's `ssh-agent.socket` user unit, which listens on `%t/openssh_agent`
+  (F7). Fedora and Arch ship that unit on `%t/ssh-agent.socket`, so there dev-boost runs its own
+  `devboost-ssh-agent.service` on `%t/openssh_agent` and leaves the distro socket alone: `environment.d` and the
+  fragments name one path everywhere.
 
 **macOS:** the managed `~/.ssh/config` block gains `UseKeychain yes`, and `ssh-add --apple-use-keychain` runs once;
 from then on macOS unlocks it at login by itself (F8). No prompt, no command.

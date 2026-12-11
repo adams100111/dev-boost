@@ -52,6 +52,8 @@ What each step does:
 sources (bundle first), and logs `ssh-setup: key already on GitHub as "<title>"`, `ssh-setup:
 added to GitHub as "<title>"`, or a warning when the key is on another account or the token
 cannot list keys (then it checks `ssh -T` instead). None of these warnings blocks the install.
+With a token that cannot list keys, `ssh-setup` stays red in `devboost verify` even when SSH
+works; `devboost github` fixes the scope.
 
 ### The agent (only when the key has a passphrase)
 
