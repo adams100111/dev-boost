@@ -112,6 +112,8 @@ def list_ssh_keys(
             batch = json.loads(resp.body or "[]")
         except json.JSONDecodeError as exc:
             raise GithubError("GET /user/keys returned invalid JSON") from exc
+        if not isinstance(batch, list):
+            raise GithubError("GET /user/keys did not return a list")
         keys += [
             RegisteredKey(int(k.get("id", 0)), str(k.get("title", "")),
                           key_body(str(k.get("key", ""))), str(k.get("created_at", "")))

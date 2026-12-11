@@ -26,7 +26,9 @@ _PASSPHRASE_HINT = (
     "Passphrase for this machine's GitHub key (Enter for none: best for a machine agents "
     "use unattended):"
 )
-_SSH_PROOF = ["ssh", "-T", "-o", "BatchMode=yes", "git@github.com"]
+#: OpenSSH's text for SSH_ERR_KEY_WRONG_PASSPHRASE (ssherr.c), as `ssh-keygen -y` prints it:
+#: `Load key "<file>": incorrect passphrase supplied to decrypt private key`.
+_WRONG_PASSPHRASE = "incorrect passphrase supplied to decrypt private key"
 #: GitHub's greeting; ssh exits 1 even on success (no shell is given).
 _HI = re.compile(r"Hi (\S+)! You've successfully authenticated")
 #: Seconds the proof may take: a dead network must not hang `devboost github status`.
@@ -54,13 +56,18 @@ def _probe(ctx: Ctx, key: Path) -> KeyInfo:
     res = ctx.ex.run(["ssh-keygen", "-lf", str(pub if pub.exists() else key)])
     fields = res.stdout.split()
     fingerprint = fields[1] if res.ok and len(fields) > 1 else ""
-    # An empty passphrase that does not open the key means it has one.
-    encrypted = not ctx.ex.run(["ssh-keygen", "-y", "-P", "", "-f", str(key)]).ok
-    return KeyInfo(key, fingerprint, encrypted)
+    # An empty passphrase that does not open the key means it has one; any other failure
+    # (bad permissions, unreadable file, no ssh-keygen) is not a locked key.
+    opened = ctx.ex.run(["ssh-keygen", "-y", "-P", "", "-f", str(key)])
+    if not opened.ok and _WRONG_PASSPHRASE not in opened.stderr:
+        shown = log.printable(opened.stderr or f"exit {opened.code}", limit=300, one_line=True)
+        raise GithubError(f"cannot read the machine key {key}: {shown}")
+    return KeyInfo(key, fingerprint, not opened.ok)
 
 
 def key_info(ctx: Ctx) -> KeyInfo | None:
-    """The machine key's fingerprint and whether it has a passphrase; None when absent."""
+    """The machine key's fingerprint and whether it has a passphrase; None when absent.
+    Raises GithubError when the key cannot be read at all."""
     key = _key_path()
     return _probe(ctx, key) if key.exists() else None
 
@@ -162,7 +169,10 @@ def _agent_empty(ctx: Ctx) -> bool:
 
 def ssh_proof(ctx: Ctx) -> SshProof:
     """`ssh -T git@github.com`: who GitHub says this machine is, or why it would not say."""
-    res = ctx.ex.run(_SSH_PROOF, timeout=_SSH_TIMEOUT)
+    # Only the machine key may answer: another account's key in the agent must not.
+    argv = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+            "-i", str(_key_path()), "git@github.com"]
+    res = ctx.ex.run(argv, timeout=_SSH_TIMEOUT)
     out = res.stdout + res.stderr
     hi = _HI.search(out)
     if hi:
@@ -249,12 +259,13 @@ def has_key_scope(st: GhStatus) -> bool:
     return KEY_SCOPE in st.scopes
 
 
-def _web_env(ctx: Ctx) -> dict[str, str] | None:
-    """Headless: no browser launch, dev-boost's own line instead. Desktop: gh as usual."""
+def _web_flow(ctx: Ctx, argv: list[str]) -> bool:
+    """Run gh's web flow with the terminal. Desktop: gh opens the browser and copies the
+    code (`--clipboard`). Headless: no browser launch, dev-boost's own line instead."""
     if not ctx.os.headless:
-        return None
+        return ctx.ex.run([*argv, "--clipboard"], interactive=True).ok
     log.info(_DEVICE_LINE)
-    return _HEADLESS_ENV
+    return ctx.ex.run(argv, env=_HEADLESS_ENV, interactive=True).ok
 
 
 def login(ctx: Ctx, *, protocol: Literal["ssh", "https"]) -> bool:
@@ -264,9 +275,12 @@ def login(ctx: Ctx, *, protocol: Literal["ssh", "https"]) -> bool:
     if not ctx.ex.which("gh"):
         log.info("gh is not installed yet — installing it first")
         pkg.install(ctx, "github-cli" if ctx.os.family == "arch" else "gh")
+        if not ctx.ex.which("gh"):
+            log.error("gh is still not on PATH after installing it — cannot sign in")
+            return False
     argv = ["gh", "auth", "login", *_HOST, "--git-protocol", protocol, "--web",
             "--skip-ssh-key"]
-    if not ctx.ex.run(argv, env=_web_env(ctx), interactive=True).ok:
+    if not _web_flow(ctx, argv):
         log.warn("gh auth login did not complete")
         return False
     return ctx.ex.run(["gh", "auth", "setup-git"]).ok
@@ -275,4 +289,4 @@ def login(ctx: Ctx, *, protocol: Literal["ssh", "https"]) -> bool:
 def refresh_key_scope(ctx: Ctx) -> bool:
     """Ask GitHub to add the key scope to gh's token (the same web flow as login)."""
     argv = ["gh", "auth", "refresh", *_HOST, "--scopes", KEY_SCOPE]
-    return ctx.ex.run(argv, env=_web_env(ctx), interactive=True).ok
+    return _web_flow(ctx, argv)
