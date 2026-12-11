@@ -434,6 +434,12 @@ class Aspire(Module):
         ctx.ex.run(["dotnet", "tool", "install", "-g", "Aspire.Cli"])
 
 
+#: (dotnet global tool, pinned version). csharp-ls 0.29.0+ targets net11.0 only and
+#: will not install on the .NET 10 SDK that dotnet-sdk pins; 0.28.0 is its last
+#: net10.0 release. Move the pin with the SDK.
+_DOTNET_TOOLS: tuple[tuple[str, str], ...] = (("csharp-ls", "0.28.0"), ("csharpier", "1.4.2"))
+
+
 @register
 class DotnetLsp(Module):
     name = "dotnet-lsp"
@@ -447,8 +453,14 @@ class DotnetLsp(Module):
         return (_home() / ".dotnet" / "tools" / "csharp-ls").exists()
 
     def install(self, ctx: Ctx) -> None:
-        ctx.ex.run(["dotnet", "tool", "install", "-g", "csharp-ls"])
-        ctx.ex.run(["dotnet", "tool", "install", "-g", "csharpier"])
+        tools = _home() / ".dotnet" / "tools"
+        for tool, pin in _DOTNET_TOOLS:
+            if (tools / tool).exists():
+                continue  # `dotnet tool install` refuses a tool that is already there
+            argv = ["dotnet", "tool", "install", "-g", tool, "--version", pin]
+            res = ctx.ex.run(argv)
+            if not res.ok:
+                raise InstallError(self.name, " ".join(argv), res.code)
         _zed.refresh_after_lsp(ctx, all_pins())
 
 
