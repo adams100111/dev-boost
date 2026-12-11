@@ -268,19 +268,21 @@ def _ask_manual() -> Credentials | None:
 
 
 def _run_gh_login(ctx: Ctx) -> Credentials | None:
-    """Install gh if needed, hand it the terminal, then read back what it knows."""
-    from devboost.exec.primitives import pkg
+    """The shared web login (installs gh when missing, `--skip-ssh-key`, `setup-git`), then
+    read back what gh knows. HTTPS, not SSH: inside an install `secrets` runs before
+    `ssh-setup` has registered a key, so an SSH remote could break a later clone (spec 4.2)."""
+    from devboost.modules import _github_access as gha
 
-    if not ctx.ex.which("gh"):
-        log.info("gh is not installed yet — installing it first")
-        pkg.install(ctx, "github-cli" if ctx.os.family == "arch" else "gh")
-    # `gh auth login` runs its own TUI and opens a browser: it needs the real terminal,
-    # so this is one of the few calls that must not have its output captured.
-    if not ctx.ex.run(["gh", "auth", "login"], interactive=True).ok:
-        log.warn("gh auth login did not complete")
+    before = _gh_api_user(ctx).get("login") if ctx.ex.which("gh") else None
+    if gha.login(ctx, protocol="https"):
+        return from_gh(ctx)
+    # login() is False when either `gh auth login` or `gh auth setup-git` failed. A new
+    # account signed in means the login itself worked; the same one as before may be a
+    # cancelled "sign in as someone else", and adopting it would commit as the wrong person.
+    after = _gh_api_user(ctx).get("login")
+    if not after or after == before:
         return None
-    # Point git at gh for HTTPS pushes, so no token is written to disk in plaintext.
-    ctx.ex.run(["gh", "auth", "setup-git"])
+    log.warn("gh auth setup-git failed — git over HTTPS will ask for credentials")
     return from_gh(ctx)
 
 
