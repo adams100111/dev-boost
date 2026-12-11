@@ -69,8 +69,9 @@ class Recording(Scripted):
         return super().run(argv, **kw)
 
 
-def _ctx(os_info: OsInfo = UBUNTU, **answers: Result) -> Ctx:
-    keyed = {tuple(k.split()): v for k, v in answers.items()}
+def _ctx(os_info: OsInfo = UBUNTU, answers: dict[str, Result] | None = None) -> Ctx:
+    """A context whose executor answers each command (space-separated argv prefix)."""
+    keyed = {tuple(k.split()): v for k, v in (answers or {}).items()}
     return Ctx(os=os_info, ex=Recording(answers=keyed))
 
 
@@ -146,7 +147,7 @@ def test_half_a_cache_is_not_a_cache(box: Path) -> None:
 
 def test_linux_install_adds_devenv_as_the_user_and_the_cache_as_root(box: Path) -> None:
     _conf(box, "nix.conf", "!include nix.custom.conf\n")
-    ctx = _ctx(**{"systemctl is-active --quiet nix-daemon.service": Result(0),
+    ctx = _ctx(answers={"systemctl is-active --quiet nix-daemon.service": Result(0),
                   "systemctl is-active --quiet determinate-nixd.service": Result(3)})
 
     Devenv().install(ctx)
@@ -175,7 +176,7 @@ def test_the_written_cache_is_read_back_and_trusts_nobody(box: Path) -> None:
 def test_determinate_nix_restarts_its_own_daemon(box: Path) -> None:
     _conf(box, "nix.conf", "")
     _devenv_bin(box)
-    ctx = _ctx(**{"systemctl is-active --quiet determinate-nixd.service": Result(0)})
+    ctx = _ctx(answers={"systemctl is-active --quiet determinate-nixd.service": Result(0)})
 
     Devenv().install(ctx)
 
@@ -211,7 +212,7 @@ def test_a_configured_cache_is_not_written_again_or_the_daemon_restarted(box: Pa
 
 def test_a_failed_profile_add_raises_naming_it(box: Path) -> None:
     _conf(box, "nix.conf", _cache(""))
-    ctx = _ctx(**{NIX: Result(1)})
+    ctx = _ctx(answers={NIX: Result(1)})
     with pytest.raises(InstallError, match="nixpkgs#devenv"):
         Devenv().install(ctx)
 
@@ -219,7 +220,7 @@ def test_a_failed_profile_add_raises_naming_it(box: Path) -> None:
 def test_a_failed_cache_write_raises(box: Path) -> None:
     _conf(box, "nix.conf", "")
     _devenv_bin(box)
-    ctx = _ctx(**{"tee": Result(1)})
+    ctx = _ctx(answers={"tee": Result(1)})
     with pytest.raises(InstallError, match="tee"):
         Devenv().install(ctx)
 
