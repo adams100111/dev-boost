@@ -149,10 +149,41 @@ class ClaudePlugins(Module):
         enabled = data.get("enabledPlugins")
         return isinstance(enabled, dict) and all(p in enabled for p in enabled_plugins())
 
+    def _add_marketplaces(self, ctx: Ctx) -> None:
+        """Add every declared marketplace Claude Code does not have yet.
+
+        Declaring one in settings.json is not enough: Claude Code clones a declared
+        marketplace only when it starts interactively, so before that first start every
+        `claude plugin install` from it fails with "Plugin … not found in marketplace …".
+        `marketplace add` is idempotent (an existing one reports "already on disk"), so an
+        unreadable list just means adding them all.
+        """
+        listed = ctx.ex.run(["claude", "plugin", "marketplace", "list", "--json"])
+        known: set[str] = set()
+        if listed.ok:
+            try:
+                rows = json.loads(listed.stdout)
+            except ValueError:
+                rows = []
+            if isinstance(rows, list):
+                known = {r["name"] for r in rows if isinstance(r, dict) and "name" in r}
+        for name, src in marketplaces().items():
+            if name in known:
+                continue
+            res = ctx.ex.run(
+                ["claude", "plugin", "marketplace", "add", src["repo"], "--scope", "user"]
+            )
+            if not res.ok:
+                log.warn(
+                    f"claude-plugins: adding marketplace {name} ({src['repo']}) failed: "
+                    f"{log.quoted(res.stderr)}"
+                )
+
     def _install_plugins(self, ctx: Ctx) -> None:
         if not ctx.ex.which("claude"):
             log.warn("claude-plugins: claude CLI not found — skipping plugin install")
             return
+        self._add_marketplaces(ctx)
         # `list` plain-text format is unstable; `--json` gives {name, marketplace, …} per entry.
         listed = ctx.ex.run(["claude", "plugin", "list", "--json"])
         installed: set[str] = set()
