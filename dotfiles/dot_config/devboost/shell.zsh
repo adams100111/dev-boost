@@ -9,6 +9,33 @@
 [[ -r "${HOME}/.config/devboost/env.sh" ]] && source "${HOME}/.config/devboost/env.sh"
 
 # ---------------------------------------------------------------------------
+# SSH agent (Linux, key with a passphrase): `devboost github` writes ssh-agent.env, which
+# points SSH_AUTH_SOCK at the machine's own agent. After a reboot the agent is empty, so a
+# login shell on a terminal asks once. Sub-shells (herdr panes, tmux windows, agent shells)
+# are never asked: an agent would hang on the question. No env file (macOS): nothing here.
+# ---------------------------------------------------------------------------
+if [[ -r "${HOME}/.config/devboost/ssh-agent.env" ]]; then
+  source "${HOME}/.config/devboost/ssh-agent.env"
+  # A login shell is not enough: tmux opens every window as one. SSH and the console start
+  # at SHLVL 1; anything nested under another shell (herdr, tmux, wt, agents) is deeper.
+  # ssh-add -l exits 1 for "agent up, no identities"; 2 (no agent) leaves nothing to unlock into.
+  if [[ -o login ]] && [[ -t 0 && -n "${XDG_RUNTIME_DIR:-}" && -f "${HOME}/.ssh/id_ed25519" ]] &&
+    [[ -z "${TMUX:-}" && -z "${HERDR_ENV:-}" && "${SHLVL:-1}" -le 1 ]] &&
+    [[ ! -e "${XDG_RUNTIME_DIR}/devboost-ssh-unlock-declined" ]] &&
+    ! ssh-keygen -y -P "" -f "${HOME}/.ssh/id_ed25519" >/dev/null 2>&1 &&
+    { ssh-add -l >/dev/null 2>&1; [[ $? -eq 1 ]]; }; then
+    printf '%s' 'Unlock your GitHub key for agents? [Y/n] ' >&2
+    if read -r _devboost_answer; then
+      case "$_devboost_answer" in
+        [nN]*) : >"${XDG_RUNTIME_DIR}/devboost-ssh-unlock-declined" ;;  # until the next boot
+        *) ssh-add "${HOME}/.ssh/id_ed25519" ;;
+      esac
+    fi
+    unset _devboost_answer
+  fi
+fi
+
+# ---------------------------------------------------------------------------
 # History — shared live between sessions; atuin adds search on top.
 # ---------------------------------------------------------------------------
 HISTFILE="${HOME}/.zsh_history"
