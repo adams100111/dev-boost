@@ -316,3 +316,102 @@ def test_unattended_error_names_the_missing_piece_when_gh_is_signed_in(
     msg = str(exc.value)
     assert "signed in as octocat" in msg and "gh auth token" in msg
     assert "no authenticated GitHub CLI" not in msg
+
+
+# ---------------------------------------------------------------------------
+# The menu's "Sign in with GitHub CLI" row: the shared login, HTTPS (spec 4.2, D3)
+# ---------------------------------------------------------------------------
+
+
+def test_secrets_menu_login_uses_https_and_skip_ssh_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same web login `devboost github` runs, but git keeps HTTPS: inside an install
+    `secrets` runs before `ssh-setup` registers a key. gh never adds a second key."""
+    from tests.scripted import Scripted
+
+    monkeypatch.setattr(creds_src, "_ask_choice", lambda signed_in_as: "gh")
+    ex = Scripted(present={"gh", "git"}, answers={
+        ("gh", "api", "user"): Result(0, stdout=_USER_JSON),
+        ("gh", "auth", "token"): Result(0, stdout="gho_token"),
+    })
+    got = creds_src.resolve_interactively(Ctx(os=OMARCHY, ex=ex))
+
+    login = next(c for c in ex.calls if c[:3] == ["gh", "auth", "login"])
+    assert login[login.index("--git-protocol") + 1] == "https"
+    assert "--skip-ssh-key" in login and "--web" in login
+    assert ex.interactives[ex.calls.index(login)] is True  # gh gets the terminal
+    assert ["gh", "auth", "setup-git"] in ex.calls
+    assert got == {"GIT_USER": "octocat", "GIT_EMAIL": "octocat@example.com",
+                   "GITHUB_PAT": "gho_token"}
+
+
+def test_secrets_menu_login_installs_gh_through_the_shared_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """gh missing and still missing after the install: no login attempted, no credentials."""
+    from devboost.exec.primitives import pkg
+
+    installed: list[str] = []
+    monkeypatch.setattr(pkg, "install", lambda ctx, name: installed.append(name))
+    monkeypatch.setattr(creds_src, "_ask_choice", lambda signed_in_as: "gh")
+    ex = FakeExecutor(present={"git"})
+    assert creds_src.resolve_interactively(Ctx(os=OMARCHY, ex=ex)) is None
+    assert installed == ["github-cli"]  # Arch's package name
+    assert not any(c[:3] == ["gh", "auth", "login"] for c in ex.calls)
+
+
+def test_secrets_menu_login_keeps_credentials_when_setup_git_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """gh signed in but `gh auth setup-git` failed: the sign-in worked, so its credentials
+    come back (a block would say "no authenticated gh", which is wrong), with a warning."""
+    from devboost.core import log
+    from tests.scripted import Sequenced
+
+    warned: list[str] = []
+    monkeypatch.setattr(log, "warn", warned.append)
+    monkeypatch.setattr(creds_src, "_ask_choice", lambda signed_in_as: "gh")
+    ex = Sequenced(present={"gh", "git"}, seq={
+        # after the login octocat is signed in (login() says which step failed, so the
+        # account before the login is no longer read)
+        ("gh", "api", "user"): [Result(0, stdout=_USER_JSON)],
+        ("gh", "auth", "setup-git"): [Result(1, stderr="failed")],
+        ("gh", "auth", "token"): [Result(0, stdout="gho_token")],
+    })
+    got = creds_src.resolve_interactively(Ctx(os=OMARCHY, ex=ex))
+    assert got is not None and got["GIT_USER"] == "octocat"
+    assert "gh auth setup-git failed — git over HTTPS will ask for credentials" in warned
+
+
+def test_secrets_menu_failed_login_does_not_adopt_the_previous_account(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """"Sign in as a different account" that did not complete must not quietly hand back
+    the account that was signed in before: that writes the wrong identity into commits."""
+    from tests.scripted import Scripted
+
+    monkeypatch.setattr(creds_src, "_ask_choice", lambda signed_in_as: "gh")
+    ex = Scripted(present={"gh", "git"}, answers={
+        ("gh", "api", "user"): Result(0, stdout=_USER_JSON),
+        ("gh", "auth", "login"): Result(1, stderr="cancelled"),
+        ("gh", "auth", "token"): Result(0, stdout="gho_token"),
+    })
+    assert creds_src.resolve_interactively(Ctx(os=OMARCHY, ex=ex)) is None
+
+
+def test_secrets_menu_login_keeps_the_same_account_when_only_setup_git_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Re-signing in as the account already signed in, with only `gh auth setup-git`
+    failing: the login completed, so its credentials come back (not None)."""
+    from tests.scripted import Scripted
+
+    monkeypatch.setattr(creds_src, "_ask_choice", lambda signed_in_as: "gh")
+    ex = Scripted(present={"gh", "git"}, answers={
+        ("gh", "api", "user"): Result(0, stdout=_USER_JSON),
+        ("gh", "auth", "setup-git"): Result(1, stderr="failed"),
+        ("gh", "auth", "token"): Result(0, stdout="gho_token"),
+    })
+    got = creds_src.resolve_interactively(Ctx(os=OMARCHY, ex=ex))
+    assert got is not None and got["GIT_USER"] == "octocat"

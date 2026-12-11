@@ -8,9 +8,9 @@ import pytest
 from devboost.core.errors import GithubError
 from devboost.core.osinfo import OsInfo
 from devboost.exec.executor import FakeExecutor, Result
-from devboost.exec.primitives import github
 from devboost.exec.primitives import github as _github
 from devboost.model import Ctx
+from devboost.modules import _github_access as gha
 from devboost.modules.secrets import Secrets, _bootstrap_root
 from devboost.modules.ssh_setup import SshSetup
 
@@ -88,7 +88,7 @@ def test_ssh_setup_install_hardens_config_and_writes_marker(
     ssh.mkdir(mode=0o700)
     (ssh / "id_ed25519").write_text("priv", encoding="utf-8")
     (ssh / "id_ed25519.pub").write_text("ssh-ed25519 AAA", encoding="utf-8")
-    monkeypatch.setattr(github, "upload_ssh_key", lambda *a, **k: True)
+    monkeypatch.setattr(gha, "registration", lambda *a, **k: gha.Registration("added", "t"))
 
     ctx = _ctx(present={"age"})
     SshSetup().install(ctx)
@@ -108,7 +108,7 @@ def test_ssh_setup_config_keeps_long_sessions_alive(
     ssh.mkdir(mode=0o700)
     (ssh / "id_ed25519").write_text("priv", encoding="utf-8")
     (ssh / "id_ed25519.pub").write_text("ssh-ed25519 AAA", encoding="utf-8")
-    monkeypatch.setattr(github, "upload_ssh_key", lambda *a, **k: True)
+    monkeypatch.setattr(gha, "registration", lambda *a, **k: gha.Registration("added", "t"))
 
     SshSetup().install(_ctx(present={"age"}))
 
@@ -136,7 +136,7 @@ def test_ssh_setup_repairs_a_config_written_by_an_older_devboost(
         "Host other\n  HostName 10.0.0.2\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(github, "upload_ssh_key", lambda *a, **k: True)
+    monkeypatch.setattr(gha, "registration", lambda *a, **k: gha.Registration("added", "t"))
 
     SshSetup().install(_ctx(present={"age"}))
 
@@ -155,10 +155,10 @@ def test_ssh_setup_marker_absent_when_upload_fails(
     (ssh / "id_ed25519").write_text("priv", encoding="utf-8")
     (ssh / "id_ed25519.pub").write_text("ssh-ed25519 AAA", encoding="utf-8")
 
-    def _boom(*a: object, **k: object) -> bool:
+    def _boom(*a: object, **k: object) -> gha.Registration:
         raise GithubError("nope")
 
-    monkeypatch.setattr(github, "upload_ssh_key", _boom)
+    monkeypatch.setattr(gha, "registration", _boom)
     ctx = _ctx(present={"age"})
     SshSetup().install(ctx)  # non-blocking
     assert SshSetup().verify(ctx) is False  # no marker

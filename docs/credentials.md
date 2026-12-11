@@ -6,6 +6,78 @@ The `secrets` module configures `git config --global user.name/user.email` and g
 dev-boost a GitHub token, which `ssh-setup` (registers your SSH key), `chezmoi-repo`
 (clones your personal dotfiles) and `obsidian-sync` (vault deploy key) then use.
 
+## One command: `devboost github`
+
+`devboost github` takes this machine from nothing to working GitHub access over SSH, and
+re-running it on a machine that is already set up changes nothing and prints the same summary:
+
+| Command | Does |
+|---|---|
+| `devboost github` | Signs `gh` in, makes or reuses the machine key, registers it, proves SSH works, sets up the agent when the key has a passphrase, then prints a summary. |
+| `devboost github status` | The summary only: changes nothing, asks nothing. Exit 1 only on a `✗` row; `!` warnings keep exit 0. |
+| `devboost github unlock` | Loads the key into the machine's agent (`ssh-add`), e.g. after declining the login prompt. |
+
+```
+GitHub access on hp-ubts
+  ✓ gh          signed in as adams100111 (ssh protocol)
+  ✓ key         SHA256:Xk… ed25519, no passphrase
+  ✓ on GitHub   already on GitHub as "hp-ubts-key" (added 2026-12-11)
+  ✓ SSH         works (git@github.com as adams100111)
+  – agent       not needed (key has no passphrase)
+  ! token       stored in plain text (~/.config/gh/hosts.yml): no keyring on this machine
+```
+
+What each step does:
+
+- **gh.** Installed when missing. Not signed in → `gh auth login --hostname github.com
+  --git-protocol ssh --web --skip-ssh-key`, then `gh auth setup-git`. `--skip-ssh-key`: dev-boost
+  owns the key, so gh never adds a second one. In a session with no display (SSH or mosh, even
+  into a desktop machine) gh does not try to open a browser; dev-boost prints `Open https://github.com/login/device on any device and enter
+  the code below` instead. A token without `admin:public_key` is refreshed with
+  `gh auth refresh --scopes admin:public_key`, which listing and adding keys needs.
+- **The machine key** is `~/.ssh/id_ed25519` (the managed `~/.ssh/config` block pins it). An
+  existing key is never replaced or re-encrypted. With no key, `devboost github` asks for a
+  passphrase at a terminal (Enter for none, best for a machine agents use unattended). Other
+  private keys in `~/.ssh` are listed as `other keys` and never touched.
+- **On GitHub.** The account's keys are matched by key body, not title, and an existing key is
+  **reported** (`already on GitHub as "<title>" (added <date>)`), never passed silently. A key
+  that is not there is uploaded as `devboost:<hostname>`. GitHub allows one key body on one
+  account only; a key that is on another account is a warning (`!`) and nothing is changed.
+- **SSH proof.** `ssh -T git@github.com` with the machine key only: it reports which account
+  GitHub sees, or why it refused (key locked, key not on this account, host key mismatch).
+- **Unattended** (no TTY), it never prompts: each step that needs a person is a `needs you:`
+  row naming the command to run: `devboost github` for most steps,
+  `gh auth refresh -s admin:public_key` for a token without the key scope,
+  `devboost github unlock` for a locked key, `sudo loginctl enable-linger <user>` when linger
+  is off.
+
+`ssh-setup` (inside `devboost install`) uses the same registration check with its usual token
+sources (bundle first), and logs `ssh-setup: key already on GitHub as "<title>"`, `ssh-setup:
+added to GitHub as "<title>"`, or a warning when the key is on another account or the token
+cannot list keys (then it checks `ssh -T` instead). None of these warnings blocks the install.
+With a token that cannot list keys, `ssh-setup` stays red in `devboost verify` even when SSH
+works; `devboost github` fixes the scope.
+
+### The agent (only when the key has a passphrase)
+
+- **Linux.** One agent per user on `$XDG_RUNTIME_DIR/openssh_agent`, kept by the systemd user
+  manager; `loginctl enable-linger` keeps it running after the SSH session ends, so background
+  jobs can use it. Ubuntu's own `ssh-agent.socket` already listens there and is used as is.
+  Fedora's and Arch's `ssh-agent.socket` listens on `%t/ssh-agent.socket` instead, so there
+  dev-boost runs its own `devboost-ssh-agent.service` on `%t/openssh_agent` and leaves the
+  distro socket alone: every consumer names one path. `~/.config/environment.d/50-devboost-ssh-agent.conf`
+  gives systemd user services the path, and the shell fragments always set `SSH_AUTH_SOCK` to
+  the machine's socket, never a forwarded agent (a key added to a forwarded agent leaves with the
+  SSH session).
+- **After a reboot** the agent is empty. The first login shell on a terminal (an SSH session or
+  the console) asks once: `Unlock your GitHub key for agents? [Y/n]`. Sub-shells are never asked,
+  so an agent can never hang on it: the prompt is skipped when `TMUX` or `HERDR_ENV` is set or
+  `SHLVL` is greater than 1, because tmux opens every window as a login shell with a TTY.
+  Declining is remembered until the next boot; `devboost github unlock` works any time.
+- **macOS.** launchd already runs the agent. The managed `~/.ssh/config` block carries
+  `IgnoreUnknown UseKeychain` + `UseKeychain yes`, and `ssh-add --apple-use-keychain` stores the
+  passphrase in the login Keychain once; macOS unlocks the key at login by itself.
+
 ## Where credentials come from
 
 Four sources, in order of decreasing automation. The first that yields a complete set wins.
@@ -58,8 +130,11 @@ At a terminal with `gh` already signed in:
   Skip — configure git credentials later
 ```
 
-Without a `gh` session the first row becomes *Sign in with GitHub CLI*, which installs
-`gh` if needed and hands it the terminal.
+Without a `gh` session the first row becomes *Sign in with GitHub CLI*. It runs the same
+login as `devboost github` (installs `gh` if needed, `--web`, `--skip-ssh-key`, the headless
+device-code line), with one difference: git keeps HTTPS (`--git-protocol https`), because inside
+`devboost install` `secrets` runs before `ssh-setup` has registered a key, and an SSH remote
+could break a later clone in the same run.
 
 The signed-in session is **offered, never assumed.** The `gh` account on a machine is
 frequently not the one that box should commit as, and adopting it silently would write the
