@@ -273,16 +273,11 @@ def _run_gh_login(ctx: Ctx) -> Credentials | None:
     `ssh-setup` has registered a key, so an SSH remote could break a later clone (spec 4.2)."""
     from devboost.modules import _github_access as gha
 
-    before = _gh_api_user(ctx).get("login") if ctx.ex.which("gh") else None
-    if gha.login(ctx, protocol="https"):
-        return from_gh(ctx)
-    # login() is False when either `gh auth login` or `gh auth setup-git` failed. A new
-    # account signed in means the login itself worked; the same one as before may be a
-    # cancelled "sign in as someone else", and adopting it would commit as the wrong person.
-    after = _gh_api_user(ctx).get("login")
-    if not after or after == before:
+    # "login-failed" covers a cancelled "sign in as someone else": the account signed in
+    # before must not be adopted, or commits would carry the wrong identity. A failed
+    # setup-git alone (warned by login) still means the sign-in completed.
+    if gha.login(ctx, protocol="https") == "login-failed":
         return None
-    log.warn("gh auth setup-git failed — git over HTTPS will ask for credentials")
     return from_gh(ctx)
 
 

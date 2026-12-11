@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import urllib.error
+import urllib.request
 from collections.abc import Mapping
 
 import pytest
@@ -72,26 +74,56 @@ def test_list_ssh_keys_rejects_non_list_json() -> None:
         github.list_ssh_keys("pat", http=Http(HttpResponse(200, '{"message":"odd"}')))
 
 
-def test_upload_in_use_raises_key_in_use() -> None:
+def test_add_in_use_raises_key_in_use() -> None:
     body = json.dumps({"message": "Validation Failed", "errors": [
         {"resource": "PublicKey", "code": "custom", "field": "key",
          "message": "key is already in use"}]})
     http = Http(HttpResponse(200, "[]"), HttpResponse(422, body))
     with pytest.raises(KeyInUse):
-        github.upload_ssh_key("pat", "ssh-ed25519 AAAA devboost:host", "devboost:host", http=http)
+        github.add_ssh_key("pat", "ssh-ed25519 AAAA devboost:host", "devboost:host", http=http)
 
 
-def test_upload_other_422_is_plain_error() -> None:
+def test_add_other_422_is_plain_error() -> None:
     body = json.dumps({"message": "Validation Failed", "errors": [
         {"field": "key", "message": "key is invalid. You must supply a key in OpenSSH format"}]})
     http = Http(HttpResponse(200, "[]"), HttpResponse(422, body))
     with pytest.raises(GithubError) as exc:
-        github.upload_ssh_key("pat", "ssh-ed25519 AAAA devboost:host", "devboost:host", http=http)
+        github.add_ssh_key("pat", "ssh-ed25519 AAAA devboost:host", "devboost:host", http=http)
     assert not isinstance(exc.value, KeyInUse)
 
 
-def test_upload_matches_body_without_its_comment() -> None:
-    http = Http(HttpResponse(200, _TWO))
-    assert github.upload_ssh_key("pat", "ssh-ed25519 AAAA1 devboost:host\n", "devboost:host",
-                                 http=http) is True
-    assert all(method == "GET" for method, _, _ in http.calls)
+# --- the transport: a network failure is a GithubError naming the call ------------------
+
+
+@pytest.mark.parametrize("error", [
+    urllib.error.URLError("nodename nor servname provided"),
+    TimeoutError("timed out"),
+    ConnectionResetError("reset by peer"),
+])
+def test_network_failure_is_a_github_error_naming_the_call(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    def offline(*a: object, **k: object) -> object:
+        raise error
+
+    monkeypatch.setattr(urllib.request, "urlopen", offline)
+    with pytest.raises(GithubError) as exc:
+        github.urllib_http("GET", f"{github.API}/user/keys?page=1", {}, None)
+    assert f"GET {github.API}/user/keys" in str(exc.value)
+
+
+def test_list_ssh_keys_offline_raises_github_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def offline(*a: object, **k: object) -> object:
+        raise urllib.error.URLError("no route to host")
+
+    monkeypatch.setattr(urllib.request, "urlopen", offline)
+    with pytest.raises(GithubError):
+        github.list_ssh_keys("pat", http=github.urllib_http)
+
+
+def test_host_keys_offline_is_empty() -> None:
+    def offline(method: str, url: str, headers: Mapping[str, str],
+                body: bytes | None) -> HttpResponse:
+        raise GithubError("GET https://api.github.com/meta: no route to host")
+
+    assert github.host_keys(http=offline) == []

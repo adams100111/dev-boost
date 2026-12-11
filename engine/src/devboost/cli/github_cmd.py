@@ -17,6 +17,7 @@ import typer
 
 from devboost.core import log, osinfo
 from devboost.core.errors import GithubError, InstallError
+from devboost.exec import invoker
 from devboost.exec.executor import NoPromptSudoExecutor, RealExecutor
 from devboost.exec.primitives import github
 from devboost.model import Ctx
@@ -32,9 +33,11 @@ app = typer.Typer(
 )
 
 Mark = Literal["✓", "✗", "!", "–"]
-#: What each step fails with (R6); OSError covers urllib's URLError when offline.
-_STEP_ERRORS = (GithubError, InstallError, OSError)
+#: What each step fails with (R6): an unreadable file is an OSError or, garbled, a
+#: UnicodeDecodeError.
+_STEP_ERRORS = (GithubError, InstallError, OSError, UnicodeDecodeError)
 _NEEDS_YOU = "needs you: devboost github"
+_GH_MISSING = f"gh not installed: {_NEEDS_YOU}"
 _REFRESH = "gh auth refresh -s admin:public_key"
 
 
@@ -64,7 +67,6 @@ class _Facts:
     gh: GhStatus | None = None
     #: Set when gh is signed in but not usable (scope), or the login failed.
     gh_text: str = ""
-    token_line: str = ""
     key: KeyInfo | None = None
     key_text: str = f"no key (~/.ssh/id_ed25519): {_NEEDS_YOU}"
     key_new: bool = False
@@ -72,20 +74,21 @@ class _Facts:
     reg: Registration | None = None
     reg_text: str = ""
     reg_mark: Mark = "✗"
+    #: GitHub answered and the key is not on the account (status, read-only).
+    reg_missing: bool = False
     proof: SshProof | None = None
     proof_text: str = ""
     agent: agent.AgentState | None = None
     agent_text: str = ""
+    #: The invoking user, when linger is off for them (Linux, encrypted key).
+    linger_off: str = ""
 
 
-def _gh_rows_facts(ctx: Ctx, facts: _Facts) -> None:
-    """gh's account and where its token is kept (the active account's `gh auth status`)."""
-    facts.gh = gha.gh_status(ctx)
-    if facts.gh is None:
+def _read_gh(ctx: Ctx, facts: _Facts) -> None:
+    if not ctx.ex.which("gh"):
+        facts.gh, facts.gh_text = None, _GH_MISSING
         return
-    res = ctx.ex.run(["gh", "auth", "status", "--hostname", "github.com"])
-    block = gha._active_block(res.stdout + "\n" + res.stderr)
-    facts.token_line = block[0] if block else ""
+    facts.gh = gha.gh_status(ctx)
 
 
 def _missing_scope(st: GhStatus) -> bool:
@@ -94,11 +97,12 @@ def _missing_scope(st: GhStatus) -> bool:
 
 
 def _pat(ctx: Ctx, facts: _Facts) -> str | None:
-    found, reason = creds_src.from_gh_or_reason(ctx)
-    if found is None:
-        facts.reg_text = f"cannot ask GitHub: {reason}"
-        return None
-    return found["GITHUB_PAT"]
+    """gh's token (spec 4.4), captured: never printed, logged or put in argv."""
+    res = ctx.ex.run(["gh", "auth", "token", "--hostname", "github.com"])
+    token = res.stdout.strip() if res.ok else ""
+    if not token:
+        facts.reg_text = "cannot ask GitHub: `gh auth token` gave no token"
+    return token or None
 
 
 def _listed(pat: str, info: KeyInfo, facts: _Facts) -> None:
@@ -107,7 +111,11 @@ def _listed(pat: str, info: KeyInfo, facts: _Facts) -> None:
     if not pub.exists():
         facts.reg_text, facts.reg_mark = f"cannot check: no public key file {pub}", "!"
         return
-    body = github.key_body(pub.read_text(encoding="utf-8"))
+    try:
+        body = github.key_body(pub.read_text(encoding="utf-8"))
+    except _STEP_ERRORS as exc:
+        facts.reg_text, facts.reg_mark = f"cannot check: {pub}: {_why(exc)}", "!"
+        return
     try:
         keys = github.list_ssh_keys(pat, http=github.urllib_http)
     except _STEP_ERRORS as exc:
@@ -118,7 +126,7 @@ def _listed(pat: str, info: KeyInfo, facts: _Facts) -> None:
             facts.reg = Registration("registered", k.title, k.created_at)
             return
     owner = f"{facts.gh.user}'s" if facts.gh else "this account's"
-    facts.reg_text = f"not on {owner} keys: {_NEEDS_YOU}"
+    facts.reg_text, facts.reg_missing = f"not on {owner} keys: {_NEEDS_YOU}", True
 
 
 def _proof(ctx: Ctx, facts: _Facts) -> None:
@@ -130,12 +138,17 @@ def _proof(ctx: Ctx, facts: _Facts) -> None:
 
 def _agent_state(ctx: Ctx, info: KeyInfo, facts: _Facts) -> None:
     facts.agent = agent.agent_state(ctx, encrypted=info.encrypted, fingerprint=info.fingerprint)
+    # Linger keeps the Linux agent serving background jobs after logout (spec 4.5).
+    if info.encrypted and ctx.os.family != "macos":
+        user = invoker.run_user_name()
+        if user and not agent.linger_enabled(ctx):
+            facts.linger_off = user
 
 
 def collect(ctx: Ctx) -> list[Row]:
     """The summary, read-only: no login, no keygen, no upload, no agent set-up."""
     facts = _Facts()
-    _gh_rows_facts(ctx, facts)
+    _read_gh(ctx, facts)
     if facts.gh is not None and _missing_scope(facts.gh):
         facts.gh_text = _scope_text(facts.gh)
     try:
@@ -157,20 +170,31 @@ def _scope_text(st: GhStatus) -> str:
 
 
 def _setup_gh(ctx: Ctx, facts: _Facts, interactive: bool) -> None:
-    _gh_rows_facts(ctx, facts)
+    # Installing gh needs no answer, so it happens unattended too (spec 4.2.1).
+    try:
+        present = gha.ensure_gh(ctx)
+    except _STEP_ERRORS as exc:
+        log.warn(f"github: could not install gh: {_why(exc)}")
+        present = False
+    if not present:
+        facts.gh_text = _GH_MISSING
+        return
+    _read_gh(ctx, facts)
     if facts.gh is None:
         if not interactive:
             return
-        if not gha.login(ctx, protocol="ssh"):
+        if gha.login(ctx, protocol="ssh") == "login-failed":
             facts.gh_text = "not signed in: gh auth login did not complete; run devboost github"
             return
-        _gh_rows_facts(ctx, facts)
+        _read_gh(ctx, facts)
         if facts.gh is None:
             facts.gh_text = "not signed in after gh auth login; run devboost github"
             return
+    else:
+        gha.setup_git(ctx)  # idempotent (spec 4.2.4); a failure is warned, not a row
     if _missing_scope(facts.gh):
         if interactive and gha.refresh_key_scope(ctx):
-            _gh_rows_facts(ctx, facts)
+            _read_gh(ctx, facts)
         if facts.gh is not None and _missing_scope(facts.gh):
             facts.gh_text = _scope_text(facts.gh)
 
@@ -250,19 +274,28 @@ def _other_account(f: _Facts) -> bool:
 def _reg_row(f: _Facts) -> Row:
     reg = f.reg
     if reg is None:
-        mark: Mark = "!" if _other_account(f) else f.reg_mark
         if f.gh is None:
             return Row("–", "on GitHub", "not checked (gh is not signed in)")
-        return Row(mark, "on GitHub", f.reg_text)
+        if f.reg_missing and _other_account(f):
+            return _elsewhere_row(f)
+        return Row(f.reg_mark, "on GitHub", f.reg_text)
     if reg.state == "registered":
         return Row("✓", "on GitHub",
                    f'already on GitHub as "{reg.title}" (added {reg.created_at[:10]})')
     if reg.state == "added":
         return Row("✓", "on GitHub", f'Added to GitHub as "{reg.title}"')
     if reg.state == "elsewhere":
-        return Row("!", "on GitHub", "on another GitHub account (GitHub: key is already in use)")
+        return _elsewhere_row(f)
     hint = f" (token lacks {gha.KEY_SCOPE})" if f.gh and _missing_scope(f.gh) else ""
     return Row("!", "on GitHub", f"could not list keys{hint}: {reg.reason}")
+
+
+def _elsewhere_row(f: _Facts) -> Row:
+    """The key is on another account: setup (GitHub said "in use") and status (not on this
+    account's keys, SSH answers as someone else) print the same line."""
+    who = f"SSH answers as {f.proof.user}" if f.proof and f.proof.ok else (
+        "GitHub: key is already in use")
+    return Row("!", "on GitHub", f"on another GitHub account ({who})")
 
 
 _PROOF_TEXT = {
@@ -300,11 +333,10 @@ def _agent_row(f: _Facts) -> Row:
     return Row(mark, "agent", text)
 
 
-def _token_row(line: str) -> Row | None:
-    """Where gh keeps its token: the parenthesis of the active account's line."""
-    if "(" not in line:
+def _token_row(where: str) -> Row | None:
+    """Where gh keeps its token (GhStatus.storage)."""
+    if not where:
         return None
-    where = line.rsplit("(", 1)[1].rstrip(")").strip()
     if where == "keyring":
         return Row("✓", "token", "in the system keyring")
     if where.endswith("hosts.yml"):
@@ -318,7 +350,10 @@ def _rows(f: _Facts) -> list[Row]:
     rows = [_gh_row(f), _key_row(f)]
     if f.key is not None:
         rows += [_reg_row(f), _ssh_row(f), _agent_row(f)]
-    token = _token_row(f.token_line) if f.gh is not None else None
+        if f.linger_off:
+            rows.append(Row("!", "agent", "linger off: needs you: sudo loginctl enable-linger "
+                                          f"{f.linger_off}"))
+    token = _token_row(f.gh.storage) if f.gh is not None else None
     if token is not None:
         rows.append(token)
     others = gha.other_keys()

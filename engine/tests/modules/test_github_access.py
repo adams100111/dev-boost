@@ -204,8 +204,10 @@ def test_unlistable_token_is_unlisted(ssh_dir: Path) -> None:
 # --- the SSH proof ---------------------------------------------------------------------
 
 def _ssh(ssh_dir: Path) -> tuple[str, ...]:
+    # StrictHostKeyChecking=yes: the proof never writes known_hosts (status is read-only).
     return ("ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
-            "-i", str(ssh_dir / "id_ed25519"), "git@github.com")
+            "-o", "StrictHostKeyChecking=yes", "-i", str(ssh_dir / "id_ed25519"),
+            "git@github.com")
 
 
 _DENIED = Result(255, stderr="git@github.com: Permission denied (publickey).\n")
@@ -304,7 +306,8 @@ def _gh_ctx(os: OsInfo = UBUNTU, answers: dict[tuple[str, ...], Result] | None =
 def test_gh_status_parses_user_scopes_protocol() -> None:
     ctx, ex = _gh_ctx(answers={_GH_STATUS: Result(0, stdout=_STATUS)})
     assert gha.gh_status(ctx) == gha.GhStatus(
-        "adams100111", ("admin:public_key", "gist", "read:org", "repo"), "ssh")
+        "adams100111", ("admin:public_key", "gist", "read:org", "repo"), "ssh",
+        "/home/dev/.config/gh/hosts.yml")
     assert list(_GH_STATUS) in ex.calls
 
 
@@ -337,7 +340,7 @@ def test_gh_status_reads_single_account_output_without_active_line() -> None:
 """
     ctx, _ = _gh_ctx(answers={_GH_STATUS: Result(0, stderr=text)})
     st = gha.gh_status(ctx)
-    assert st == gha.GhStatus("adams100111", ("repo",), "ssh")
+    assert st == gha.GhStatus("adams100111", ("repo",), "ssh", "oauth_token")
 
 
 def test_gh_status_none_without_gh() -> None:
@@ -347,7 +350,7 @@ def test_gh_status_none_without_gh() -> None:
 
 def test_login_argv_is_exact() -> None:
     ctx, ex = _gh_ctx(OsInfo("ubuntu", "debian", "x86_64", headless=True))
-    assert gha.login(ctx, protocol="ssh") is True
+    assert gha.login(ctx, protocol="ssh") == "ok"
     i = ex.calls.index(_LOGIN)
     assert ex.interactives[i] is True
     assert ex.calls[i + 1] == ["gh", "auth", "setup-git"]
@@ -355,7 +358,7 @@ def test_login_argv_is_exact() -> None:
 
 def test_failed_login_skips_setup_git() -> None:
     ctx, ex = _gh_ctx(answers={("gh", "auth", "login"): Result(1)})
-    assert gha.login(ctx, protocol="ssh") is False
+    assert gha.login(ctx, protocol="ssh") == "login-failed"
     assert ["gh", "auth", "setup-git"] not in ex.calls
 
 
@@ -390,7 +393,7 @@ def test_login_stops_when_gh_still_missing_after_install(
 ) -> None:
     monkeypatch.setattr(pkg, "install", lambda ctx, *names: None)
     ex = Scripted()
-    assert gha.login(Ctx(os=UBUNTU, ex=ex), protocol="ssh") is False
+    assert gha.login(Ctx(os=UBUNTU, ex=ex), protocol="ssh") == "login-failed"
     assert not any(c[:3] == ["gh", "auth", "login"] for c in ex.calls)
     assert any("gh" in line for line in logs)
 
@@ -432,3 +435,30 @@ def test_ssh_proof_asks_the_machine_agent_not_an_inherited_one(
     machine = {"SSH_AUTH_SOCK": "/run/user/1000/openssh_agent"}
     asked = [ex.envs[i] for i, c in enumerate(ex.calls) if c[0] in ("ssh", "ssh-add")]
     assert asked == [machine, machine]
+
+
+def test_login_reports_a_failed_setup_git(logs: list[str]) -> None:
+    ctx, _ = _gh_ctx(answers={("gh", "auth", "setup-git"): Result(1, stderr="failed")})
+    assert gha.login(ctx, protocol="https") == "setup-git-failed"
+    assert "gh auth setup-git failed — git over HTTPS will ask for credentials" in "".join(logs)
+
+
+def test_gh_status_keeps_where_the_token_is_stored() -> None:
+    keyring = _STATUS.replace("(/home/dev/.config/gh/hosts.yml)", "(keyring)")
+    ctx, ex = _gh_ctx(answers={_GH_STATUS: Result(0, stdout=keyring)})
+    st = gha.gh_status(ctx)
+    assert st is not None and st.storage == "keyring"
+    assert ex.calls.count(list(_GH_STATUS)) == 1
+
+
+def test_ensure_gh_installs_without_a_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    installed: list[str] = []
+    monkeypatch.setattr(pkg, "install", lambda ctx, *names: installed.extend(names))
+    assert gha.ensure_gh(Ctx(os=UBUNTU, ex=Scripted())) is False  # still not on PATH
+    assert installed == ["gh"]
+    assert gha.ensure_gh(Ctx(os=UBUNTU, ex=Scripted(present={"gh"}))) is True
+
+
+def test_active_block_is_public() -> None:
+    block = gha.active_block(_STATUS)
+    assert block is not None and "adams100111" in block[0]

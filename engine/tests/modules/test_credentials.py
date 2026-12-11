@@ -373,8 +373,9 @@ def test_secrets_menu_login_keeps_credentials_when_setup_git_fails(
     monkeypatch.setattr(log, "warn", warned.append)
     monkeypatch.setattr(creds_src, "_ask_choice", lambda signed_in_as: "gh")
     ex = Sequenced(present={"gh", "git"}, seq={
-        # before the login nobody is signed in; afterwards octocat is
-        ("gh", "api", "user"): [Result(1, stderr="not logged in"), Result(0, stdout=_USER_JSON)],
+        # after the login octocat is signed in (login() says which step failed, so the
+        # account before the login is no longer read)
+        ("gh", "api", "user"): [Result(0, stdout=_USER_JSON)],
         ("gh", "auth", "setup-git"): [Result(1, stderr="failed")],
         ("gh", "auth", "token"): [Result(0, stdout="gho_token")],
     })
@@ -397,3 +398,20 @@ def test_secrets_menu_failed_login_does_not_adopt_the_previous_account(
         ("gh", "auth", "token"): Result(0, stdout="gho_token"),
     })
     assert creds_src.resolve_interactively(Ctx(os=OMARCHY, ex=ex)) is None
+
+
+def test_secrets_menu_login_keeps_the_same_account_when_only_setup_git_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Re-signing in as the account already signed in, with only `gh auth setup-git`
+    failing: the login completed, so its credentials come back (not None)."""
+    from tests.scripted import Scripted
+
+    monkeypatch.setattr(creds_src, "_ask_choice", lambda signed_in_as: "gh")
+    ex = Scripted(present={"gh", "git"}, answers={
+        ("gh", "api", "user"): Result(0, stdout=_USER_JSON),
+        ("gh", "auth", "setup-git"): Result(1, stderr="failed"),
+        ("gh", "auth", "token"): Result(0, stdout="gho_token"),
+    })
+    got = creds_src.resolve_interactively(Ctx(os=OMARCHY, ex=ex))
+    assert got is not None and got["GIT_USER"] == "octocat"

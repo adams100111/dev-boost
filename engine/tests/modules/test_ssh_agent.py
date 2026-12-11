@@ -236,3 +236,50 @@ def test_macos_agent_state_loads_keychain_first_on_launchd_socket(home: Path) ->
 def test_macos_agent_state_without_launchd_agent(home: Path) -> None:
     ctx = _ctx(MAC, {GETENV: Result(1)})
     assert agent.agent_state(ctx, encrypted=True, fingerprint=FP) == "not-set-up"
+
+
+# --- linger, atomic files, a reload that failed last time ------------------------------
+
+
+def test_linger_enabled_reads_loginctl(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert agent.linger_enabled(_ctx(answers={LINGER: Result(0, "yes\n")})) is True
+    assert agent.linger_enabled(_ctx(answers={LINGER: Result(0, "no\n")})) is False
+    assert agent.linger_enabled(_ctx(answers={LINGER: Result(1, stderr="no such user")})) is False
+    monkeypatch.setattr(invoker, "run_user_name", lambda: "")
+    assert agent.linger_enabled(_ctx(answers={LINGER: Result(0, "yes\n")})) is False
+
+
+def test_env_files_written_atomically_with_mode_0644(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    replaced: list[str] = []
+    real_replace = os.replace
+
+    def spy(src: str, dst: str) -> None:
+        replaced.append(str(dst))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", spy)
+    old = os.umask(0o077)
+    try:
+        agent.ensure_agent(_ctx(answers={SHOW: LOADED, CAT: Result(0, stdout=UBUNTU_SOCKET)}))
+    finally:
+        os.umask(old)
+    envd = home / ".config" / "environment.d" / "50-devboost-ssh-agent.conf"
+    for path in (envd, agent.agent_env()):
+        assert str(path) in replaced
+        assert path.stat().st_mode & 0o777 == 0o644
+    assert not [p for p in envd.parent.iterdir() if p.name != envd.name]  # no temp left
+
+
+def test_failed_reload_is_retried_on_the_next_run(home: Path) -> None:
+    reload = ("systemctl", "--user", "daemon-reload")
+    need = ("systemctl", "--user", "show", "-p", "NeedDaemonReload", "--value",
+            "devboost-ssh-agent.service")
+    with pytest.raises(InstallError):
+        agent.ensure_agent(_ctx(answers={SHOW: NOT_FOUND, reload: Result(1, stderr="denied")}))
+    ctx = _ctx(answers={SHOW: NOT_FOUND, need: Result(0, stdout="yes\n")})
+    agent.ensure_agent(ctx)
+    assert ["systemctl", "--user", "daemon-reload"] in _ex(ctx).calls
