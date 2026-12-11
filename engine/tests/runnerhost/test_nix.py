@@ -111,7 +111,7 @@ def _machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **kw: object) -> M
 
 def _ensure(
     ex: Machine, tmp_path: Path, *, dry_run: bool = False, os_info: OsInfo = FEDORA,
-    systemd: bool = True,
+    systemd: bool = True, sudo: bool = False,
 ) -> Step:
     """`ensure` on a machine rooted at *tmp_path*; systemd is its init unless told not."""
     units = (tmp_path / "etc-systemd", tmp_path / "usr-lib-systemd")
@@ -123,7 +123,7 @@ def _ensure(
     try:
         return nix.ensure(
             Ctx(os=os_info, ex=outer, dry_run=dry_run),
-            nix_root=tmp_path / "nix", unit_dirs=units, fs_root=tmp_path,
+            nix_root=tmp_path / "nix", unit_dirs=units, fs_root=tmp_path, sudo=sudo,
         )
     finally:
         assert outer.calls == []  # mktemp and rm included: all on the system-scoped one
@@ -987,3 +987,65 @@ def test_a_config_file_over_the_size_cap_is_reported_not_trusted(
     problem = _trusted(tmp_path)
 
     assert problem is not None and str(conf) in problem and "too large" in problem
+
+
+# --- a workstation: the owner's account installs through sudo ---------------------------
+
+
+def test_sudo_as_a_user_runs_every_step_as_root_in_roots_temp_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A user's own temp dir would let them swap the binary root runs: the directory,
+    the download, the digest check and the run are all root's."""
+    ex = _machine(tmp_path, monkeypatch)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+
+    step = _ensure(ex, tmp_path, sudo=True)
+
+    assert [c[0] for c in ex.calls] == ["sudo"] * len(ex.calls)
+    assert [c[1] for c in ex.calls] == ["mktemp", "curl", "sha256sum", "chmod", "env", "rm"]
+    assert (step.name, step.state) == ("nix", "installed")
+
+
+def test_without_sudo_a_user_is_still_told_to_run_as_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ex = _machine(tmp_path, monkeypatch)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+
+    step = _ensure(ex, tmp_path)
+
+    assert ex.calls == [] and step.state == "needed"
+
+
+def test_macos_runs_the_darwin_binary_with_its_digest_and_planner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ex = _machine(tmp_path, monkeypatch)
+    monkeypatch.setattr(os, "geteuid", lambda: 501)
+    mac = OsInfo(distro="macos", family="macos", arch="aarch64")
+
+    step = _ensure(ex, tmp_path, os_info=mac, systemd=False, sudo=True)
+
+    pin = nix_installer_pin()
+    assert ex.calls[1][-1] == (
+        "https://github.com/DeterminateSystems/nix-installer/releases/download/"
+        f"v{pin.version}/nix-installer-aarch64-darwin"
+    )
+    assert ex.stdins[2] == f"{pin.sha256['aarch64-darwin']}  {BINARY}\n"
+    assert ex.calls[4] == [
+        "sudo", "env", "DETSYS_IDS_TELEMETRY=disabled", BINARY, "install", "macos",
+        "--no-confirm",
+    ]
+    assert step.state == "installed"
+
+
+def test_an_intel_mac_has_no_pinned_binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ex = _machine(tmp_path, monkeypatch)
+    intel = OsInfo(distro="macos", family="macos", arch="x86_64")
+
+    with pytest.raises(UnsupportedOS):
+        _ensure(ex, tmp_path, os_info=intel, systemd=False, sudo=True)
+    assert ex.calls == []

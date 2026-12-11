@@ -179,6 +179,7 @@ def profiles_file(tmp_path: Path) -> Path:
         'macos = ["ripgrep"]\n'
         'macos-desktop = ["macos-defaults"]\n'
         'ios = ["xcode"]\n'
+        'devenv = ["nix","devenv-cli"]\n'
         'macos-extras = ["maccy"]\n',
         encoding="utf-8",
     )

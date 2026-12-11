@@ -41,10 +41,12 @@ def test_only_the_foundation_modules_and_tailscale_need_sudo_on_macos() -> None:
     # all run sudo too.
     # docker: Colima's socket LaunchDaemon is written with sudo (M4-D5); Docker itself
     # decides per run whether that sudo is actually needed (Docker.sudo_needed).
+    # nix: the Nix installer runs as root. devenv-cli: devenv's cache goes into /etc/nix and
+    # the daemon is restarted; it asks only while the cache is missing (sudo_needed).
     flagged = {name for name, cls in load().items() if cls.needs_sudo_on_macos}
     assert flagged == {
         "xcode-clt", "homebrew", "rosetta", "tailscale",
-        "macos-limits", "macos-firewall", "xcode", "docker",
+        "macos-limits", "macos-firewall", "xcode", "docker", "nix", "devenv-cli",
     }
     assert XcodeClt.needs_sudo_on_macos and Homebrew.needs_sudo_on_macos
     assert Rosetta.needs_sudo_on_macos

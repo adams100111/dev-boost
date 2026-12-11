@@ -197,7 +197,10 @@ class NixInstallerSpec:
     """Pinned Determinate Systems Nix installer (the ``[nix-installer]`` block)."""
 
     version: str
-    sha256: dict[str, str]  # arch (x86_64, aarch64) -> digest of nix-installer-<arch>-linux
+    #: digest of each release binary: ``x86_64``/``aarch64`` -> ``nix-installer-<arch>-linux``,
+    #: ``aarch64-darwin`` -> ``nix-installer-aarch64-darwin`` (a Mac and a Linux arm64 share
+    #: the arch name, so the Mac's key names its OS).
+    sha256: dict[str, str]
 
 
 class _NixInstallerDigests(BaseModel):
@@ -205,6 +208,7 @@ class _NixInstallerDigests(BaseModel):
 
     x86_64: str = Field(pattern=r"^[0-9a-f]{64}$")
     aarch64: str = Field(pattern=r"^[0-9a-f]{64}$")
+    aarch64_darwin: str = Field(alias="aarch64-darwin", pattern=r"^[0-9a-f]{64}$")
 
 
 class _NixInstallerRow(BaseModel):
@@ -353,7 +357,7 @@ def nix_installer_pin() -> NixInstallerSpec:
         row = _NixInstallerRow.model_validate(_section("nix-installer"))
     except ValueError as exc:
         raise MediaError(f"[nix-installer] pin invalid: {exc}") from exc
-    return NixInstallerSpec(version=row.version, sha256=row.sha256.model_dump())
+    return NixInstallerSpec(version=row.version, sha256=row.sha256.model_dump(by_alias=True))
 
 
 def supported() -> list[Os]:

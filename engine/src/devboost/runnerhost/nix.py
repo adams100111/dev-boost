@@ -73,6 +73,8 @@ _DAEMON_PACKAGE = {
 #: The installer's flags, from its README and `src/cli/subcommand/install` (v3.24.5):
 #: `--no-confirm` runs unattended. Its default is Determinate Nix.
 INSTALLER_ARGS = ("install", "linux", "--no-confirm")
+#: The same on a Mac: its planner is `macos`.
+INSTALLER_ARGS_MACOS = ("install", "macos", "--no-confirm")
 #: The install report's only off switch (detsys-ids-client 0.7.0, `is_telemetry_enabled`).
 #: `--diagnostic-endpoint=` is not one: an empty endpoint fails to build its transport and
 #: `build_or_default` then falls back to the default endpoint.
@@ -92,12 +94,17 @@ _DONE = ("Completed", "Skipped")
 _NOT_DONE = ("Progress", "Uncompleted")
 
 
-def installer_url(arch: str) -> str:
+def installer_url(arch: str, platform: str = "linux") -> str:
     """The release asset the GitHub API's digest (the catalog pin) describes."""
     return (
         "https://github.com/DeterminateSystems/nix-installer/releases/download/"
-        f"v{nix_installer_pin().version}/nix-installer-{arch}-linux"
+        f"v{nix_installer_pin().version}/nix-installer-{arch}-{platform}"
     )
+
+
+def daemon_ready(nix_root: Path = NIX_ROOT) -> bool:
+    """Whether the multi-user daemon's socket is there (the same path on a Mac)."""
+    return _daemon_socket(nix_root)
 
 
 def _daemon_socket(nix_root: Path) -> bool:
@@ -280,7 +287,8 @@ def _install_failed(
 
 
 def _install(
-    ctx: Ctx, arch: str, sha256: str, nix_root: Path, present: Callable[[], Step | None]
+    ctx: Ctx, arch: str, sha256: str, nix_root: Path, present: Callable[[], Step | None],
+    *, sudo: bool = False,
 ) -> None:
     """Download the pinned installer binary, check its digest, run it.
 
@@ -290,24 +298,31 @@ def _install(
     Everything here, the temp dir's `mktemp` and `rm` and the installer's own lookups
     (`systemctl`, `useradd`, …) included, runs on the system PATH with root's passwd
     home: a `sha256sum` in some `$HOME/.local/bin` never checks the digest.
+
+    With *sudo* (an owner's account on a workstation) every one of those commands runs
+    through sudo, the temp dir included: a binary root runs never sits in a directory
+    the account could write to.
     """
+    macos = ctx.os.family == "macos"
     ctx = replace(ctx, ex=system_scoped(ctx.ex))
     # The installer reads its settings from NIX_INSTALLER_* (a package URL, --force, …):
     # none of the caller's reach it. `env` does it because an executor only adds variables.
     unset = [arg for name in sorted(os.environ) if name.startswith("NIX_INSTALLER")
              for arg in ("-u", name)]
-    with tmpdir.made(ctx, "nix") as tmp:
+    args = INSTALLER_ARGS_MACOS if macos else INSTALLER_ARGS
+    url = installer_url(arch, "darwin" if macos else "linux")
+    with tmpdir.made(ctx, "nix", sudo=sudo) as tmp:
         binary = f"{tmp}/nix-installer"
-        run = ["env", *unset, INSTALLER_ENV, binary, *INSTALLER_ARGS]
+        run = ["env", *unset, INSTALLER_ENV, binary, *args]
         for argv, stdin in (
-            ([DOWNLOAD[0], *DOWNLOAD_LIMITS, *DOWNLOAD[1:], binary, installer_url(arch)], None),
+            ([DOWNLOAD[0], *DOWNLOAD_LIMITS, *DOWNLOAD[1:], binary, url], None),
             (["sha256sum", "-c", "-"], f"{sha256}  {binary}\n"),
             (["chmod", "700", binary], None),
         ):
-            res = ctx.ex.run(argv, stdin=stdin)
+            res = ctx.ex.run(argv, stdin=stdin, sudo=sudo)
             if not res.ok:
                 raise InstallError("nix", " ".join(argv), res.code)
-        res = ctx.ex.run(run)
+        res = ctx.ex.run(run, sudo=sudo)
         command = " ".join(run)
         if res.code == 126:  # env(1): the command was found but could not be invoked
             raise _install_failed(
@@ -336,8 +351,14 @@ def ensure(
     nix_root: Path = NIX_ROOT,
     unit_dirs: Sequence[Path] = UNIT_DIRS,
     fs_root: Path = FS_ROOT,
+    sudo: bool = False,
 ) -> Step:
-    """Install multi-user Nix when the machine has none; never change one that is there."""
+    """Install multi-user Nix when the machine has none; never change one that is there.
+
+    *sudo*: the caller is the owner's account on a workstation (`devboost install nix`),
+    so the install runs through sudo instead of requiring root. On a Mac the installer's
+    `macos` planner runs; it needs no systemd.
+    """
     if _daemon_socket(nix_root):
         determinate = any(
             _exists(p)
@@ -352,20 +373,22 @@ def ensure(
     found = present()
     if found is not None:
         return found
-    if not (fs_root / SYSTEMD_RUNNING).is_dir():
+    macos = ctx.os.family == "macos"
+    if not macos and not (fs_root / SYSTEMD_RUNNING).is_dir():
         return Step(
             "nix", "needed",
             "multi-user Nix needs systemd, which is not running on this machine",
         )
-    sha256 = nix_installer_pin().sha256.get(ctx.os.arch)
+    key = f"{ctx.os.arch}-darwin" if macos else ctx.os.arch
+    sha256 = nix_installer_pin().sha256.get(key)
     if sha256 is None:
-        raise UnsupportedOS(f"no pinned Nix installer binary for {ctx.os.arch!r}")
+        raise UnsupportedOS(f"no pinned Nix installer binary for {key!r}")
     if ctx.dry_run:  # before the root check: a dry run says what the real run would do
         return Step("nix", "would-install", "Determinate Nix, multi-user, by its installer")
-    if os.geteuid() != 0:
+    if os.geteuid() != 0 and not sudo:
         # As a user the installer re-runs itself through sudo, from that user's temp dir.
         return Step("nix", "needed", "installing Nix needs root; run this as root")
-    _install(ctx, ctx.os.arch, sha256, nix_root, present)
+    _install(ctx, ctx.os.arch, sha256, nix_root, present, sudo=sudo and os.geteuid() != 0)
     return Step("nix", "installed", "Determinate Nix, multi-user, flakes on")
 
 
@@ -415,6 +438,11 @@ def _settings(
             name, _, value = line.partition("=")
             found.append((path, name.strip(), value.split()))
     return found
+
+
+def conf_settings(path: Path) -> list[tuple[Path, str, list[str]]]:
+    """Every ``name = values`` line of the Nix config *path* and what it includes."""
+    return _settings(path, set(), [])
 
 
 def trusted_problem(

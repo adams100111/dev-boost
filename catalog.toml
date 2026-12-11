@@ -139,3 +139,4 @@ version = "3.24.5"
 [nix-installer.sha256]
 x86_64 = "56c44b05e0e12ec9296448e07db44c8532efba1745cca4d163f54c011ac15ebb"
 aarch64 = "5e36d8cf36e240e450a38555f4de0df34ac210e30c0ca17b3bc7ba4f79834829"
+"aarch64-darwin" = "77baae9ff4aba160439b2d45c935adca9c50d5fcdd847602fa9cebeb90ea2321"
