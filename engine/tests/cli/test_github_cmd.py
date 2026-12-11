@@ -78,6 +78,8 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
     monkeypatch.setenv("DEVBOOST_NONINTERACTIVE", "1")
     monkeypatch.setattr(socket, "gethostname", lambda: "hp-ubts")
+    for var in ("DISPLAY", "WAYLAND_DISPLAY", "SSH_CONNECTION", "SSH_TTY"):
+        monkeypatch.delenv(var, raising=False)  # the browser decision reads the session
     # The root callback's release check fetches over the network.
     monkeypatch.setattr(cli_app, "_maybe_warn_update", lambda: None)
     ssh = tmp_path / ".ssh"
@@ -95,7 +97,8 @@ def _key(home: Path) -> Path:
 
 def _ssh_t(home: Path) -> tuple[str, ...]:
     return ("ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
-            "-o", "StrictHostKeyChecking=yes", "-i", str(home / ".ssh" / "id_ed25519"),
+            "-o", "StrictHostKeyChecking=yes", "-o", "AddKeysToAgent=no",
+            "-o", "UpdateHostKeys=no", "-i", str(home / ".ssh" / "id_ed25519"),
             "git@github.com")
 
 
@@ -265,6 +268,7 @@ def test_missing_scope_at_a_terminal_is_refreshed(
     })
     _use(monkeypatch, ex, Http(HttpResponse(200, _LISTED)))
     monkeypatch.setattr(creds_src, "is_interactive", lambda: True)
+    monkeypatch.setenv("DISPLAY", ":0")  # a desktop session: gh opens the browser
     res = runner.invoke(app, ["github"])
     assert res.exit_code == 0, res.output
     assert ["gh", "auth", "refresh", "--hostname", "github.com", "--scopes",
@@ -429,7 +433,7 @@ def test_root_is_refused(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Linux's case: on macOS the root callback refuses root before the sub-app runs.
     monkeypatch.setattr("devboost.cli.app.plat.invocation_error", lambda *_: None)
     monkeypatch.setattr(os, "geteuid", lambda: 0)
-    for argv in (["github"], ["github", "unlock"]):
+    for argv in (["github"], ["github", "status"], ["github", "unlock"]):
         res = runner.invoke(app, argv)
         assert res.exit_code == 2
         assert "run it without sudo" in res.output
@@ -456,6 +460,8 @@ def test_unlock_unattended_does_not_prompt(home: Path, monkeypatch: pytest.Monke
 
 def test_unlock_adds_the_key(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     key = _key(home)
+    (home / "run").mkdir()
+    (home / "run" / "openssh_agent").touch()
     ex = _scripted(home, monkeypatch, Http(HttpResponse(200, "[]")), keygen_y=_LOCKED)
     monkeypatch.setattr(creds_src, "is_interactive", lambda: True)
     res = runner.invoke(app, ["github", "unlock"])
@@ -549,3 +555,85 @@ def test_linger_on_adds_no_row(home: Path, monkeypatch: pytest.MonkeyPatch) -> N
     ex = Scripted(answers=_encrypted_linux(home, "yes"))
     _use(monkeypatch, ex, Http(HttpResponse(200, _LISTED)))
     assert "linger" not in runner.invoke(app, ["github", "status"]).output
+
+
+
+# --- final wave: macOS UseKeychain, gh offline, timeouts ------------------------------
+
+MAC = OsInfo("macos", "macos", "aarch64")
+_LAUNCHD = Result(0, stdout="/private/tmp/com.apple.launchd.Ab12/Listeners\n")
+
+
+def _mac_encrypted(home: Path, monkeypatch: pytest.MonkeyPatch) -> Scripted:
+    _key(home)
+    ex = Scripted(answers=_answers(home, keygen_y=_LOCKED) | {
+        ("launchctl", "getenv", "SSH_AUTH_SOCK"): _LAUNCHD,
+        ("ssh-add", "-l"): Result(0, stdout=_FP),
+    })
+    ex.present |= {"gh", "ssh", "ssh-keygen"}
+    monkeypatch.setattr(github_cmd, "_ctx", lambda: Ctx(os=MAC, ex=ex))
+    monkeypatch.setattr(github, "urllib_http", Http(HttpResponse(200, _LISTED)))
+    return ex
+
+
+def test_existing_mac_gets_use_keychain_once(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from devboost.modules import ssh_setup
+
+    _mac_encrypted(home, monkeypatch)
+    cfg = home / ".ssh" / "config"
+    cfg.write_text(ssh_setup._ensure_block("", mac=False), encoding="utf-8")  # the old block
+    warn = "  ! agent       UseKeychain not in ~/.ssh/config: needs you: devboost github"
+    before = runner.invoke(app, ["github", "status"])
+    assert warn in before.output
+    assert "UseKeychain" not in cfg.read_text(encoding="utf-8")  # status writes nothing
+    for _ in range(2):
+        res = runner.invoke(app, ["github"])
+        assert res.exit_code == 0, res.output
+        assert warn not in res.output
+    assert cfg.read_text(encoding="utf-8").count("  UseKeychain yes\n") == 1
+    assert warn not in runner.invoke(app, ["github", "status"]).output
+
+
+def test_setup_writes_the_managed_block_on_linux_too(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _key(home)
+    _scripted(home, monkeypatch, Http(HttpResponse(200, _LISTED)))
+    runner.invoke(app, ["github"])
+    cfg = (home / ".ssh" / "config").read_text(encoding="utf-8")
+    assert "IdentityFile ~/.ssh/id_ed25519" in cfg and "UseKeychain" not in cfg
+
+
+_TIMEOUT_STATUS = Result(1, stdout="""github.com
+  X Timeout trying to log in to github.com account adams100111 (keyring)
+  - Active account: true
+""")
+
+
+def test_offline_gh_is_a_warning_and_never_logs_in(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _key(home)
+    ex = _scripted(home, monkeypatch, Http(HttpResponse(200, _LISTED)), status=_TIMEOUT_STATUS)
+    monkeypatch.setattr(creds_src, "is_interactive", lambda: True)
+    for argv in (["github"], ["github", "status"]):
+        res = runner.invoke(app, argv)
+        assert "  ! gh          could not reach GitHub (signed in as adams100111)" in res.output
+    assert not any(c[:3] in (["gh", "auth", "login"], ["gh", "auth", "refresh"])
+                   for c in ex.calls)
+
+
+def test_gh_token_has_a_timeout(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _key(home)
+    ex = _scripted(home, monkeypatch, Http(HttpResponse(200, _LISTED)))
+    seen: list[object] = []
+    real = ex.run
+
+    def run(argv: list[str], **kw: object) -> Result:
+        if argv[:3] == ["gh", "auth", "token"]:
+            seen.append(kw.get("timeout"))
+        return real(argv, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ex, "run", run)
+    runner.invoke(app, ["github", "status"])
+    assert seen == [30.0]

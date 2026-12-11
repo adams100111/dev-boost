@@ -86,8 +86,11 @@ def _write_if_changed(path: Path, text: str) -> bool:
     """Write *text* when it differs; True when it did. Atomic (a temp file beside it, then
     os.replace), so a reader (a login shell, systemd) never sees half a file; mode 0644,
     set explicitly rather than left to the umask."""
-    if path.exists() and path.read_text(encoding="utf-8") == text:
-        return False
+    try:
+        if path.read_text(encoding="utf-8") == text:
+            return False
+    except (OSError, UnicodeDecodeError):  # absent, unreadable or garbled: write it anew
+        pass
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
@@ -200,6 +203,9 @@ def agent_state(ctx: Ctx, *, encrypted: bool, fingerprint: str) -> AgentState:
 
 def unlock(ctx: Ctx, key: Path) -> bool:
     """Add *key* to the machine's agent; ssh-add asks for the passphrase itself."""
+    if ctx.os.family != "macos" and not Path(machine_socket()).exists():
+        log.warn("ssh-agent: the agent isn't set up: run devboost github")
+        return False
     env = socket_env(ctx)
     if env is None:
         log.warn("ssh-agent: launchd runs no ssh-agent for this account "

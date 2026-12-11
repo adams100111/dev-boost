@@ -218,3 +218,23 @@ def test_ssh_setup_offline_warns_and_never_raises(
     SshSetup().install(ctx)  # no traceback: offline is a warning, retried next run
     assert any("cannot list GitHub keys" in s for s in said)
     assert SshSetup().verify(ctx) is False
+
+
+def test_ensure_config_adds_use_keychain_to_an_old_mac_block(home: Path) -> None:
+    # An existing Mac: ssh-setup verified long ago, so its block predates UseKeychain.
+    cfg = home / ".ssh" / "config"
+    cfg.write_text("Host work\n  User git\n\n" + ssh_setup._ensure_block("", mac=False),
+                   encoding="utf-8")
+    assert ssh_setup.keychain_configured() is False
+    ssh_setup.ensure_config(_ctx(MAC))
+    ssh_setup.ensure_config(_ctx(MAC))
+    text = cfg.read_text(encoding="utf-8")
+    assert text.count("  UseKeychain yes\n") == 1
+    assert text.startswith("Host work\n  User git\n")
+    assert ssh_setup.keychain_configured() is True
+
+
+def test_ensure_config_on_linux_has_no_use_keychain(home: Path) -> None:
+    ssh_setup.ensure_config(_ctx())
+    assert "UseKeychain" not in (home / ".ssh" / "config").read_text(encoding="utf-8")
+    assert ssh_setup.keychain_configured() is False

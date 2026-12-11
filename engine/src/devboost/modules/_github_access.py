@@ -6,8 +6,10 @@ says what it found; nothing here passes silently ("already done" is reported too
 
 from __future__ import annotations
 
+import os
 import re
 import socket
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -34,6 +36,10 @@ _WRONG_PASSPHRASE = "incorrect passphrase supplied to decrypt private key"
 _HI = re.compile(r"Hi (\S+)! You've successfully authenticated")
 #: Seconds the proof may take: a dead network must not hang `devboost github status`.
 _SSH_TIMEOUT = 30.0
+#: The same for gh's network calls (`gh auth status`, `gh auth token`).
+GH_TIMEOUT = 30.0
+#: What the executor answers for a command it stopped at its timeout (coreutils' code).
+_TIMED_OUT = 124
 
 
 def _key_path() -> Path:
@@ -109,12 +115,13 @@ def _is_private_key(path: Path) -> bool:
 def other_keys() -> list[str]:
     """Names of the private keys in ~/.ssh other than the machine key (information only)."""
     ssh = home() / ".ssh"
-    if not ssh.is_dir():
+    try:
+        return sorted(
+            p.name for p in ssh.iterdir()
+            if p.name != _KEY_NAME and p.is_file() and _is_private_key(p)
+        )
+    except OSError:  # absent or unreadable ~/.ssh: nothing to list
         return []
-    return sorted(
-        p.name for p in ssh.iterdir()
-        if p.name != _KEY_NAME and p.is_file() and _is_private_key(p)
-    )
 
 
 @dataclass(frozen=True)
@@ -140,7 +147,10 @@ def registration(
     pub = info.path.with_name(info.path.name + ".pub")
     if not pub.exists():
         return Registration("unlisted", reason=f"no public key file {pub}")
-    body = github.key_body(pub.read_text(encoding="utf-8"))
+    try:
+        body = github.key_body(pub.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError) as exc:
+        raise GithubError(f"cannot read {pub}: {exc}") from exc
     try:
         keys = github.list_ssh_keys(pat, http=transport)
     except GithubError as exc:
@@ -178,8 +188,11 @@ def ssh_proof(ctx: Ctx) -> SshProof:
     # Only the machine key may answer: another account's key in the agent must not.
     # StrictHostKeyChecking=yes: an unknown github.com is refused, never written to
     # known_hosts (setup seeds GitHub's published keys first; status writes nothing).
+    # AddKeysToAgent=no, UpdateHostKeys=no: the proof never changes the agent or
+    # known_hosts either, whatever ~/.ssh/config says.
     argv = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
-            "-o", "StrictHostKeyChecking=yes", "-i", str(_key_path()), "git@github.com"]
+            "-o", "StrictHostKeyChecking=yes", "-o", "AddKeysToAgent=no",
+            "-o", "UpdateHostKeys=no", "-i", str(_key_path()), "git@github.com"]
     res = ctx.ex.run(argv, env=env, timeout=_SSH_TIMEOUT)
     out = res.stdout + res.stderr
     hi = _HI.search(out)
@@ -215,10 +228,11 @@ class GhStatus:
     protocol: str
     #: Where gh keeps the token: "keyring", a hosts.yml path (plain text), "GH_TOKEN", …
     storage: str = ""
+    #: gh is signed in but could not reach GitHub to check the token (offline).
+    unreachable: bool = False
 
 
-def active_block(text: str) -> list[str] | None:
-    """The lines of gh's active, logged-in account (gh prints one block per account)."""
+def _blocks(text: str) -> list[list[str]]:
     blocks: list[list[str]] = []
     for line in text.splitlines():
         # A block starts at an account line: "✓ Logged in to …", "X Failed to log in to …",
@@ -227,6 +241,29 @@ def active_block(text: str) -> list[str] | None:
             blocks.append([line])
         elif blocks:
             blocks[-1].append(line)
+    return blocks
+
+
+def _failed_active(text: str) -> list[str] | None:
+    """The active account's block when gh could not check it (a timeout or an error)."""
+    for block in _blocks(text):
+        if "log in to" in block[0] and any("Active account: true" in ln for ln in block):
+            return block
+    return None
+
+
+def _github_answers() -> bool:
+    """api.github.com answers at all (any HTTP status): told apart from offline."""
+    try:
+        github.urllib_http("GET", github.API, {}, None)
+    except GithubError:
+        return False
+    return True
+
+
+def active_block(text: str) -> list[str] | None:
+    """The lines of gh's active, logged-in account (gh prints one block per account)."""
+    blocks = _blocks(text)
     for block in blocks:
         if "Logged in to" in block[0] and any("Active account: true" in ln for ln in block):
             return block
@@ -251,10 +288,22 @@ def gh_status(ctx: Ctx) -> GhStatus | None:
     gh is missing or not signed in."""
     if not ctx.ex.which("gh"):
         return None
-    res = ctx.ex.run(["gh", "auth", "status", *_HOST])
-    block = active_block(res.stdout + "\n" + res.stderr)
+    res = ctx.ex.run(["gh", "auth", "status", *_HOST], timeout=GH_TIMEOUT)
+    if res.code == _TIMED_OUT:
+        return GhStatus("", (), "", unreachable=True)
+    text = res.stdout + "\n" + res.stderr
+    block = active_block(text)
     if block is None:
-        return None
+        # gh prints "the token is invalid" for any error but a timeout, a DNS failure
+        # included (cli/cli pkg/cmd/auth/status/status.go), so GitHub is asked directly:
+        # offline is not "signed out", and must never start a fresh login.
+        failed = _failed_active(text)
+        if failed is None or ("Timeout trying" not in failed[0] and _github_answers()):
+            return None
+        who = re.search(r"account (\S+)", failed[0])
+        stored = re.search(r"\(([^()]*)\)\s*$", failed[0])
+        return GhStatus(who.group(1) if who else "", (), "",
+                        stored.group(1) if stored else "", unreachable=True)
     # gh >= 2.40: "Logged in to github.com account <user>"; older: "… as <user>".
     user = re.search(r"(?:account|as) (\S+)", block[0])
     if user is None:
@@ -272,10 +321,19 @@ def has_key_scope(st: GhStatus) -> bool:
     return KEY_SCOPE in st.scopes
 
 
+def session_has_browser(family: str, env: Mapping[str, str]) -> bool:
+    """Whether gh can open a browser for *this* session, which the machine's systemd target
+    does not tell: a desktop box reached over SSH or mosh has none. Linux: a display
+    (X11 or Wayland) in the environment; macOS: not an SSH session."""
+    if family == "macos":
+        return not (env.get("SSH_CONNECTION") or env.get("SSH_TTY"))
+    return bool(env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))
+
+
 def _web_flow(ctx: Ctx, argv: list[str]) -> bool:
-    """Run gh's web flow with the terminal. Desktop: gh opens the browser and copies the
-    code (`--clipboard`). Headless: no browser launch, dev-boost's own line instead."""
-    if not ctx.os.headless:
+    """Run gh's web flow with the terminal. A browser here: gh opens it and copies the code
+    (`--clipboard`). None: no browser launch, dev-boost's own line instead."""
+    if session_has_browser(ctx.os.family, os.environ):
         return ctx.ex.run([*argv, "--clipboard"], interactive=True).ok
     log.info(_DEVICE_LINE)
     return ctx.ex.run(argv, env=_HEADLESS_ENV, interactive=True).ok

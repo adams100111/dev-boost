@@ -69,6 +69,9 @@ Unattended (no TTY), `devboost github` never prompts: it does what needs no answ
      `xdg-open` noise. *(Builder: how gh is told not to launch a browser, e.g. its `GH_BROWSER` / `BROWSER`
      variable, is to be checked against gh's docs and its headless output tested.)*
    - Desktop: gh opens the browser and copies the code as it does today.
+   - Decided per session, not by the machine's systemd target: the browser path only with `DISPLAY` or
+     `WAYLAND_DISPLAY` set on Linux, or on macOS outside an SSH session (`SSH_CONNECTION`/`SSH_TTY`);
+     a desktop box reached over SSH or mosh gets the headless path.
 4. `gh auth setup-git`.
 
 `secrets`' menu row "Sign in with GitHub CLI" reuses this login (headless-clean output, `--skip-ssh-key`) but keeps
@@ -147,7 +150,7 @@ from then on macOS unlocks it at login by itself (F8). No prompt, no command.
 GitHub access on hp-ubts
   ✓ gh          signed in as adams100111 (ssh protocol)
   ✓ key         SHA256:Xk… ed25519, no passphrase
-  ✓ on GitHub   "hp-ubts-key", added 2026-12-11
+  ✓ on GitHub   already on GitHub as "hp-ubts-key" (added 2026-12-11)
   ✓ SSH         works (git@github.com as adams100111)
   – agent       not needed (key has no passphrase)
   ! token       stored in plain text (~/.config/gh/hosts.yml): no keyring on this machine

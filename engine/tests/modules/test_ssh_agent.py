@@ -143,6 +143,7 @@ def test_machine_socket_falls_back_to_run_user(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_unlock_targets_machine_socket_not_forwarded(home: Path, tmp_path: Path) -> None:
+    (tmp_path / "run" / "openssh_agent").touch()
     ctx = _ctx()
     key = home / ".ssh" / "id_ed25519"
     assert agent.unlock(ctx, key) is True
@@ -152,7 +153,8 @@ def test_unlock_targets_machine_socket_not_forwarded(home: Path, tmp_path: Path)
     assert ex.interactives == [True]
 
 
-def test_unlock_reports_failure(home: Path) -> None:
+def test_unlock_reports_failure(home: Path, tmp_path: Path) -> None:
+    (tmp_path / "run" / "openssh_agent").touch()
     ctx = _ctx(answers={("ssh-add",): Result(1, stderr="Bad passphrase")})
     assert agent.unlock(ctx, home / ".ssh" / "id_ed25519") is False
 
@@ -283,3 +285,35 @@ def test_failed_reload_is_retried_on_the_next_run(home: Path) -> None:
     ctx = _ctx(answers={SHOW: NOT_FOUND, need: Result(0, stdout="yes\n")})
     agent.ensure_agent(ctx)
     assert ["systemctl", "--user", "daemon-reload"] in _ex(ctx).calls
+
+
+def test_unreadable_old_file_is_rewritten_not_a_traceback(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = agent.agent_env()
+    env.parent.mkdir(parents=True)
+    env.write_text("old\n", encoding="utf-8")
+    real_read = Path.read_text
+
+    def read(self: Path, *a: object, **k: object) -> str:
+        if self == env:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_read(self, *a, **k)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", read)
+    agent.ensure_agent(_ctx(answers={SHOW: LOADED, CAT: Result(0, stdout=UBUNTU_SOCKET)}))
+    assert real_read(env, encoding="utf-8") == (
+        'export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/openssh_agent"\n')
+
+
+def test_linux_unlock_without_the_agent_says_so(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from devboost.core import log
+
+    lines: list[str] = []
+    monkeypatch.setattr(log, "warn", lines.append)
+    ctx = _ctx()  # no socket at $XDG_RUNTIME_DIR/openssh_agent
+    assert agent.unlock(ctx, home / ".ssh" / "id_ed25519") is False
+    assert not any(c[0] == "ssh-add" for c in _ex(ctx).calls)
+    assert any("the agent isn't set up: run devboost github" in ln for ln in lines)
