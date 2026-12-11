@@ -176,8 +176,10 @@ def ssh_proof(ctx: Ctx) -> SshProof:
     where `devboost github unlock` put it (spec 4.5)."""
     env = _ssh_agent.socket_env(ctx)
     # Only the machine key may answer: another account's key in the agent must not.
+    # StrictHostKeyChecking=yes: an unknown github.com is refused, never written to
+    # known_hosts (setup seeds GitHub's published keys first; status writes nothing).
     argv = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
-            "-i", str(_key_path()), "git@github.com"]
+            "-o", "StrictHostKeyChecking=yes", "-i", str(_key_path()), "git@github.com"]
     res = ctx.ex.run(argv, env=env, timeout=_SSH_TIMEOUT)
     out = res.stdout + res.stderr
     hi = _HI.search(out)
@@ -211,9 +213,11 @@ class GhStatus:
     user: str
     scopes: tuple[str, ...]
     protocol: str
+    #: Where gh keeps the token: "keyring", a hosts.yml path (plain text), "GH_TOKEN", …
+    storage: str = ""
 
 
-def _active_block(text: str) -> list[str] | None:
+def active_block(text: str) -> list[str] | None:
     """The lines of gh's active, logged-in account (gh prints one block per account)."""
     blocks: list[list[str]] = []
     for line in text.splitlines():
@@ -248,7 +252,7 @@ def gh_status(ctx: Ctx) -> GhStatus | None:
     if not ctx.ex.which("gh"):
         return None
     res = ctx.ex.run(["gh", "auth", "status", *_HOST])
-    block = _active_block(res.stdout + "\n" + res.stderr)
+    block = active_block(res.stdout + "\n" + res.stderr)
     if block is None:
         return None
     # gh >= 2.40: "Logged in to github.com account <user>"; older: "… as <user>".
@@ -258,7 +262,10 @@ def gh_status(ctx: Ctx) -> GhStatus | None:
     scopes = tuple(
         s.strip().strip("'\"") for s in _field(block, "Token scopes").split(",") if s.strip()
     )
-    return GhStatus(user.group(1), scopes, _field(block, "Git operations protocol"))
+    # The account line ends in "(keyring)", "(/home/u/.config/gh/hosts.yml)", "(GH_TOKEN)".
+    stored = re.search(r"\(([^()]*)\)\s*$", block[0])
+    return GhStatus(user.group(1), scopes, _field(block, "Git operations protocol"),
+                    stored.group(1) if stored else "")
 
 
 def has_key_scope(st: GhStatus) -> bool:
@@ -274,22 +281,42 @@ def _web_flow(ctx: Ctx, argv: list[str]) -> bool:
     return ctx.ex.run(argv, env=_HEADLESS_ENV, interactive=True).ok
 
 
-def login(ctx: Ctx, *, protocol: Literal["ssh", "https"]) -> bool:
+LoginResult = Literal["ok", "login-failed", "setup-git-failed"]
+
+
+def ensure_gh(ctx: Ctx) -> bool:
+    """Install gh when missing (needs no terminal); True when it is on PATH afterwards.
+    Raises InstallError when the package install fails."""
+    if ctx.ex.which("gh"):
+        return True
+    log.info("gh is not installed yet — installing it first")
+    pkg.install(ctx, "github-cli" if ctx.os.family == "arch" else "gh")
+    if ctx.ex.which("gh"):
+        return True
+    log.error("gh is still not on PATH after installing it")
+    return False
+
+
+def setup_git(ctx: Ctx) -> bool:
+    """`gh auth setup-git` (idempotent): git over HTTPS asks gh, so no token is stored."""
+    if ctx.ex.run(["gh", "auth", "setup-git"]).ok:
+        return True
+    log.warn("gh auth setup-git failed — git over HTTPS will ask for credentials")
+    return False
+
+
+def login(ctx: Ctx, *, protocol: Literal["ssh", "https"]) -> LoginResult:
     """Install gh when missing, sign it in through the web flow (gh gets the terminal), then
     point git at it. ``--skip-ssh-key``: dev-boost owns the machine key, so gh never adds a
-    second one. True when both steps succeeded."""
-    if not ctx.ex.which("gh"):
-        log.info("gh is not installed yet — installing it first")
-        pkg.install(ctx, "github-cli" if ctx.os.family == "arch" else "gh")
-        if not ctx.ex.which("gh"):
-            log.error("gh is still not on PATH after installing it — cannot sign in")
-            return False
+    second one. ``setup-git-failed``: signed in, but git over HTTPS will ask (warned)."""
+    if not ensure_gh(ctx):
+        return "login-failed"
     argv = ["gh", "auth", "login", *_HOST, "--git-protocol", protocol, "--web",
             "--skip-ssh-key"]
     if not _web_flow(ctx, argv):
         log.warn("gh auth login did not complete")
-        return False
-    return ctx.ex.run(["gh", "auth", "setup-git"]).ok
+        return "login-failed"
+    return "ok" if setup_git(ctx) else "setup-git-failed"
 
 
 def refresh_key_scope(ctx: Ctx) -> bool:

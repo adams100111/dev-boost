@@ -15,8 +15,9 @@ from devboost.cli import app as cli_app
 from devboost.cli import github_cmd
 from devboost.cli.app import app
 from devboost.core.osinfo import OsInfo
+from devboost.exec import invoker
 from devboost.exec.executor import FakeExecutor, NoPromptSudoExecutor, Result
-from devboost.exec.primitives import github
+from devboost.exec.primitives import github, pkg
 from devboost.exec.primitives.github import HttpResponse
 from devboost.model import Ctx
 from devboost.modules import _credentials as creds_src
@@ -94,7 +95,8 @@ def _key(home: Path) -> Path:
 
 def _ssh_t(home: Path) -> tuple[str, ...]:
     return ("ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
-            "-i", str(home / ".ssh" / "id_ed25519"), "git@github.com")
+            "-o", "StrictHostKeyChecking=yes", "-i", str(home / ".ssh" / "id_ed25519"),
+            "git@github.com")
 
 
 def _answers(home: Path, **over: Result) -> dict[tuple[str, ...], Result]:
@@ -127,7 +129,8 @@ def _scripted(home: Path, monkeypatch: pytest.MonkeyPatch, http: Http,
 def _wrote(calls: list[list[str]]) -> list[list[str]]:
     """Calls that would change something: keygen, login, refresh, agent set-up, ssh-add."""
     acting = (["ssh-keygen", "-t"], ["gh", "auth", "login"], ["gh", "auth", "refresh"],
-              ["gh", "auth", "setup-git"], ["systemctl"], ["loginctl"], ["ssh-add"])
+              ["gh", "auth", "setup-git"], ["systemctl"], ["loginctl", "enable-linger"],
+              ["sudo"], ["ssh-add"])
     return [c for c in calls if any(c[:len(a)] == a for a in acting)]
 
 
@@ -158,8 +161,14 @@ def test_set_up_machine_changes_nothing_and_reports_registered(
         "no keyring on this machine",
     ]
     assert http.posts == 0
-    assert _wrote(ex.calls) == []
+    # setup-git is idempotent and runs on the signed-in path too (spec 4.2); status: nothing.
+    assert _wrote(ex.calls) == [["gh", "auth", "setup-git"]]
     assert (home / ".ssh" / "known_hosts").read_text(encoding="utf-8") == known
+    # One `gh auth status` per command (the token's storage comes with it); the token
+    # from `gh auth token`, never `gh api user` (no commit email needed here).
+    assert ex.calls.count(["gh", "auth", "status", "--hostname", "github.com"]) == 2
+    assert ex.calls.count(["gh", "auth", "token", "--hostname", "github.com"]) == 2
+    assert not any(c[:3] == ["gh", "api", "user"] for c in ex.calls)
     assert _TOKEN not in setup.output + status.output
     assert not any(_TOKEN in " ".join(c) for c in ex.calls)
 
@@ -276,12 +285,13 @@ def test_other_account_is_a_warning_exit_0(home: Path, monkeypatch: pytest.Monke
     setup = runner.invoke(app, ["github"])
     status = runner.invoke(app, ["github", "status"])
     line = "  ! SSH         key works over SSH as dits-sa, but gh is signed in as adams100111"
+    reg = "  ! on GitHub   on another GitHub account (SSH answers as dits-sa)"
     assert setup.exit_code == 0, setup.output
-    assert line in setup.output
-    assert "  ! on GitHub   on another GitHub account" in setup.output
     assert status.exit_code == 0, status.output
-    assert line in status.output
-    assert "  ! on GitHub   not on adams100111's keys" in status.output
+    for out in (setup.output, status.output):
+        assert line in out
+        assert reg in out
+        assert "needs you" not in out
 
 
 # --- status is read-only -------------------------------------------------------------
@@ -461,3 +471,81 @@ def test_unattended_sudo_never_prompts(monkeypatch: pytest.MonkeyPatch) -> None:
     assert isinstance(ctx.ex, NoPromptSudoExecutor) and ctx.no_sudo
     monkeypatch.setattr(creds_src, "is_interactive", lambda: True)
     assert not isinstance(github_cmd._ctx().ex, NoPromptSudoExecutor)
+
+
+
+def test_cannot_ask_github_is_not_called_another_account(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _key(home)
+    hi = Result(1, stderr="Hi dits-sa! You've successfully authenticated, but GitHub does "
+                          "not provide shell access.\n")
+    ex = _scripted(home, monkeypatch, Http(HttpResponse(200, "[]")), ssh=hi)
+    ex.answers[("gh", "auth", "token")] = Result(1, stderr="no oauth token")
+    res = runner.invoke(app, ["github", "status"])
+    assert "  ✗ on GitHub   cannot ask GitHub: `gh auth token` gave no token" in res.output
+    assert "on another GitHub account" not in res.output
+
+
+def test_gh_missing_is_installed_even_unattended(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _key(home)
+    installed: list[str] = []
+    monkeypatch.setattr(pkg, "install", lambda ctx, *names: installed.extend(names))
+    ex = _scripted(home, monkeypatch, Http(HttpResponse(200, _LISTED)))
+    ex.present.discard("gh")
+    status = runner.invoke(app, ["github", "status"])
+    assert "  ✗ gh          gh not installed: needs you: devboost github" in status.output
+    assert installed == []
+    setup = runner.invoke(app, ["github"])
+    assert installed == ["gh"]  # no terminal needed for the install itself
+    assert "  ✗ gh          gh not installed: needs you: devboost github" in setup.output
+    assert not any(ex.interactives)
+
+
+def test_unreadable_public_key_is_a_row(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _key(home)
+    pub = home / ".ssh" / "id_ed25519.pub"
+    pub.unlink()
+    pub.mkdir()  # reading it fails (IsADirectoryError)
+    _scripted(home, monkeypatch, Http(HttpResponse(200, _LISTED)))
+    for argv in (["github", "status"], ["github"]):
+        res = runner.invoke(app, argv)
+        assert res.exception is None or isinstance(res.exception, SystemExit), argv
+        assert "id_ed25519.pub" in res.output
+
+
+def _encrypted_linux(home: Path, linger: str) -> dict[tuple[str, ...], Result]:
+    (home / "run").mkdir(exist_ok=True)
+    (home / "run" / "openssh_agent").touch()
+    over = _answers(home, keygen_y=_LOCKED)
+    over |= {
+        ("systemctl", "--user", "show"): Result(0, stdout="loaded\n"),
+        ("systemctl", "--user", "cat"): Result(0, stdout="ListenStream=%t/openssh_agent\n"),
+        ("loginctl", "show-user"): Result(0, stdout=linger + "\n"),
+        ("ssh-add", "-l"): Result(0, stdout=_FP),
+    }
+    return over
+
+
+def test_linger_off_is_a_warning_in_setup_and_status(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _key(home)
+    monkeypatch.setattr(invoker, "run_user_name", lambda: "dev")
+    ex = Scripted(answers=_encrypted_linux(home, "no"))
+    _use(monkeypatch, ex, Http(HttpResponse(200, _LISTED)))
+    line = "  ! agent       linger off: needs you: sudo loginctl enable-linger dev"
+    for argv in (["github"], ["github", "status"]):
+        res = runner.invoke(app, argv)
+        assert line in res.output, res.output
+        assert res.exit_code == 0, res.output  # a warning, not a failure
+
+
+def test_linger_on_adds_no_row(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _key(home)
+    monkeypatch.setattr(invoker, "run_user_name", lambda: "dev")
+    ex = Scripted(answers=_encrypted_linux(home, "yes"))
+    _use(monkeypatch, ex, Http(HttpResponse(200, _LISTED)))
+    assert "linger" not in runner.invoke(app, ["github", "status"]).output
