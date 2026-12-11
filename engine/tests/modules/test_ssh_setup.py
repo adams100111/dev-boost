@@ -22,6 +22,7 @@ from devboost.modules import ssh_setup
 from devboost.modules.ssh_setup import SshSetup
 
 FEDORA = OsInfo("fedora", "fedora", "x86_64")
+_REAL_HOST_KEYS = github.host_keys
 MAC = OsInfo("macos", "macos", "aarch64")
 _JSON = json.dumps({"GIT_USER": "alice", "GIT_EMAIL": "a@x", "GITHUB_PAT": "ghp_x"})
 
@@ -200,3 +201,20 @@ def test_ensure_block_twice_on_macos_keeps_one_use_keychain() -> None:
     twice = ssh_setup._ensure_block(ssh_setup._ensure_block("", mac=True), mac=True)
     assert twice.count("UseKeychain yes") == 1
     assert twice.count("IgnoreUnknown UseKeychain") == 1
+
+
+def test_ssh_setup_offline_warns_and_never_raises(
+    home: Path, monkeypatch: pytest.MonkeyPatch, said: list[str]
+) -> None:
+    import urllib.error
+    import urllib.request
+
+    def offline(*a: object, **k: object) -> object:
+        raise urllib.error.URLError("nodename nor servname provided")
+
+    monkeypatch.setattr(urllib.request, "urlopen", offline)
+    monkeypatch.setattr(github, "host_keys", _REAL_HOST_KEYS)
+    ctx = _ctx()
+    SshSetup().install(ctx)  # no traceback: offline is a warning, retried next run
+    assert any("cannot list GitHub keys" in s for s in said)
+    assert SshSetup().verify(ctx) is False

@@ -5,6 +5,7 @@ The HTTP transport is injectable so tests are hermetic (no network).
 
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -15,6 +16,8 @@ from typing import NamedTuple
 from devboost.core.errors import GithubError
 
 API = "https://api.github.com"
+#: Seconds one request may take: a dead network must not hang a run.
+_TIMEOUT = 30.0
 
 
 class HttpResponse(NamedTuple):
@@ -31,10 +34,15 @@ def _urllib_http(
 ) -> HttpResponse:
     req = urllib.request.Request(url, data=body, headers=dict(headers), method=method)
     try:
-        with urllib.request.urlopen(req) as resp:  # noqa: S310 — fixed api.github.com host
+        with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:  # noqa: S310 — fixed host
             return HttpResponse(resp.status, resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         return HttpResponse(exc.code, exc.read().decode("utf-8"))
+    # Offline, DNS, refused, reset, timed out (URLError and TimeoutError are OSErrors), or
+    # a dropped connection mid-answer: one error that names the call, never a traceback.
+    except (OSError, http.client.HTTPException) as exc:
+        reason = getattr(exc, "reason", None) or exc
+        raise GithubError(f"{method} {url.split('?')[0]}: {reason}") from exc
 
 
 #: The default transport, public so callers can name it as a default (tests inject a fake).
@@ -84,8 +92,11 @@ def host_keys(http: HttpFn = _urllib_http) -> list[str]:
 
     Returns [] on any failure: seeding known_hosts is best-effort, never a failed install.
     """
-    res = http("GET", "https://api.github.com/meta", {"Accept": "application/vnd.github+json"},
-               None)
+    try:
+        res = http("GET", "https://api.github.com/meta",
+                   {"Accept": "application/vnd.github+json"}, None)
+    except GithubError:
+        return []
     if res.status != 200:
         return []
     try:
@@ -139,27 +150,6 @@ def add_ssh_key(
     if resp.status == 422 and "key is already in use" in resp.body:
         raise KeyInUse("POST /user/keys: key is already in use")
     raise GithubError(f"POST /user/keys failed (HTTP {resp.status})")
-
-
-def upload_ssh_key(
-    pat: str,
-    pubkey_body: str,
-    title: str,
-    *,
-    api: str = API,
-    http: HttpFn = _urllib_http,
-) -> bool:
-    """Register a user SSH key. Idempotent: returns True if title/key already exist.
-
-    Returns True on success or already-registered; raises KeyInUse when the key is on
-    another account, GithubError on any other API failure.
-    """
-    body = key_body(pubkey_body)
-    for k in list_ssh_keys(pat, api=api, http=http):
-        if k.title == title or k.key == body:
-            return True
-    add_ssh_key(pat, body, title, api=api, http=http)
-    return True
 
 
 def add_deploy_key(

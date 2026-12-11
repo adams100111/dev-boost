@@ -332,7 +332,7 @@ def test_ssh_setup_without_credentials_is_non_blocking(
     def _never(*a: object, **k: object) -> bool:
         raise AssertionError("must not upload without credentials")
 
-    monkeypatch.setattr(github, "upload_ssh_key", _never)
+    monkeypatch.setattr(github, "add_ssh_key", _never)
     ctx = Ctx(os=MAC, ex=FakeExecutor(scripts={"security": Result(44)}))
     SshSetup().install(ctx)  # no bundle, no gh, no key: warns, does not raise
     assert SshSetup().verify(ctx) is False
