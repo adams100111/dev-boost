@@ -188,3 +188,78 @@ def test_node_is_ensured_here_not_through_claude_code(
     with_node = _ctx(present={"claude", "node"})
     ClaudePlugins().install(with_node)
     assert not any(c[0] == "mise" for c in with_node.ex.calls)  # type: ignore[attr-defined]
+
+
+# --- marketplaces are added, not only declared -------------------------------------------
+# Claude Code clones a marketplace declared in settings.json only when it starts
+# interactively, so on a fresh machine `claude plugin install` failed with "Plugin … not
+# found in marketplace …" for every non-official plugin until Claude had been started once.
+
+
+def _scripted(listed: str) -> Ctx:
+    from devboost.exec.executor import Result
+    from tests.scripted import Scripted
+
+    return Ctx(
+        os=FEDORA,
+        ex=Scripted(
+            present={"claude"},
+            answers={
+                ("claude", "plugin", "marketplace", "list", "--json"): Result(0, stdout=listed),
+                ("claude", "plugin", "list", "--json"): Result(0, stdout="[]"),
+            },
+        ),
+    )
+
+
+def test_missing_marketplaces_are_added_before_any_plugin_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _enable_clickup(tmp_path)
+    ctx = _scripted('[{"name": "claude-plugins-official"}]')
+
+    ClaudePlugins()._install_plugins(ctx)
+
+    calls = ctx.ex.calls  # type: ignore[attr-defined]
+    adds = [c for c in calls if c[:4] == ["claude", "plugin", "marketplace", "add"]]
+    added = {c[4] for c in adds}
+    assert "adams100111/clickup-flow" in added
+    assert "nextlevelbuilder/ui-ux-pro-max-skill" in added
+    assert "anthropics/claude-plugins-official" not in added  # already there
+    assert all(c[5:] == ["--scope", "user"] for c in adds)
+    first_install = next(i for i, c in enumerate(calls) if c[:3] == ["claude", "plugin", "install"])
+    assert max(calls.index(c) for c in adds) < first_install
+
+
+def test_a_failed_marketplace_add_is_named_and_the_run_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from devboost.core import log
+    from devboost.exec.executor import Result
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    warned: list[str] = []
+    monkeypatch.setattr(log, "warn", warned.append)
+    ctx = _scripted("[]")
+    ctx.ex.answers[("claude", "plugin", "marketplace", "add", "zoom/skills")] = Result(  # type: ignore[attr-defined]
+        1, stderr="clone failed"
+    )
+
+    ClaudePlugins()._install_plugins(ctx)
+
+    assert any("zoom-skills" in w and "clone failed" in w for w in warned), warned
+    assert any(c[:3] == ["claude", "plugin", "install"] for c in ctx.ex.calls)  # type: ignore[attr-defined]
+
+
+def test_an_unreadable_marketplace_list_adds_every_marketplace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Adding is idempotent ("already on disk"), so not knowing what is there is safe."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ctx = _scripted("not json")
+
+    ClaudePlugins()._install_plugins(ctx)
+
+    added = {c[4] for c in ctx.ex.calls if c[:4] == ["claude", "plugin", "marketplace", "add"]}  # type: ignore[attr-defined]
+    assert added == {m["repo"] for m in MARKETPLACES.values()}
