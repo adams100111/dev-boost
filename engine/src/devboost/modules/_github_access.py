@@ -17,6 +17,7 @@ from devboost.core.errors import GithubError, InstallError
 from devboost.exec.primitives import github, pkg
 from devboost.exec.primitives.github import HttpFn, KeyInUse
 from devboost.model import Ctx
+from devboost.modules import _ssh_agent
 from devboost.modules.secrets import home
 
 #: The machine key: dev-boost's managed ~/.ssh/config block pins it (ssh_setup._BLOCK).
@@ -162,26 +163,29 @@ class SshProof:
     reason: Literal["", "locked", "denied", "hostkey", "other"] = ""
 
 
-def _agent_holds(ctx: Ctx, fingerprint: str) -> bool:
+def _agent_holds(ctx: Ctx, fingerprint: str, env: dict[str, str] | None) -> bool:
     # `ssh-add -l` lines: "<bits> <fingerprint> <comment> (<type>)"; exit 1 = no identities,
     # 2 = no agent. Other keys do not count: IdentitiesOnly offers only the machine key.
-    res = ctx.ex.run(["ssh-add", "-l"])
+    res = ctx.ex.run(["ssh-add", "-l"], env=env)
     return res.ok and any(fingerprint in line.split() for line in res.stdout.splitlines())
 
 
 def ssh_proof(ctx: Ctx) -> SshProof:
-    """`ssh -T git@github.com`: who GitHub says this machine is, or why it would not say."""
+    """`ssh -T git@github.com`: who GitHub says this machine is, or why it would not say.
+    The key is offered from the machine's own agent, never an inherited (forwarded) one:
+    where `devboost github unlock` put it (spec 4.5)."""
+    env = _ssh_agent._socket_env(ctx)
     # Only the machine key may answer: another account's key in the agent must not.
     argv = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
             "-i", str(_key_path()), "git@github.com"]
-    res = ctx.ex.run(argv, timeout=_SSH_TIMEOUT)
+    res = ctx.ex.run(argv, env=env, timeout=_SSH_TIMEOUT)
     out = res.stdout + res.stderr
     hi = _HI.search(out)
     if hi:
         return SshProof(True, hi.group(1))
     if "Permission denied (publickey)" in out:
         info = key_info(ctx)
-        if info is not None and info.encrypted and not _agent_holds(ctx, info.fingerprint):
+        if info is not None and info.encrypted and not _agent_holds(ctx, info.fingerprint, env):
             return SshProof(False, reason="locked")
         return SshProof(False, reason="denied")
     if "Host key verification failed" in out:

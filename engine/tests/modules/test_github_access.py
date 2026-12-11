@@ -413,3 +413,22 @@ def test_headless_refresh_sets_gh_browser(logs: list[str]) -> None:
     gha.refresh_key_scope(ctx)
     assert ex.envs[ex.calls.index(_REFRESH)] == {"GH_BROWSER": "true"}
     assert _DEVICE in "".join(logs)
+
+
+def test_ssh_proof_asks_the_machine_agent_not_an_inherited_one(
+    ssh_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A fresh SSH session has no (or a forwarded) SSH_AUTH_SOCK; the key was unlocked
+    # into the machine's own agent, so the proof must offer it from there (spec 4.5).
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/ssh-forwarded/agent.1")
+    _with_key(ssh_dir)
+    ctx, ex = _ctx({
+        _ssh(ssh_dir): _DENIED,
+        ("ssh-keygen", "-y"): _LOCKED,
+        ("ssh-add", "-l"): Result(1, stdout="The agent has no identities.\n"),
+    })
+    gha.ssh_proof(ctx)
+    machine = {"SSH_AUTH_SOCK": "/run/user/1000/openssh_agent"}
+    asked = [ex.envs[i] for i, c in enumerate(ex.calls) if c[0] in ("ssh", "ssh-add")]
+    assert asked == [machine, machine]

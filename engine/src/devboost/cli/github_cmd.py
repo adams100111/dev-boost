@@ -17,7 +17,7 @@ import typer
 
 from devboost.core import log, osinfo
 from devboost.core.errors import GithubError, InstallError
-from devboost.exec.executor import RealExecutor
+from devboost.exec.executor import NoPromptSudoExecutor, RealExecutor
 from devboost.exec.primitives import github
 from devboost.model import Ctx
 from devboost.modules import _credentials as creds_src
@@ -46,7 +46,10 @@ class Row:
 
 
 def _ctx() -> Ctx:
-    return Ctx(os=osinfo.detect(), ex=RealExecutor())
+    if creds_src.is_interactive():
+        return Ctx(os=osinfo.detect(), ex=RealExecutor())
+    # Unattended: a sudo step (linger) fails fast instead of prompting (ruling C-R18).
+    return Ctx(os=osinfo.detect(), ex=NoPromptSudoExecutor(RealExecutor()), no_sudo=True)
 
 
 def _why(exc: Exception) -> str:

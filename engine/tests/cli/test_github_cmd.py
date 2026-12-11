@@ -15,7 +15,7 @@ from devboost.cli import app as cli_app
 from devboost.cli import github_cmd
 from devboost.cli.app import app
 from devboost.core.osinfo import OsInfo
-from devboost.exec.executor import FakeExecutor, Result
+from devboost.exec.executor import FakeExecutor, NoPromptSudoExecutor, Result
 from devboost.exec.primitives import github
 from devboost.exec.primitives.github import HttpResponse
 from devboost.model import Ctx
@@ -452,3 +452,12 @@ def test_unlock_adds_the_key(home: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert res.exit_code == 0, res.output
     i = ex.calls.index(["ssh-add", str(key)])
     assert ex.interactives[i] is True
+
+
+def test_unattended_sudo_never_prompts(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Linger is a sudo step inside the agent set-up: unattended it must fail fast (sudo -n).
+    monkeypatch.setenv("DEVBOOST_NONINTERACTIVE", "1")
+    ctx = github_cmd._ctx()
+    assert isinstance(ctx.ex, NoPromptSudoExecutor) and ctx.no_sudo
+    monkeypatch.setattr(creds_src, "is_interactive", lambda: True)
+    assert not isinstance(github_cmd._ctx().ex, NoPromptSudoExecutor)
