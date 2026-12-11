@@ -113,6 +113,32 @@ def _ensure_block(text: str, *, mac: bool = False) -> str:
     return "\n".join(out) + "\n"
 
 
+def _config() -> Path:
+    return home() / ".ssh" / "config"
+
+
+def ensure_config(ctx: Ctx) -> None:
+    """Write dev-boost's managed block in ~/.ssh/config for this OS (macOS: UseKeychain),
+    keeping every other line. Idempotent: an unchanged file is not rewritten. Raises
+    OSError when the file cannot be read or written."""
+    cfg = _config()
+    cfg.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    old = cfg.read_text(encoding="utf-8") if cfg.exists() else ""
+    new = _ensure_block(old, mac=ctx.os.family == "macos")
+    if new != old:
+        cfg.write_text(new, encoding="utf-8")
+
+
+def keychain_configured() -> bool:
+    """The managed block carries `UseKeychain yes` (macOS keeps the passphrase)."""
+    try:
+        text = _config().read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    begin, end = text.find(_BEGIN), text.find(_END)
+    return 0 <= begin < end and "UseKeychain yes" in text[begin:end]
+
+
 @register
 class SshSetup(Module):
     name = "ssh-setup"
@@ -144,14 +170,7 @@ class SshSetup(Module):
         # Before anything that clones: a fresh machine has never seen github.com.
         seed_github_host_keys(ctx)
 
-        cfg = ssh / "config"
-        cfg.write_text(
-            _ensure_block(
-                cfg.read_text(encoding="utf-8") if cfg.exists() else "",
-                mac=ctx.os.family == "macos",
-            ),
-            encoding="utf-8",
-        )
+        ensure_config(ctx)
 
         pub = ssh / "id_ed25519.pub"
         if not pub.exists():

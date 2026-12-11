@@ -13,7 +13,7 @@ from loguru import logger
 from devboost.core.errors import GithubError, InstallError
 from devboost.core.osinfo import OsInfo
 from devboost.exec.executor import Result
-from devboost.exec.primitives import pkg
+from devboost.exec.primitives import github, pkg
 from devboost.exec.primitives.github import HttpResponse
 from devboost.model import Ctx
 from devboost.modules import _github_access as gha
@@ -27,6 +27,13 @@ _PUB = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMachineKey devboost:hp-ubts\n"
 _LOCKED = Result(
     255, stderr='Load key "k": incorrect passphrase supplied to decrypt private key\n')
 _PRIVATE = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n"
+
+
+@pytest.fixture(autouse=True)
+def _no_session_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The browser decision reads the session: start every test from none."""
+    for var in ("DISPLAY", "WAYLAND_DISPLAY", "SSH_CONNECTION", "SSH_TTY"):
+        monkeypatch.delenv(var, raising=False)
 
 
 @pytest.fixture
@@ -205,9 +212,10 @@ def test_unlistable_token_is_unlisted(ssh_dir: Path) -> None:
 
 def _ssh(ssh_dir: Path) -> tuple[str, ...]:
     # StrictHostKeyChecking=yes: the proof never writes known_hosts (status is read-only).
+    # No agent or known_hosts change either: AddKeysToAgent=no, UpdateHostKeys=no.
     return ("ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
-            "-o", "StrictHostKeyChecking=yes", "-i", str(ssh_dir / "id_ed25519"),
-            "git@github.com")
+            "-o", "StrictHostKeyChecking=yes", "-o", "AddKeysToAgent=no",
+            "-o", "UpdateHostKeys=no", "-i", str(ssh_dir / "id_ed25519"), "git@github.com")
 
 
 _DENIED = Result(255, stderr="git@github.com: Permission denied (publickey).\n")
@@ -328,7 +336,9 @@ def test_gh_status_never_reports_an_inactive_account() -> None:
   - Token scopes: 'repo'
 """
     ctx, _ = _gh_ctx(answers={_GH_STATUS: Result(1, stdout=text)})
-    assert gha.gh_status(ctx) is None
+    st = gha.gh_status(ctx)
+    # The active account timed out: reported as unreachable, never as dits-sa.
+    assert st is not None and st.user == "adams100111" and st.unreachable
 
 
 def test_gh_status_reads_single_account_output_without_active_line() -> None:
@@ -372,7 +382,10 @@ def test_headless_login_sets_gh_browser_and_prints_device_line(logs: list[str]) 
     assert _DEVICE in "".join(logs)
 
 
-def test_desktop_login_leaves_browser_alone(logs: list[str]) -> None:
+def test_desktop_login_leaves_browser_alone(
+    logs: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DISPLAY", ":0")
     ctx, ex = _gh_ctx()
     gha.login(ctx, protocol="ssh")
     argv = [*_LOGIN, "--clipboard"]
@@ -403,7 +416,8 @@ def test_missing_key_scope_detected() -> None:
     assert not gha.has_key_scope(gha.GhStatus("u", ("gist", "read:org", "repo"), "ssh"))
 
 
-def test_refresh_argv_is_exact() -> None:
+def test_refresh_argv_is_exact(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DISPLAY", ":0")
     ctx, ex = _gh_ctx()
     assert gha.refresh_key_scope(ctx) is True
     i = ex.calls.index([*_REFRESH, "--clipboard"])
@@ -462,3 +476,104 @@ def test_ensure_gh_installs_without_a_terminal(monkeypatch: pytest.MonkeyPatch) 
 def test_active_block_is_public() -> None:
     block = gha.active_block(_STATUS)
     assert block is not None and "adams100111" in block[0]
+
+
+
+# --- final wave: browser per session, gh offline, timeouts, unreadable files ----------
+
+
+@pytest.mark.parametrize(("family", "env", "browser"), [
+    ("debian", {}, False),                                    # SSH/mosh to a desktop box
+    ("debian", {"DISPLAY": ":0"}, True),
+    ("fedora", {"WAYLAND_DISPLAY": "wayland-0"}, True),
+    ("debian", {"DISPLAY": ":0", "SSH_CONNECTION": "1 2 3 4"}, True),  # X forwarding
+    ("macos", {}, True),
+    ("macos", {"SSH_CONNECTION": "10.0.0.2 51000 10.0.0.3 22"}, False),
+    ("macos", {"SSH_TTY": "/dev/ttys004"}, False),
+])
+def test_browser_is_decided_per_session(family: str, env: dict[str, str], browser: bool) -> None:
+    assert gha.session_has_browser(family, env) is browser
+
+
+def test_desktop_target_over_ssh_uses_the_device_flow(logs: list[str]) -> None:
+    # ctx.os says desktop (graphical target), but this session has no display.
+    ctx, ex = _gh_ctx(OsInfo("ubuntu", "debian", "x86_64", headless=False))
+    gha.login(ctx, protocol="ssh")
+    i = ex.calls.index(_LOGIN)
+    assert ex.envs[i] == {"GH_BROWSER": "true"}
+    assert _DEVICE in "".join(logs)
+
+
+_TIMEOUT_STATUS = """github.com
+  X Timeout trying to log in to github.com account adams100111 (keyring)
+  - Active account: true
+"""
+_FAILED_STATUS = """github.com
+  X Failed to log in to github.com account adams100111 (keyring)
+  - Active account: true
+  - The token in keyring is invalid.
+"""
+
+
+def test_gh_status_timeout_is_unreachable_not_signed_out() -> None:
+    ctx, _ = _gh_ctx(answers={_GH_STATUS: Result(1, stdout=_TIMEOUT_STATUS)})
+    st = gha.gh_status(ctx)
+    assert st is not None and st.unreachable and st.user == "adams100111"
+
+
+def test_gh_status_command_timeout_is_unreachable() -> None:
+    ctx, ex = _gh_ctx(answers={_GH_STATUS: Result(124, stderr="gh: timed out after 30.0s")})
+    st = gha.gh_status(ctx)
+    assert st is not None and st.unreachable
+
+
+def test_gh_status_failed_login_offline_is_unreachable(monkeypatch: pytest.MonkeyPatch) -> None:
+    # gh prints "token is invalid" for any non-timeout error, a DNS failure included
+    # (cli/cli pkg/cmd/auth/status/status.go): GitHub itself is asked whether it answers.
+    def offline(*a: object) -> HttpResponse:
+        raise GithubError("GET https://api.github.com: no route to host")
+
+    monkeypatch.setattr(github, "urllib_http", offline)
+    ctx, _ = _gh_ctx(answers={_GH_STATUS: Result(1, stdout=_FAILED_STATUS)})
+    st = gha.gh_status(ctx)
+    assert st is not None and st.unreachable
+
+
+def test_gh_status_failed_login_online_is_signed_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(github, "urllib_http", lambda *a: HttpResponse(200, "{}"))
+    ctx, _ = _gh_ctx(answers={_GH_STATUS: Result(1, stdout=_FAILED_STATUS)})
+    assert gha.gh_status(ctx) is None
+
+
+def test_gh_status_has_a_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx, ex = _gh_ctx(answers={_GH_STATUS: Result(0, stdout=_STATUS)})
+    timeouts: list[float | None] = []
+    real = ex.run
+
+    def run(argv: list[str], **kw: object) -> Result:
+        timeouts.append(kw.get("timeout"))  # type: ignore[arg-type]
+        return real(argv, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ex, "run", run)
+    gha.gh_status(ctx)
+    assert timeouts == [30.0]
+
+
+def test_other_keys_unreadable_ssh_dir_is_empty(
+    ssh_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def denied(self: Path) -> object:
+        raise PermissionError(13, "Permission denied", str(self))
+
+    monkeypatch.setattr(Path, "iterdir", denied)
+    assert gha.other_keys() == []
+
+
+def test_registration_unreadable_pub_is_a_github_error(ssh_dir: Path) -> None:
+    info = _info(ssh_dir)
+    pub = ssh_dir / "id_ed25519.pub"
+    pub.unlink()
+    pub.mkdir()
+    ctx, _ = _ctx()
+    with pytest.raises(GithubError, match="id_ed25519.pub"):
+        gha.registration(ctx, "pat", info, http=Http(HttpResponse(200, "[]")))

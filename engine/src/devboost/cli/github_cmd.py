@@ -82,6 +82,8 @@ class _Facts:
     agent_text: str = ""
     #: The invoking user, when linger is off for them (Linux, encrypted key).
     linger_off: str = ""
+    #: macOS, encrypted key: the managed block lacks `UseKeychain yes`.
+    keychain_missing: bool = False
 
 
 def _read_gh(ctx: Ctx, facts: _Facts) -> None:
@@ -98,7 +100,8 @@ def _missing_scope(st: GhStatus) -> bool:
 
 def _pat(ctx: Ctx, facts: _Facts) -> str | None:
     """gh's token (spec 4.4), captured: never printed, logged or put in argv."""
-    res = ctx.ex.run(["gh", "auth", "token", "--hostname", "github.com"])
+    res = ctx.ex.run(["gh", "auth", "token", "--hostname", "github.com"],
+                     timeout=gha.GH_TIMEOUT)
     token = res.stdout.strip() if res.ok else ""
     if not token:
         facts.reg_text = "cannot ask GitHub: `gh auth token` gave no token"
@@ -139,6 +142,9 @@ def _proof(ctx: Ctx, facts: _Facts) -> None:
 def _agent_state(ctx: Ctx, info: KeyInfo, facts: _Facts) -> None:
     facts.agent = agent.agent_state(ctx, encrypted=info.encrypted, fingerprint=info.fingerprint)
     # Linger keeps the Linux agent serving background jobs after logout (spec 4.5).
+    # macOS keeps the passphrase in the Keychain only with UseKeychain in the block (4.5).
+    if info.encrypted and ctx.os.family == "macos":
+        facts.keychain_missing = not ssh_setup.keychain_configured()
     if info.encrypted and ctx.os.family != "macos":
         user = invoker.run_user_name()
         if user and not agent.linger_enabled(ctx):
@@ -180,6 +186,8 @@ def _setup_gh(ctx: Ctx, facts: _Facts, interactive: bool) -> None:
         facts.gh_text = _GH_MISSING
         return
     _read_gh(ctx, facts)
+    if facts.gh is not None and facts.gh.unreachable:
+        return  # offline: signed in as far as gh knows; never a fresh login or refresh
     if facts.gh is None:
         if not interactive:
             return
@@ -237,6 +245,10 @@ def setup(ctx: Ctx) -> list[Row]:
         ssh_setup.seed_github_host_keys(ctx)
     except _STEP_ERRORS as exc:
         log.warn(f"github: could not add GitHub's host keys: {_why(exc)}")
+    try:  # the managed ~/.ssh/config block for this OS (macOS: UseKeychain); idempotent
+        ssh_setup.ensure_config(ctx)
+    except _STEP_ERRORS as exc:
+        log.warn(f"github: could not update ~/.ssh/config: {_why(exc)}")
     if facts.gh is not None:
         _register(ctx, facts.key, facts)
     if facts.key.encrypted:
@@ -255,6 +267,9 @@ def _gh_row(f: _Facts) -> Row:
         return Row("✗", "gh", f.gh_text)
     if f.gh is None:
         return Row("✗", "gh", f"not signed in: {_NEEDS_YOU}")
+    if f.gh.unreachable:
+        who = f" (signed in as {f.gh.user})" if f.gh.user else ""
+        return Row("!", "gh", f"could not reach GitHub{who}")
     proto = f" ({f.gh.protocol} protocol)" if f.gh.protocol else ""
     return Row("✓", "gh", f"signed in as {f.gh.user}{proto}")
 
@@ -350,6 +365,8 @@ def _rows(f: _Facts) -> list[Row]:
     rows = [_gh_row(f), _key_row(f)]
     if f.key is not None:
         rows += [_reg_row(f), _ssh_row(f), _agent_row(f)]
+        if f.keychain_missing:
+            rows.append(Row("!", "agent", f"UseKeychain not in ~/.ssh/config: {_NEEDS_YOU}"))
         if f.linger_off:
             rows.append(Row("!", "agent", "linger off: needs you: sudo loginctl enable-linger "
                                           f"{f.linger_off}"))
@@ -387,6 +404,7 @@ def main(ctx: typer.Context) -> None:
 @app.command()
 def status() -> None:
     """The summary only: changes nothing, asks nothing."""
+    _refuse_root()
     _print(collect(_ctx()))
 
 
