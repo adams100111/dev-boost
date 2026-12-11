@@ -28,12 +28,15 @@ import os
 from pathlib import Path
 from typing import Literal
 
+from devboost.core import log
+from devboost.core.errors import InstallError
 from devboost.exec import invoker
 from devboost.exec.primitives import systemd, usermgmt
 from devboost.model import Ctx
 
 AgentState = Literal["not-needed", "unlocked", "locked", "not-set-up"]
 
+_NAME = "ssh-agent"
 DISTRO_UNIT = "ssh-agent.socket"
 OWN_UNIT = "devboost-ssh-agent.service"
 _LISTEN = "ListenStream=%t/openssh_agent"
@@ -85,6 +88,35 @@ def _write_if_changed(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+def _must(ctx: Ctx, argv: list[str]) -> str:
+    """Run a step whose failure stops the setup; its stdout. A failure names the step and
+    what it printed (e.g. "Failed to connect to bus" when there is no user manager)."""
+    res = ctx.ex.run(argv)
+    if not res.ok:
+        said = log.quoted(res.stderr or res.stdout)
+        raise InstallError(_NAME, f"{' '.join(argv)}: {said}".rstrip(": "), res.code)
+    return res.stdout
+
+
+def _uses_distro_unit(ctx: Ctx) -> bool:
+    """The distro's socket unit listens on our path. Absent only when systemd says so: a
+    failed query (no user bus under `su`, or before the user manager runs) is an error,
+    never "absent", or the own unit would be set up beside the distro's socket."""
+    state = _must(ctx, ["systemctl", "--user", "show", "-p", "LoadState", "--value",
+                        DISTRO_UNIT]).strip()
+    if state == "not-found":
+        return False
+    return _LISTEN in _must(ctx, ["systemctl", "--user", "cat", DISTRO_UNIT])
+
+
+def _write_own_unit(ctx: Ctx) -> None:
+    # Not systemd.write_user_unit: its daemon-reload result is not checked.
+    if systemd.unit_current(OWN_UNIT, _OWN_UNIT_TEXT):
+        return
+    _write_if_changed(_config() / "systemd" / "user" / OWN_UNIT, _OWN_UNIT_TEXT)
+    _must(ctx, ["systemctl", "--user", "daemon-reload"])
+
+
 def _ensure_linger(ctx: Ctx) -> None:
     user = invoker.run_user_name()
     if not user:
@@ -97,22 +129,29 @@ def _ensure_linger(ctx: Ctx) -> None:
 
 def ensure_agent(ctx: Ctx) -> None:
     """Set up the machine's agent on Linux; idempotent (unchanged files are not rewritten).
-    On macOS launchd's agent is already there: nothing to do."""
+    On macOS launchd's agent is already there: nothing to do. Raises InstallError when a
+    systemd step fails."""
     if ctx.os.family == "macos":
         return
-    distro = ctx.ex.run(["systemctl", "--user", "cat", DISTRO_UNIT])
-    if distro.ok and _LISTEN in distro.stdout:
-        systemd.enable_user_unit(ctx, DISTRO_UNIT, now=True)
+    if _uses_distro_unit(ctx):
+        unit = DISTRO_UNIT
     else:
-        systemd.write_user_unit(ctx, OWN_UNIT, _OWN_UNIT_TEXT)
-        systemd.enable_user_unit(ctx, OWN_UNIT, now=True)
+        _write_own_unit(ctx)
+        unit = OWN_UNIT
+    _must(ctx, ["systemctl", "--user", "enable", "--now", unit])
     _ensure_linger(ctx)
     _write_if_changed(_environment_d(), _ENVIRONMENT_D)
     _write_if_changed(agent_env(), _AGENT_ENV)
 
 
 def _socket_env(ctx: Ctx) -> dict[str, str] | None:
-    return None if ctx.os.family == "macos" else {"SSH_AUTH_SOCK": machine_socket()}
+    """SSH_AUTH_SOCK of the machine's own agent, never an inherited (forwarded) one: on
+    macOS launchd's, as `launchctl getenv` reports it. None when the Mac has none."""
+    if ctx.os.family != "macos":
+        return {"SSH_AUTH_SOCK": machine_socket()}
+    res = ctx.ex.run(["launchctl", "getenv", "SSH_AUTH_SOCK"])
+    sock = res.stdout.strip() if res.ok else ""
+    return {"SSH_AUTH_SOCK": sock} if sock else None
 
 
 def agent_state(ctx: Ctx, *, encrypted: bool, fingerprint: str) -> AgentState:
@@ -120,7 +159,16 @@ def agent_state(ctx: Ctx, *, encrypted: bool, fingerprint: str) -> AgentState:
         return "not-needed"
     if ctx.os.family != "macos" and not Path(machine_socket()).exists():
         return "not-set-up"
-    res = ctx.ex.run(["ssh-add", "-l"], env=_socket_env(ctx))
+    env = _socket_env(ctx)
+    if env is None:
+        return "not-set-up"
+    if ctx.os.family == "macos":
+        # A key whose passphrase the Keychain holds is loaded without a prompt (ruling R4),
+        # so after a reboot it reads unlocked, not locked. Nothing to load is no error.
+        ctx.ex.run(["ssh-add", "--apple-load-keychain"], env=env)
+    res = ctx.ex.run(["ssh-add", "-l"], env=env)
+    if res.code == 2:  # ssh-add(1): 2 = could not reach the agent
+        return "not-set-up"
     # `ssh-add -l` lines: "<bits> <fingerprint> <comment> (<type>)"; exit 1 = no identities.
     listed = res.ok and any(fingerprint in line.split() for line in res.stdout.splitlines())
     return "unlocked" if listed else "locked"
@@ -128,7 +176,12 @@ def agent_state(ctx: Ctx, *, encrypted: bool, fingerprint: str) -> AgentState:
 
 def unlock(ctx: Ctx, key: Path) -> bool:
     """Add *key* to the machine's agent; ssh-add asks for the passphrase itself."""
+    env = _socket_env(ctx)
+    if env is None:
+        log.warn("ssh-agent: launchd runs no ssh-agent for this account "
+                 "(`launchctl getenv SSH_AUTH_SOCK` is empty); key not added")
+        return False
     argv = ["ssh-add", "--apple-use-keychain", str(key)] if ctx.os.family == "macos" else [
         "ssh-add", str(key)
     ]
-    return ctx.ex.run(argv, env=_socket_env(ctx), interactive=True).ok
+    return ctx.ex.run(argv, env=env, interactive=True).ok
