@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from loguru import logger
 
-from devboost.core.errors import InstallError
+from devboost.core.errors import GithubError, InstallError
 from devboost.core.osinfo import OsInfo
 from devboost.exec.executor import Result
 from devboost.exec.primitives import pkg
@@ -23,6 +23,9 @@ from tests.scripted import Scripted
 UBUNTU = OsInfo("ubuntu", "debian", "x86_64")
 _FP = "256 SHA256:Xk3abcDEF devboost:hp-ubts (ED25519)\n"
 _PUB = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMachineKey devboost:hp-ubts\n"
+#: What `ssh-keygen -y -P ""` prints for a key with a passphrase (OpenSSH 9/10).
+_LOCKED = Result(
+    255, stderr='Load key "k": incorrect passphrase supplied to decrypt private key\n')
 _PRIVATE = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n"
 
 
@@ -72,10 +75,17 @@ def test_no_key_is_none(ssh_dir: Path) -> None:
 
 def test_encrypted_key_detected(ssh_dir: Path) -> None:
     key = _with_key(ssh_dir)
-    ctx, ex = _ctx({("ssh-keygen", "-y"): Result(1, stderr="incorrect passphrase supplied")})
+    ctx, ex = _ctx({("ssh-keygen", "-y"): _LOCKED})
     info = gha.key_info(ctx)
     assert info is not None and info.encrypted is True
     assert ["ssh-keygen", "-y", "-P", "", "-f", str(key)] in ex.calls
+
+
+def test_unreadable_key_is_an_error_not_encrypted(ssh_dir: Path) -> None:
+    _with_key(ssh_dir)
+    ctx, _ = _ctx({("ssh-keygen", "-y"): Result(255, stderr='Load key "k": bad permissions\n')})
+    with pytest.raises(GithubError, match="bad permissions"):
+        gha.key_info(ctx)
 
 
 def _keygen_call(ex: Scripted) -> tuple[list[str], bool]:
@@ -193,40 +203,48 @@ def test_unlistable_token_is_unlisted(ssh_dir: Path) -> None:
 
 # --- the SSH proof ---------------------------------------------------------------------
 
-_SSH = ("ssh", "-T", "-o", "BatchMode=yes", "git@github.com")
+def _ssh(ssh_dir: Path) -> tuple[str, ...]:
+    return ("ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+            "-i", str(ssh_dir / "id_ed25519"), "git@github.com")
+
+
+_DENIED = Result(255, stderr="git@github.com: Permission denied (publickey).\n")
 
 
 def test_ssh_proof_success_parses_user(ssh_dir: Path) -> None:
     _with_key(ssh_dir)
-    ctx, ex = _ctx({_SSH: Result(1, stderr="Hi adams100111! You've successfully authenticated, "
-                                           "but GitHub does not provide shell access.\n")})
+    hi = ("Hi adams100111! You've successfully authenticated, "
+          "but GitHub does not provide shell access.\n")
+    ctx, ex = _ctx({_ssh(ssh_dir): Result(1, stderr=hi)})
     assert gha.ssh_proof(ctx) == SshProof(True, "adams100111")
-    assert list(_SSH) in ex.calls
+    assert list(_ssh(ssh_dir)) in ex.calls
 
 
 def test_ssh_proof_denied(ssh_dir: Path) -> None:
     _with_key(ssh_dir)
-    ctx, _ = _ctx({_SSH: Result(255, stderr="git@github.com: Permission denied (publickey).\n")})
+    ctx, _ = _ctx({_ssh(ssh_dir): _DENIED})
     assert gha.ssh_proof(ctx) == SshProof(False, reason="denied")
 
 
 def test_ssh_proof_hostkey(ssh_dir: Path) -> None:
     _with_key(ssh_dir)
-    ctx, _ = _ctx({_SSH: Result(255, stderr="Host key verification failed.\n")})
+    failed = Result(255, stderr="Host key verification failed.\n")
+    ctx, _ = _ctx({_ssh(ssh_dir): failed})
     assert gha.ssh_proof(ctx) == SshProof(False, reason="hostkey")
 
 
 def test_ssh_proof_other(ssh_dir: Path) -> None:
     _with_key(ssh_dir)
-    ctx, _ = _ctx({_SSH: Result(255, stderr="ssh: Could not resolve hostname github.com\n")})
+    failed = Result(255, stderr="ssh: Could not resolve hostname github.com\n")
+    ctx, _ = _ctx({_ssh(ssh_dir): failed})
     assert gha.ssh_proof(ctx) == SshProof(False, reason="other")
 
 
 def test_ssh_proof_locked_when_encrypted_and_agent_empty(ssh_dir: Path) -> None:
     _with_key(ssh_dir)
     ctx, _ = _ctx({
-        _SSH: Result(255, stderr="git@github.com: Permission denied (publickey).\n"),
-        ("ssh-keygen", "-y"): Result(1),
+        _ssh(ssh_dir): _DENIED,
+        ("ssh-keygen", "-y"): _LOCKED,
         ("ssh-add", "-l"): Result(1, stdout="The agent has no identities.\n"),
     })
     assert gha.ssh_proof(ctx) == SshProof(False, reason="locked")
@@ -235,8 +253,8 @@ def test_ssh_proof_locked_when_encrypted_and_agent_empty(ssh_dir: Path) -> None:
 def test_ssh_proof_denied_when_encrypted_but_agent_holds_keys(ssh_dir: Path) -> None:
     _with_key(ssh_dir)
     ctx, _ = _ctx({
-        _SSH: Result(255, stderr="git@github.com: Permission denied (publickey).\n"),
-        ("ssh-keygen", "-y"): Result(1),
+        _ssh(ssh_dir): _DENIED,
+        ("ssh-keygen", "-y"): _LOCKED,
         ("ssh-add", "-l"): Result(0, stdout=_FP),
     })
     assert gha.ssh_proof(ctx) == SshProof(False, reason="denied")
@@ -316,7 +334,7 @@ def test_gh_status_none_without_gh() -> None:
 
 
 def test_login_argv_is_exact() -> None:
-    ctx, ex = _gh_ctx()
+    ctx, ex = _gh_ctx(OsInfo("ubuntu", "debian", "x86_64", headless=True))
     assert gha.login(ctx, protocol="ssh") is True
     i = ex.calls.index(_LOGIN)
     assert ex.interactives[i] is True
@@ -324,7 +342,7 @@ def test_login_argv_is_exact() -> None:
 
 
 def test_failed_login_skips_setup_git() -> None:
-    ctx, ex = _gh_ctx(answers={tuple(_LOGIN): Result(1)})
+    ctx, ex = _gh_ctx(answers={("gh", "auth", "login"): Result(1)})
     assert gha.login(ctx, protocol="ssh") is False
     assert ["gh", "auth", "setup-git"] not in ex.calls
 
@@ -342,7 +360,8 @@ def test_headless_login_sets_gh_browser_and_prints_device_line(logs: list[str]) 
 def test_desktop_login_leaves_browser_alone(logs: list[str]) -> None:
     ctx, ex = _gh_ctx()
     gha.login(ctx, protocol="ssh")
-    assert ex.envs[ex.calls.index(_LOGIN)] is None
+    argv = [*_LOGIN, "--clipboard"]
+    assert ex.envs[ex.calls.index(argv)] is None
     assert _DEVICE not in "".join(logs)
 
 
@@ -354,6 +373,16 @@ def test_login_installs_missing_gh(monkeypatch: pytest.MonkeyPatch) -> None:
     assert installed == ["github-cli"]
 
 
+def test_login_stops_when_gh_still_missing_after_install(
+    monkeypatch: pytest.MonkeyPatch, logs: list[str]
+) -> None:
+    monkeypatch.setattr(pkg, "install", lambda ctx, *names: None)
+    ex = Scripted()
+    assert gha.login(Ctx(os=UBUNTU, ex=ex), protocol="ssh") is False
+    assert not any(c[:3] == ["gh", "auth", "login"] for c in ex.calls)
+    assert any("gh" in line for line in logs)
+
+
 def test_missing_key_scope_detected() -> None:
     assert gha.has_key_scope(gha.GhStatus("u", ("admin:public_key", "repo"), "ssh"))
     assert not gha.has_key_scope(gha.GhStatus("u", ("gist", "read:org", "repo"), "ssh"))
@@ -362,7 +391,7 @@ def test_missing_key_scope_detected() -> None:
 def test_refresh_argv_is_exact() -> None:
     ctx, ex = _gh_ctx()
     assert gha.refresh_key_scope(ctx) is True
-    i = ex.calls.index(_REFRESH)
+    i = ex.calls.index([*_REFRESH, "--clipboard"])
     assert ex.interactives[i] is True
     assert ex.envs[i] is None
 

@@ -67,6 +67,11 @@ def test_list_ssh_keys_raises_on_403() -> None:
     assert not isinstance(exc.value, KeyInUse)
 
 
+def test_list_ssh_keys_rejects_non_list_json() -> None:
+    with pytest.raises(GithubError):
+        github.list_ssh_keys("pat", http=Http(HttpResponse(200, '{"message":"odd"}')))
+
+
 def test_upload_in_use_raises_key_in_use() -> None:
     body = json.dumps({"message": "Validation Failed", "errors": [
         {"resource": "PublicKey", "code": "custom", "field": "key",
