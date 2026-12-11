@@ -37,7 +37,7 @@ Mark = Literal["✓", "✗", "!", "–"]
 #: UnicodeDecodeError.
 _STEP_ERRORS = (GithubError, InstallError, OSError, UnicodeDecodeError)
 _NEEDS_YOU = "needs you: devboost github"
-_GH_MISSING = f"gh not installed: {_NEEDS_YOU}"
+_GH_MISSING = f"not installed: {_NEEDS_YOU}"
 _REFRESH = "gh auth refresh -s admin:public_key"
 
 

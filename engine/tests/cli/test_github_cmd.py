@@ -496,11 +496,11 @@ def test_gh_missing_is_installed_even_unattended(
     ex = _scripted(home, monkeypatch, Http(HttpResponse(200, _LISTED)))
     ex.present.discard("gh")
     status = runner.invoke(app, ["github", "status"])
-    assert "  ✗ gh          gh not installed: needs you: devboost github" in status.output
+    assert "  ✗ gh          not installed: needs you: devboost github" in status.output
     assert installed == []
     setup = runner.invoke(app, ["github"])
     assert installed == ["gh"]  # no terminal needed for the install itself
-    assert "  ✗ gh          gh not installed: needs you: devboost github" in setup.output
+    assert "  ✗ gh          not installed: needs you: devboost github" in setup.output
     assert not any(ex.interactives)
 
 
