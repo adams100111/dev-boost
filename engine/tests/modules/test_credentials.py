@@ -316,3 +316,46 @@ def test_unattended_error_names_the_missing_piece_when_gh_is_signed_in(
     msg = str(exc.value)
     assert "signed in as octocat" in msg and "gh auth token" in msg
     assert "no authenticated GitHub CLI" not in msg
+
+
+# ---------------------------------------------------------------------------
+# The menu's "Sign in with GitHub CLI" row: the shared login, HTTPS (spec 4.2, D3)
+# ---------------------------------------------------------------------------
+
+
+def test_secrets_menu_login_uses_https_and_skip_ssh_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same web login `devboost github` runs, but git keeps HTTPS: inside an install
+    `secrets` runs before `ssh-setup` registers a key. gh never adds a second key."""
+    from tests.scripted import Scripted
+
+    monkeypatch.setattr(creds_src, "_ask_choice", lambda signed_in_as: "gh")
+    ex = Scripted(present={"gh", "git"}, answers={
+        ("gh", "api", "user"): Result(0, stdout=_USER_JSON),
+        ("gh", "auth", "token"): Result(0, stdout="gho_token"),
+    })
+    got = creds_src.resolve_interactively(Ctx(os=OMARCHY, ex=ex))
+
+    login = next(c for c in ex.calls if c[:3] == ["gh", "auth", "login"])
+    assert login[login.index("--git-protocol") + 1] == "https"
+    assert "--skip-ssh-key" in login and "--web" in login
+    assert ex.interactives[ex.calls.index(login)] is True  # gh gets the terminal
+    assert ["gh", "auth", "setup-git"] in ex.calls
+    assert got == {"GIT_USER": "octocat", "GIT_EMAIL": "octocat@example.com",
+                   "GITHUB_PAT": "gho_token"}
+
+
+def test_secrets_menu_login_installs_gh_through_the_shared_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """gh missing and still missing after the install: no login attempted, no credentials."""
+    from devboost.exec.primitives import pkg
+
+    installed: list[str] = []
+    monkeypatch.setattr(pkg, "install", lambda ctx, name: installed.append(name))
+    monkeypatch.setattr(creds_src, "_ask_choice", lambda signed_in_as: "gh")
+    ex = FakeExecutor(present={"git"})
+    assert creds_src.resolve_interactively(Ctx(os=OMARCHY, ex=ex)) is None
+    assert installed == ["github-cli"]  # Arch's package name
+    assert not any(c[:3] == ["gh", "auth", "login"] for c in ex.calls)
