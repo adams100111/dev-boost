@@ -21,7 +21,7 @@ re-running it on a machine that is already set up changes nothing and prints the
 GitHub access on hp-ubts
   ✓ gh          signed in as adams100111 (ssh protocol)
   ✓ key         SHA256:Xk… ed25519, no passphrase
-  ✓ on GitHub   "hp-ubts-key", added 2026-12-11
+  ✓ on GitHub   already on GitHub as "hp-ubts-key" (added 2026-12-11)
   ✓ SSH         works (git@github.com as adams100111)
   – agent       not needed (key has no passphrase)
   ! token       stored in plain text (~/.config/gh/hosts.yml): no keyring on this machine
@@ -31,8 +31,8 @@ What each step does:
 
 - **gh.** Installed when missing. Not signed in → `gh auth login --hostname github.com
   --git-protocol ssh --web --skip-ssh-key`, then `gh auth setup-git`. `--skip-ssh-key`: dev-boost
-  owns the key, so gh never adds a second one. On a machine with no display gh does not try to
-  open a browser; dev-boost prints `Open https://github.com/login/device on any device and enter
+  owns the key, so gh never adds a second one. In a session with no display (SSH or mosh, even
+  into a desktop machine) gh does not try to open a browser; dev-boost prints `Open https://github.com/login/device on any device and enter
   the code below` instead. A token without `admin:public_key` is refreshed with
   `gh auth refresh --scopes admin:public_key`, which listing and adding keys needs.
 - **The machine key** is `~/.ssh/id_ed25519` (the managed `~/.ssh/config` block pins it). An
@@ -45,8 +45,11 @@ What each step does:
   account only; a key that is on another account is a warning (`!`) and nothing is changed.
 - **SSH proof.** `ssh -T git@github.com` with the machine key only: it reports which account
   GitHub sees, or why it refused (key locked, key not on this account, host key mismatch).
-- **Unattended** (no TTY), it never prompts: each step that needs a person is a `✗ needs you:
-  devboost github` row.
+- **Unattended** (no TTY), it never prompts: each step that needs a person is a `needs you:`
+  row naming the command to run: `devboost github` for most steps,
+  `gh auth refresh -s admin:public_key` for a token without the key scope,
+  `devboost github unlock` for a locked key, `sudo loginctl enable-linger <user>` when linger
+  is off.
 
 `ssh-setup` (inside `devboost install`) uses the same registration check with its usual token
 sources (bundle first), and logs `ssh-setup: key already on GitHub as "<title>"`, `ssh-setup:
