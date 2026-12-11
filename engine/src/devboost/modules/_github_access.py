@@ -174,7 +174,7 @@ def ssh_proof(ctx: Ctx) -> SshProof:
     """`ssh -T git@github.com`: who GitHub says this machine is, or why it would not say.
     The key is offered from the machine's own agent, never an inherited (forwarded) one:
     where `devboost github unlock` put it (spec 4.5)."""
-    env = _ssh_agent._socket_env(ctx)
+    env = _ssh_agent.socket_env(ctx)
     # Only the machine key may answer: another account's key in the agent must not.
     argv = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
             "-i", str(_key_path()), "git@github.com"]

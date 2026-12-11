@@ -25,6 +25,7 @@ consumer names one path.
 from __future__ import annotations
 
 import os
+import tempfile
 from pathlib import Path
 from typing import Literal
 
@@ -81,11 +82,23 @@ def machine_socket() -> str:
     return f"{run}/openssh_agent"
 
 
-def _write_if_changed(path: Path, text: str) -> None:
+def _write_if_changed(path: Path, text: str) -> bool:
+    """Write *text* when it differs; True when it did. Atomic (a temp file beside it, then
+    os.replace), so a reader (a login shell, systemd) never sees half a file; mode 0644,
+    set explicitly rather than left to the umask."""
     if path.exists() and path.read_text(encoding="utf-8") == text:
-        return
+        return False
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return True
 
 
 def _must(ctx: Ctx, argv: list[str]) -> str:
@@ -111,20 +124,31 @@ def _uses_distro_unit(ctx: Ctx) -> bool:
 
 def _write_own_unit(ctx: Ctx) -> None:
     # Not systemd.write_user_unit: its daemon-reload result is not checked.
-    if systemd.unit_current(OWN_UNIT, _OWN_UNIT_TEXT):
-        return
-    _write_if_changed(_config() / "systemd" / "user" / OWN_UNIT, _OWN_UNIT_TEXT)
-    _must(ctx, ["systemctl", "--user", "daemon-reload"])
+    changed = not systemd.unit_current(OWN_UNIT, _OWN_UNIT_TEXT)
+    if changed:
+        _write_if_changed(_config() / "systemd" / "user" / OWN_UNIT, _OWN_UNIT_TEXT)
+    # A reload that failed last run leaves the file current but systemd's copy stale.
+    stale = ctx.ex.run(["systemctl", "--user", "show", "-p", "NeedDaemonReload", "--value",
+                        OWN_UNIT])
+    if changed or (stale.ok and stale.stdout.strip() == "yes"):
+        _must(ctx, ["systemctl", "--user", "daemon-reload"])
+
+
+def linger_enabled(ctx: Ctx) -> bool:
+    """The invoking user's systemd manager outlives their sessions (`Linger=yes`), so the
+    agent serves background jobs after logout. False when it is off or cannot be read."""
+    user = invoker.run_user_name()
+    if not user:
+        return False
+    res = ctx.ex.run(["loginctl", "show-user", user, "-p", "Linger", "--value"])
+    return res.ok and res.stdout.strip() == "yes"
 
 
 def _ensure_linger(ctx: Ctx) -> None:
     user = invoker.run_user_name()
-    if not user:
-        return
-    res = ctx.ex.run(["loginctl", "show-user", user, "-p", "Linger", "--value"])
-    if res.ok and res.stdout.strip() == "yes":
-        return
-    usermgmt.enable_linger(ctx, user)
+    if user and not linger_enabled(ctx):
+        # Its result is read back by linger_enabled (the summary's linger row).
+        usermgmt.enable_linger(ctx, user)
 
 
 def ensure_agent(ctx: Ctx) -> None:
@@ -144,7 +168,7 @@ def ensure_agent(ctx: Ctx) -> None:
     _write_if_changed(agent_env(), _AGENT_ENV)
 
 
-def _socket_env(ctx: Ctx) -> dict[str, str] | None:
+def socket_env(ctx: Ctx) -> dict[str, str] | None:
     """SSH_AUTH_SOCK of the machine's own agent, never an inherited (forwarded) one: on
     macOS launchd's, as `launchctl getenv` reports it. None when the Mac has none."""
     if ctx.os.family != "macos":
@@ -159,7 +183,7 @@ def agent_state(ctx: Ctx, *, encrypted: bool, fingerprint: str) -> AgentState:
         return "not-needed"
     if ctx.os.family != "macos" and not Path(machine_socket()).exists():
         return "not-set-up"
-    env = _socket_env(ctx)
+    env = socket_env(ctx)
     if env is None:
         return "not-set-up"
     if ctx.os.family == "macos":
@@ -176,7 +200,7 @@ def agent_state(ctx: Ctx, *, encrypted: bool, fingerprint: str) -> AgentState:
 
 def unlock(ctx: Ctx, key: Path) -> bool:
     """Add *key* to the machine's agent; ssh-add asks for the passphrase itself."""
-    env = _socket_env(ctx)
+    env = socket_env(ctx)
     if env is None:
         log.warn("ssh-agent: launchd runs no ssh-agent for this account "
                  "(`launchctl getenv SSH_AUTH_SOCK` is empty); key not added")
