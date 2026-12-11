@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from devboost.core.errors import InstallError
 from devboost.core.osinfo import OsInfo
 from devboost.exec.executor import FakeExecutor, Result
 from devboost.model import Ctx
@@ -70,7 +71,16 @@ def test_dotnet_lsp_installs_csharp_tools(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setenv("HOME", str(tmp_path))
     ctx = _ctx()
     DotnetLsp().install(ctx)
-    assert ["dotnet", "tool", "install", "-g", "csharp-ls"] in ctx.ex.calls  # type: ignore[attr-defined]
+    assert ["dotnet", "tool", "install", "-g", "csharp-ls", "--version", "0.28.0"] in ctx.ex.calls  # type: ignore[attr-defined]
+
+
+def test_dotnet_lsp_failed_tool_install_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ctx = Ctx(os=FEDORA, ex=FakeExecutor(scripts={"dotnet": Result(1)}))
+    with pytest.raises(InstallError, match="csharp-ls"):
+        DotnetLsp().install(ctx)
 
 
 def test_devops_tools_pins_clis() -> None:

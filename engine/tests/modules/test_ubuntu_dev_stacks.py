@@ -212,8 +212,8 @@ def test_dotnet_lsp_installs_csharp_tools_on_ubuntu(
     ctx = _ctx()
     DotnetLsp().install(ctx)
     calls = ctx.ex.calls  # type: ignore[attr-defined]
-    assert ["dotnet", "tool", "install", "-g", "csharp-ls"] in calls
-    assert ["dotnet", "tool", "install", "-g", "csharpier"] in calls
+    assert ["dotnet", "tool", "install", "-g", "csharp-ls", "--version", "0.28.0"] in calls
+    assert ["dotnet", "tool", "install", "-g", "csharpier", "--version", "1.4.2"] in calls
 
 
 # ---------------------------------------------------------------------------

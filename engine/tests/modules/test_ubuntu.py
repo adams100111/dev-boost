@@ -376,10 +376,36 @@ def test_nvidia_resign_service_raises_unsupported_on_ubuntu() -> None:
         NvidiaResignService().install(ctx)
 
 
-def test_nvidia_container_toolkit_raises_unsupported_on_ubuntu() -> None:
+_NVIDIA_KEYRING = "/etc/apt/keyrings/nvidia-github-io.gpg"
+
+
+def test_nvidia_container_toolkit_installs_from_nvidia_apt_repo_on_ubuntu() -> None:
     ctx = _ctx()
-    with pytest.raises(UnsupportedOS, match="Fedora"):
-        NvidiaContainerToolkit().install(ctx)
+    NvidiaContainerToolkit().install(ctx)
+    calls = ctx.ex.calls  # type: ignore[attr-defined]
+    assert ["sudo", "tee", "/etc/apt/sources.list.d/nvidia-github-io.list"] in calls
+    assert any(
+        "https://nvidia.github.io/libnvidia-container/gpgkey" in " ".join(c)
+        and _NVIDIA_KEYRING in " ".join(c)
+        for c in calls
+    )
+    assert ["sudo", "apt-get", "install", "-y", "nvidia-container-toolkit"] in calls
+    assert ["sudo", "nvidia-ctk", "runtime", "configure", "--runtime=docker"] in calls
+    assert ["sudo", "systemctl", "restart", "docker"] in calls
+
+
+def test_nvidia_container_toolkit_list_line_is_nvidias_signed_stable_repo() -> None:
+    from devboost.modules.hardware import NVIDIA_CONTAINER_REPO
+
+    assert NVIDIA_CONTAINER_REPO.list_line == (
+        f"deb [signed-by={_NVIDIA_KEYRING}] "
+        "https://nvidia.github.io/libnvidia-container/stable/deb/$(ARCH) /"
+    )
+
+
+def test_nvidia_container_toolkit_requires_the_ubuntu_driver() -> None:
+    assert NvidiaDriverUbuntu in NvidiaContainerToolkit.requires
+    assert "debian" in NvidiaContainerToolkit.families
 
 
 def test_nvidia_driver_ubuntu_installs_via_ubuntu_drivers() -> None:
@@ -390,9 +416,58 @@ def test_nvidia_driver_ubuntu_installs_via_ubuntu_drivers() -> None:
     assert ["sudo", "ubuntu-drivers", "autoinstall"] in calls
 
 
+def test_nvidia_driver_ubuntu_installed_driver_gets_only_its_matching_utils() -> None:
+    """A driver already installed (e.g. by the Ubuntu installer) is kept: only the
+    nvidia-utils of the same branch is added, never a second driver via autoinstall."""
+    installed = "libnvidia-compute-595-server 595.112.07-0ubuntu1\n"
+    ctx = _ctx(scripts={"dpkg-query": Result(0, installed)})
+    NvidiaDriverUbuntu().install(ctx)
+    calls = ctx.ex.calls  # type: ignore[attr-defined]
+    assert ["sudo", "apt-get", "install", "-y", "nvidia-utils-595-server"] in calls
+    assert ["sudo", "ubuntu-drivers", "autoinstall"] not in calls
+
+
+def test_nvidia_driver_ubuntu_several_branches_picks_the_loaded_one() -> None:
+    ctx = _ctx(
+        scripts={
+            "dpkg-query": Result(
+                0,
+                "libnvidia-compute-580 580.95.05-0ubuntu1\n"
+                "libnvidia-compute-595-server 595.112.07-0ubuntu1\n",
+            ),
+            "cat": Result(
+                0, "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  595.112.07  Release\n"
+            ),
+        }
+    )
+    NvidiaDriverUbuntu().install(ctx)
+    calls = ctx.ex.calls  # type: ignore[attr-defined]
+    assert ["sudo", "apt-get", "install", "-y", "nvidia-utils-595-server"] in calls
+    assert ["sudo", "apt-get", "install", "-y", "nvidia-utils-580"] not in calls
+
+
+def test_nvidia_driver_ubuntu_several_branches_none_loaded_raises() -> None:
+    ctx = _ctx(
+        scripts={
+            "dpkg-query": Result(
+                0, "libnvidia-compute-580 580.95.05-0ubuntu1\nlibnvidia-compute-595 595.1-1\n"
+            ),
+            "cat": Result(1),
+        }
+    )
+    with pytest.raises(InstallError):
+        NvidiaDriverUbuntu().install(ctx)
+    assert ["sudo", "ubuntu-drivers", "autoinstall"] not in ctx.ex.calls  # type: ignore[attr-defined]
+
+
 def test_nvidia_driver_ubuntu_verify_checks_nvidia_smi() -> None:
     ctx = _ctx(present={"nvidia-smi"})
     assert NvidiaDriverUbuntu().verify(ctx) is True
+
+
+def test_nvidia_driver_ubuntu_verify_false_when_nvidia_smi_cannot_reach_driver() -> None:
+    ctx = _ctx(present={"nvidia-smi"}, scripts={"nvidia-smi": Result(9)})
+    assert NvidiaDriverUbuntu().verify(ctx) is False
 
 
 def test_nvidia_driver_ubuntu_verify_false_when_absent() -> None:
