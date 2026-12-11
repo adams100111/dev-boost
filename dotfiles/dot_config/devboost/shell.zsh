@@ -8,32 +8,12 @@
 
 [[ -r "${HOME}/.config/devboost/env.sh" ]] && source "${HOME}/.config/devboost/env.sh"
 
-# ---------------------------------------------------------------------------
 # SSH agent (Linux, key with a passphrase): `devboost github` writes ssh-agent.env, which
-# points SSH_AUTH_SOCK at the machine's own agent. After a reboot the agent is empty, so a
-# login shell on a terminal asks once. Sub-shells (herdr panes, tmux windows, agent shells)
-# are never asked: an agent would hang on the question. No env file (macOS): nothing here.
-# ---------------------------------------------------------------------------
-if [[ -r "${HOME}/.config/devboost/ssh-agent.env" ]]; then
+# points SSH_AUTH_SOCK at the machine's own agent. Early, so every tool below sees it. The
+# file names "$XDG_RUNTIME_DIR/openssh_agent", so it is read only when that dir is known.
+# No env file (macOS, or no passphrase): nothing here. The unlock question is at the end.
+[[ -n "${XDG_RUNTIME_DIR:-}" && -r "${HOME}/.config/devboost/ssh-agent.env" ]] &&
   source "${HOME}/.config/devboost/ssh-agent.env"
-  # A login shell is not enough: tmux opens every window as one. SSH and the console start
-  # at SHLVL 1; anything nested under another shell (herdr, tmux, wt, agents) is deeper.
-  # ssh-add -l exits 1 for "agent up, no identities"; 2 (no agent) leaves nothing to unlock into.
-  if [[ -o login ]] && [[ -t 0 && -n "${XDG_RUNTIME_DIR:-}" && -f "${HOME}/.ssh/id_ed25519" ]] &&
-    [[ -z "${TMUX:-}" && -z "${HERDR_ENV:-}" && "${SHLVL:-1}" -le 1 ]] &&
-    [[ ! -e "${XDG_RUNTIME_DIR}/devboost-ssh-unlock-declined" ]] &&
-    ! ssh-keygen -y -P "" -f "${HOME}/.ssh/id_ed25519" >/dev/null 2>&1 &&
-    { ssh-add -l >/dev/null 2>&1; [[ $? -eq 1 ]]; }; then
-    printf '%s' 'Unlock your GitHub key for agents? [Y/n] ' >&2
-    if read -r _devboost_answer; then
-      case "$_devboost_answer" in
-        [nN]*) : >"${XDG_RUNTIME_DIR}/devboost-ssh-unlock-declined" ;;  # until the next boot
-        *) ssh-add "${HOME}/.ssh/id_ed25519" ;;
-      esac
-    fi
-    unset _devboost_answer
-  fi
-fi
 
 # ---------------------------------------------------------------------------
 # History — shared live between sessions; atuin adds search on top.
@@ -95,3 +75,37 @@ ulimit -n 524288 2>/dev/null ||
 [[ -r "${_devboost_brew}/share/zsh-autosuggestions/zsh-autosuggestions.zsh" ]] &&
   source "${_devboost_brew}/share/zsh-autosuggestions/zsh-autosuggestions.zsh"
 unset _devboost_brew _devboost_zcache _devboost_fzf
+
+# ---------------------------------------------------------------------------
+# Unlock the GitHub key after a reboot. LAST on purpose: a Ctrl-C here must not skip setup.
+# Asked once, in a top-level login shell on a terminal (an SSH session or the console), when
+# the key has a passphrase and the machine's agent is empty. Nested shells are never asked
+# (tmux opens every window as a login shell; herdr, wt and agent shells are SHLVL 2 or more):
+# an agent would hang on the question.
+# ---------------------------------------------------------------------------
+# ssh-add -l first (one process when the key is loaded): exit 1 = agent up, no identities;
+# 2 (no agent) leaves nothing to unlock into.
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -r "${HOME}/.config/devboost/ssh-agent.env" ]] &&
+  [[ -o login ]] && [[ -t 0 && -f "${HOME}/.ssh/id_ed25519" ]] &&
+  [[ -z "${TMUX:-}" && -z "${HERDR_ENV:-}" && "${SHLVL:-1}" -le 1 ]] &&
+  [[ ! -e "${XDG_RUNTIME_DIR}/devboost-ssh-unlock-declined" ]] &&
+  { ssh-add -l >/dev/null 2>&1; [[ $? -eq 1 ]]; } &&
+  ! ssh-keygen -y -P "" -f "${HOME}/.ssh/id_ed25519" >/dev/null 2>&1; then
+  trap ':' INT  # Ctrl-C at the question or the passphrase skips the unlock, not the shell
+  # Ask in a subshell with the default INT action: Ctrl-C ends it (and only it), and its
+  # failure (Ctrl-C or EOF) means "skip".
+  if _devboost_answer=$(
+    trap - INT
+    printf '%s' 'Unlock your GitHub key for agents? [Y/n] ' >&2
+    read -r a && printf '%s' "$a"
+  ); then
+    case "$_devboost_answer" in
+      [nN]*)
+        : >"${XDG_RUNTIME_DIR}/devboost-ssh-unlock-declined"  # until the next boot
+        printf '%s\n' 'Unlock later with: devboost github unlock' >&2 ;;
+      *) ssh-add "${HOME}/.ssh/id_ed25519" ;;
+    esac
+  fi
+  trap - INT
+  unset _devboost_answer
+fi
