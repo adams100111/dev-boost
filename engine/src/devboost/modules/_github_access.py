@@ -1,4 +1,4 @@
-"""GitHub access for this machine: its SSH key, the key's registration, the SSH proof.
+"""GitHub access for this machine: gh's login, its SSH key, the key's registration, the proof.
 
 Shared by `devboost github` and `ssh-setup`, so both report the same thing. Every check
 says what it found; nothing here passes silently ("already done" is reported too).
@@ -14,7 +14,7 @@ from typing import Literal
 
 from devboost.core import log
 from devboost.core.errors import GithubError, InstallError
-from devboost.exec.primitives import github
+from devboost.exec.primitives import github, pkg
 from devboost.exec.primitives.github import HttpFn, KeyInUse
 from devboost.model import Ctx
 from devboost.modules.secrets import home
@@ -175,3 +175,104 @@ def ssh_proof(ctx: Ctx) -> SshProof:
     if "Host key verification failed" in out:
         return SshProof(False, reason="hostkey")
     return SshProof(False, reason="other")
+
+
+# --- gh: status, login, scope ----------------------------------------------------------
+
+#: The scope that lets gh's token list and add the account's SSH keys.
+KEY_SCOPE = "admin:public_key"
+_HOST = ["--hostname", "github.com"]
+#: Printed instead of gh's browser launch on a machine with no display (spec 4.2).
+_DEVICE_LINE = "Open https://github.com/login/device on any device and enter the code below"
+#: `gh help environment`: "GH_BROWSER, BROWSER (in order of precedence): the web browser to
+#: use for opening links." `true` takes the URL and does nothing, so a headless login never
+#: prints gh's failing `xdg-open` noise.
+_HEADLESS_ENV = {"GH_BROWSER": "true"}
+
+
+@dataclass(frozen=True)
+class GhStatus:
+    user: str
+    scopes: tuple[str, ...]
+    protocol: str
+
+
+def _active_block(text: str) -> list[str] | None:
+    """The lines of gh's active, logged-in account (gh prints one block per account)."""
+    blocks: list[list[str]] = []
+    for line in text.splitlines():
+        # A block starts at an account line: "✓ Logged in to …", "X Failed to log in to …",
+        # "X Timeout trying to log in to …" (gh's auth status, per account).
+        if "Logged in to" in line or "log in to" in line:
+            blocks.append([line])
+        elif blocks:
+            blocks[-1].append(line)
+    for block in blocks:
+        if "Logged in to" in block[0] and any("Active account: true" in ln for ln in block):
+            return block
+    # gh before multi-account support printed no "Active account" line: one block only.
+    # When the active account's block is unreadable (its line is a timeout), the one block
+    # left is another account's, so the fallback needs no "Active account" anywhere.
+    if len(blocks) == 1 and "Logged in to" in blocks[0][0] and "Active account:" not in text:
+        return blocks[0]
+    return None
+
+
+def _field(block: list[str], name: str) -> str:
+    for line in block:
+        _, sep, value = line.partition(f"{name}:")
+        if sep:
+            return value.strip()
+    return ""
+
+
+def gh_status(ctx: Ctx) -> GhStatus | None:
+    """Who gh is signed in as on github.com, its token scopes and git protocol; None when
+    gh is missing or not signed in."""
+    if not ctx.ex.which("gh"):
+        return None
+    res = ctx.ex.run(["gh", "auth", "status", *_HOST])
+    block = _active_block(res.stdout + "\n" + res.stderr)
+    if block is None:
+        return None
+    # gh >= 2.40: "Logged in to github.com account <user>"; older: "… as <user>".
+    user = re.search(r"(?:account|as) (\S+)", block[0])
+    if user is None:
+        return None
+    scopes = tuple(
+        s.strip().strip("'\"") for s in _field(block, "Token scopes").split(",") if s.strip()
+    )
+    return GhStatus(user.group(1), scopes, _field(block, "Git operations protocol"))
+
+
+def has_key_scope(st: GhStatus) -> bool:
+    return KEY_SCOPE in st.scopes
+
+
+def _web_env(ctx: Ctx) -> dict[str, str] | None:
+    """Headless: no browser launch, dev-boost's own line instead. Desktop: gh as usual."""
+    if not ctx.os.headless:
+        return None
+    log.info(_DEVICE_LINE)
+    return _HEADLESS_ENV
+
+
+def login(ctx: Ctx, *, protocol: Literal["ssh", "https"]) -> bool:
+    """Install gh when missing, sign it in through the web flow (gh gets the terminal), then
+    point git at it. ``--skip-ssh-key``: dev-boost owns the machine key, so gh never adds a
+    second one. True when both steps succeeded."""
+    if not ctx.ex.which("gh"):
+        log.info("gh is not installed yet — installing it first")
+        pkg.install(ctx, "github-cli" if ctx.os.family == "arch" else "gh")
+    argv = ["gh", "auth", "login", *_HOST, "--git-protocol", protocol, "--web",
+            "--skip-ssh-key"]
+    if not ctx.ex.run(argv, env=_web_env(ctx), interactive=True).ok:
+        log.warn("gh auth login did not complete")
+        return False
+    return ctx.ex.run(["gh", "auth", "setup-git"]).ok
+
+
+def refresh_key_scope(ctx: Ctx) -> bool:
+    """Ask GitHub to add the key scope to gh's token (the same web flow as login)."""
+    argv = ["gh", "auth", "refresh", *_HOST, "--scopes", KEY_SCOPE]
+    return ctx.ex.run(argv, env=_web_env(ctx), interactive=True).ok

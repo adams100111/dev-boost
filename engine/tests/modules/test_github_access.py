@@ -13,6 +13,7 @@ from loguru import logger
 from devboost.core.errors import InstallError
 from devboost.core.osinfo import OsInfo
 from devboost.exec.executor import Result
+from devboost.exec.primitives import pkg
 from devboost.exec.primitives.github import HttpResponse
 from devboost.model import Ctx
 from devboost.modules import _github_access as gha
@@ -239,3 +240,135 @@ def test_ssh_proof_denied_when_encrypted_but_agent_holds_keys(ssh_dir: Path) -> 
         ("ssh-add", "-l"): Result(0, stdout=_FP),
     })
     assert gha.ssh_proof(ctx) == SshProof(False, reason="denied")
+
+
+# --- gh: status, login, scope ----------------------------------------------------------
+
+# `gh auth status --hostname github.com` (gh 2.105), one block per account.
+_STATUS = """github.com
+  ✓ Logged in to github.com account dits-sa (keyring)
+  - Active account: false
+  - Git operations protocol: https
+  - Token: gho_************************************
+  - Token scopes: 'gist', 'read:org', 'repo'
+
+  ✓ Logged in to github.com account adams100111 (/home/dev/.config/gh/hosts.yml)
+  - Active account: true
+  - Git operations protocol: ssh
+  - Token: gho_************************************
+  - Token scopes: 'admin:public_key', 'gist', 'read:org', 'repo'
+"""
+_GH_STATUS = ("gh", "auth", "status", "--hostname", "github.com")
+_LOGIN = ["gh", "auth", "login", "--hostname", "github.com", "--git-protocol", "ssh", "--web",
+          "--skip-ssh-key"]
+_REFRESH = ["gh", "auth", "refresh", "--hostname", "github.com", "--scopes", "admin:public_key"]
+_DEVICE = "Open https://github.com/login/device on any device and enter the code below"
+
+
+def _gh_ctx(os: OsInfo = UBUNTU, answers: dict[tuple[str, ...], Result] | None = None
+            ) -> tuple[Ctx, Scripted]:
+    ex = Scripted(answers=answers or {}, present={"gh"})
+    return Ctx(os=os, ex=ex), ex
+
+
+def test_gh_status_parses_user_scopes_protocol() -> None:
+    ctx, ex = _gh_ctx(answers={_GH_STATUS: Result(0, stdout=_STATUS)})
+    assert gha.gh_status(ctx) == gha.GhStatus(
+        "adams100111", ("admin:public_key", "gist", "read:org", "repo"), "ssh")
+    assert list(_GH_STATUS) in ex.calls
+
+
+def test_gh_status_none_when_signed_out() -> None:
+    ctx, _ = _gh_ctx(answers={_GH_STATUS: Result(
+        1, stderr="You are not logged into any GitHub hosts. To log in, run: gh auth login\n")})
+    assert gha.gh_status(ctx) is None
+
+
+def test_gh_status_never_reports_an_inactive_account() -> None:
+    text = """github.com
+  X Timeout trying to log in to github.com account adams100111 (keyring)
+  - Active account: true
+
+  ✓ Logged in to github.com account dits-sa (keyring)
+  - Active account: false
+  - Git operations protocol: https
+  - Token scopes: 'repo'
+"""
+    ctx, _ = _gh_ctx(answers={_GH_STATUS: Result(1, stdout=text)})
+    assert gha.gh_status(ctx) is None
+
+
+def test_gh_status_reads_single_account_output_without_active_line() -> None:
+    text = """github.com
+  ✓ Logged in to github.com as adams100111 (oauth_token)
+  ✓ Git operations for github.com configured to use ssh protocol.
+  - Git operations protocol: ssh
+  - Token scopes: 'repo'
+"""
+    ctx, _ = _gh_ctx(answers={_GH_STATUS: Result(0, stderr=text)})
+    st = gha.gh_status(ctx)
+    assert st == gha.GhStatus("adams100111", ("repo",), "ssh")
+
+
+def test_gh_status_none_without_gh() -> None:
+    ctx = Ctx(os=UBUNTU, ex=Scripted())
+    assert gha.gh_status(ctx) is None
+
+
+def test_login_argv_is_exact() -> None:
+    ctx, ex = _gh_ctx()
+    assert gha.login(ctx, protocol="ssh") is True
+    i = ex.calls.index(_LOGIN)
+    assert ex.interactives[i] is True
+    assert ex.calls[i + 1] == ["gh", "auth", "setup-git"]
+
+
+def test_failed_login_skips_setup_git() -> None:
+    ctx, ex = _gh_ctx(answers={tuple(_LOGIN): Result(1)})
+    assert gha.login(ctx, protocol="ssh") is False
+    assert ["gh", "auth", "setup-git"] not in ex.calls
+
+
+def test_headless_login_sets_gh_browser_and_prints_device_line(logs: list[str]) -> None:
+    ctx, ex = _gh_ctx(OsInfo("ubuntu", "debian", "x86_64", headless=True))
+    gha.login(ctx, protocol="https")
+    argv = [*_LOGIN[:6], "https", *_LOGIN[7:]]
+    i = ex.calls.index(argv)
+    assert ex.envs[i] == {"GH_BROWSER": "true"}
+    assert "--clipboard" not in argv
+    assert _DEVICE in "".join(logs)
+
+
+def test_desktop_login_leaves_browser_alone(logs: list[str]) -> None:
+    ctx, ex = _gh_ctx()
+    gha.login(ctx, protocol="ssh")
+    assert ex.envs[ex.calls.index(_LOGIN)] is None
+    assert _DEVICE not in "".join(logs)
+
+
+def test_login_installs_missing_gh(monkeypatch: pytest.MonkeyPatch) -> None:
+    installed: list[str] = []
+    monkeypatch.setattr(pkg, "install", lambda ctx, *names: installed.extend(names))
+    ctx = Ctx(os=OsInfo("arch", "arch", "x86_64"), ex=Scripted())
+    gha.login(ctx, protocol="ssh")
+    assert installed == ["github-cli"]
+
+
+def test_missing_key_scope_detected() -> None:
+    assert gha.has_key_scope(gha.GhStatus("u", ("admin:public_key", "repo"), "ssh"))
+    assert not gha.has_key_scope(gha.GhStatus("u", ("gist", "read:org", "repo"), "ssh"))
+
+
+def test_refresh_argv_is_exact() -> None:
+    ctx, ex = _gh_ctx()
+    assert gha.refresh_key_scope(ctx) is True
+    i = ex.calls.index(_REFRESH)
+    assert ex.interactives[i] is True
+    assert ex.envs[i] is None
+
+
+def test_headless_refresh_sets_gh_browser(logs: list[str]) -> None:
+    ctx, ex = _gh_ctx(OsInfo("ubuntu", "debian", "x86_64", headless=True))
+    gha.refresh_key_scope(ctx)
+    assert ex.envs[ex.calls.index(_REFRESH)] == {"GH_BROWSER": "true"}
+    assert _DEVICE in "".join(logs)
