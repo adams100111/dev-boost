@@ -1,6 +1,6 @@
 # `devboost github` — one command for a machine's GitHub access — design
 
-**Status:** Design proposed 2026-12-11 with the owner. Docs only; no plan yet.
+**Status:** Design approved by the owner 2026-12-11. Docs only; plan next.
 **Facts verified:** 2026-12-11 (this repo at `d8e83c2`; hp-ubts, Ubuntu 26.04, read-only; gh 2.106.1 `--help`).
 **Merge gates:** `uv run ruff check`, `uv run mypy`, `uv run pytest`.
 
@@ -94,7 +94,12 @@ The owner's requirement (2026-12-11): an already-registered key is **detected an
 2. Found → `Key SHA256:… is already on GitHub as "hp-ubts-key" (added 2026-12-11)`. Not found → upload it as
    `devboost:<hostname>` and report `Added to GitHub as "devboost:<hostname>"`.
 3. Seed github.com host keys (existing `seed_github_host_keys`).
-4. **Prove it works:** `ssh -T git@github.com` (F10). Report `SSH to GitHub works (as adams100111)`, or the reason
+4. **Another account** *(owner's decision 2026-12-11: report and carry on)*: GitHub lets one key body be on only one
+   account, so a key already on another account (the owner has `adams100111` and `dits-sa`) is not in this
+   account's list and the upload answers "key is already in use". Then nothing is changed, and the summary warns
+   (`!`, not `✗`): `key works over SSH as dits-sa, but gh is signed in as adams100111`. `status` compares the
+   `ssh -T` user with gh's user every time.
+5. **Prove it works:** `ssh -T git@github.com` (F10). Report `SSH to GitHub works (as adams100111)`, or the reason
    it does not: key locked (agent empty) → point at `devboost github unlock`; permission denied → the key is not on
    this account; host key mismatch → the known_hosts entry.
 
