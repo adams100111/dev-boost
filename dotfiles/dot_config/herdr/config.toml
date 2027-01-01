@@ -34,7 +34,7 @@ zoom = ["prefix+z", "alt+m"]
 remote_image_paste = "ctrl+v"
 
 [theme]
-palette = "tokyo-night"    # matches the wezterm/terminal aesthetic
+name = "tokyo-night"       # matches the wezterm/terminal aesthetic
 
 [ui.toast]
 enabled = true
